@@ -803,3 +803,52 @@ fragment float4 mf_particle_fs(MfParticleOut in [[stage_in]]) {
     if (out_a <= 0.002f) discard_fragment();
     return float4(in.color.rgb * out_a, out_a);
 }
+
+/* =========================================================================
+ * 5. Single-Draw-Call 2D Vector Triangle Mesh Pipeline (SVGs, Charts, AA Polylines)
+ * ========================================================================= */
+struct MfVecVertex {
+    float2 pos;
+    float  edgeAA;
+    float  _pad;
+    float4 color;
+};
+
+struct MfVecClipUniforms {
+    float4 rclip_rect;   /* x, y, w, h in logical points */
+    float4 rclip_params; /* x = rounded clip radius (0 = disabled) */
+};
+
+struct MfVecOut {
+    float4 position [[position]];
+    float2 screen_px;
+    float4 color;
+    float  edge_aa;
+};
+
+vertex MfVecOut mf_vec_vs(uint vid [[vertex_id]],
+                          constant MfFrameUniforms &u [[buffer(0)]],
+                          const device MfVecVertex *verts [[buffer(1)]]) {
+    MfVecVertex v = verts[vid];
+    float2 ndc = float2((v.pos.x / u.viewport_size.x) * 2.0f - 1.0f,
+                        1.0f - (v.pos.y / u.viewport_size.y) * 2.0f);
+    MfVecOut out;
+    out.position  = float4(ndc, 0.0f, 1.0f);
+    out.screen_px = v.pos;
+    out.color     = v.color;
+    out.edge_aa   = v.edgeAA;
+    return out;
+}
+
+fragment float4 mf_vec_fs(MfVecOut in [[stage_in]],
+                          constant MfVecClipUniforms &vc [[buffer(0)]]) {
+    float rclip_a = mf_rounded_clip_alpha(in.screen_px, vc.rclip_rect, vc.rclip_params.x);
+    if (rclip_a <= 0.002f) discard_fragment();
+
+    /* Analytical smooth edge antialiasing (0 = outer feather edge, 1 = solid interior) */
+    float aa = clamp(in.edge_aa, 0.0f, 1.0f);
+    float cov = aa * aa * (3.0f - 2.0f * aa);
+    float out_a = clamp(in.color.a * cov * rclip_a, 0.0f, 1.0f);
+    if (out_a <= 0.002f) discard_fragment();
+    return float4(in.color.rgb * out_a, out_a);
+}
