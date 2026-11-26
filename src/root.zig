@@ -16,6 +16,8 @@ pub const svg = @import("svg.zig");
 pub const charts = @import("charts.zig");
 pub const style = @import("style.zig");
 pub const canvas = @import("canvas.zig");
+pub const oklch = @import("oklch.zig");
+pub const geom_physics = @import("geom_physics.zig");
 
 comptime {
     _ = anim;
@@ -36,6 +38,8 @@ comptime {
     _ = charts;
     _ = style;
     _ = canvas;
+    _ = oklch;
+    _ = geom_physics;
 }
 
 test {

@@ -1,4 +1,6 @@
 #include "mf_simd.h"
+#include "mf_oklch.h"
+#include "mf_geom.h"
 #include "mf_telemetry.h"
 #include "mf_memory.h"
 #include "mf_concurrent.h"
@@ -22,6 +24,8 @@ static volatile float    g_sink_f32 = 0.0f;
 static MfFlexTree    g_bench_flex;
 static MfSignalStore g_bench_signals;
 static MfKeymap      g_bench_keymap;
+static MfBvh2D       g_bench_bvh;
+static MfXpbdWorld   g_bench_xpbd;
 
 typedef struct {
     MfSignalId a;
@@ -105,7 +109,7 @@ static void heavy_range_work(size_t start, size_t end, void *ctx) {
 }
 
 int main(void) {
-    printf("=== MetalForge v4.0 Core, Vector, Chart & Pro Audio Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
+    printf("=== MetalForge v5.0 Core, OKLCH, ARM64 ASM, Radix/BVH/XPBD, Vector, Chart & Pro Audio Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
 
     /* 1. NEON Rect Culling (16,384 rects x 2,000 iters = 32.7M rects) */
     {
@@ -774,6 +778,281 @@ int main(void) {
         free(verts);
         free(indices);
         mf_canvas_destroy(c);
+    }
+
+    /* 18. OKLCH Halley-Newton Gamut Clip + sRGB Conversion (2,000,000 evals) */
+    {
+        const int N = 2000000;
+        /* Warmup */
+        float warm = 0.0f;
+        for (int w = 0; w < 1024; w++) {
+            MfOklch c = { 0.65f, 0.38f, (float)(w % 360), 1.0f };
+            MfColor4 rgb = mf_oklch_to_srgb(c);
+            warm += rgb.r + rgb.g + rgb.b;
+        }
+        g_sink_f32 += warm;
+
+        uint64_t t0 = mf_time_now_ns();
+        float acc = 0.0f;
+        for (int i = 0; i < N; i++) {
+            float l = 0.25f + (float)((i >> 9) & 63) * (0.60f / 63.0f);
+            float h = (float)(i & 511) * (360.0f / 512.0f);
+            MfOklch lch = { l, 0.38f, h, 1.0f };
+            MfColor4 rgb = mf_oklch_to_srgb(lch);
+            acc += rgb.r + rgb.g + rgb.b;
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_f32 += acc;
+        double secs = (double)dt / 1e9;
+        double mops = ((double)N / 1e6) / secs;
+        double ns_op = (double)dt / (double)N;
+        printf("[18] OKLCH Halley+sRGB   : %8.2f M ops/s    (%.2f ns/op)\n", mops, ns_op);
+    }
+
+    /* 19. Hand-Tuned ARM64 NEON ASM Kernels vs Zig Reference (64K elements) */
+#if defined(__aarch64__) || defined(_M_ARM64)
+    {
+        const size_t N = 65536;
+        const int ASCII_ITERS = 8000;
+        const int FLOAT_ITERS = 4000;
+
+        uint8_t *ascii_buf = (uint8_t *)malloc(N);
+        float *fa = (float *)malloc(N * sizeof(float));
+        float *fb = (float *)malloc(N * sizeof(float));
+        for (size_t i = 0; i < N; i++) {
+            ascii_buf[i] = (uint8_t)(' ' + (i % 95));
+            fa[i] = sinf((float)i * 0.013f) * 500.0f;
+            fb[i] = cosf((float)i * 0.017f) * 250.0f;
+        }
+
+        /* 19a. is_ascii (64 KB) */
+        uint64_t ok = 0;
+        for (int w = 0; w < 64; w++) {
+            ok += mf_simd_is_ascii(ascii_buf, N) ? 1u : 0u;
+            ok += mf_asm_is_ascii(ascii_buf, N) ? 1u : 0u;
+        }
+        uint64_t t0 = mf_time_now_ns();
+        for (int it = 0; it < ASCII_ITERS; it++) {
+            ok += mf_simd_is_ascii(ascii_buf, N) ? 1u : 0u;
+        }
+        uint64_t dt_zig_asc = mf_time_now_ns() - t0;
+
+        uint64_t t1 = mf_time_now_ns();
+        for (int it = 0; it < ASCII_ITERS; it++) {
+            ok += mf_asm_is_ascii(ascii_buf, N) ? 1u : 0u;
+        }
+        uint64_t dt_asm_asc = mf_time_now_ns() - t1;
+        g_sink_u64 += ok;
+        double gbs_zig_asc = ((double)N * ASCII_ITERS) / (double)dt_zig_asc;
+        double gbs_asm_asc = ((double)N * ASCII_ITERS) / (double)dt_asm_asc;
+
+        /* 19b. minmax_f32 (64K floats = 256 KB) */
+        float acc_mm = 0.0f;
+        for (int w = 0; w < 32; w++) {
+            float mn, mx;
+            if (mf_simd_minmax_f32(fa, N, &mn, &mx)) acc_mm += mx - mn;
+            if (mf_asm_minmax_f32(fa, N, &mn, &mx)) acc_mm += mx - mn;
+        }
+        uint64_t t2 = mf_time_now_ns();
+        for (int it = 0; it < FLOAT_ITERS; it++) {
+            float mn, mx;
+            if (mf_simd_minmax_f32(fa, N, &mn, &mx)) acc_mm += mx - mn;
+        }
+        uint64_t dt_zig_mm = mf_time_now_ns() - t2;
+
+        uint64_t t3 = mf_time_now_ns();
+        for (int it = 0; it < FLOAT_ITERS; it++) {
+            float mn, mx;
+            if (mf_asm_minmax_f32(fa, N, &mn, &mx)) acc_mm += mx - mn;
+        }
+        uint64_t dt_asm_mm = mf_time_now_ns() - t3;
+        g_sink_f32 += acc_mm;
+        double gbs_zig_mm = ((double)N * sizeof(float) * FLOAT_ITERS) / (double)dt_zig_mm;
+        double gbs_asm_mm = ((double)N * sizeof(float) * FLOAT_ITERS) / (double)dt_asm_mm;
+
+        /* 19c. dot_f32 (64K x 2 floats = 512 KB) */
+        float acc_dot = 0.0f;
+        for (int w = 0; w < 32; w++) {
+            acc_dot += mf_simd_dot_f32(fa, fb, N);
+            acc_dot += mf_asm_dot_f32(fa, fb, N);
+        }
+        uint64_t t4 = mf_time_now_ns();
+        for (int it = 0; it < FLOAT_ITERS; it++) {
+            acc_dot += mf_simd_dot_f32(fa, fb, N);
+        }
+        uint64_t dt_zig_dot = mf_time_now_ns() - t4;
+
+        uint64_t t5 = mf_time_now_ns();
+        for (int it = 0; it < FLOAT_ITERS; it++) {
+            acc_dot += mf_asm_dot_f32(fa, fb, N);
+        }
+        uint64_t dt_asm_dot = mf_time_now_ns() - t5;
+        g_sink_f32 += acc_dot;
+        double gbs_zig_dot = ((double)N * 2.0 * sizeof(float) * FLOAT_ITERS) / (double)dt_zig_dot;
+        double gbs_asm_dot = ((double)N * 2.0 * sizeof(float) * FLOAT_ITERS) / (double)dt_asm_dot;
+
+        printf("[19] ARM64 ASM (64K)     : is_ascii %6.2f GB/s (%.2fx vs Zig %.2f) | minmax %6.2f GB/s (%.2fx vs %.2f) | dot %6.2f GB/s (%.2fx vs %.2f)\n",
+               gbs_asm_asc, gbs_asm_asc / gbs_zig_asc, gbs_zig_asc,
+               gbs_asm_mm,  gbs_asm_mm  / gbs_zig_mm,  gbs_zig_mm,
+               gbs_asm_dot, gbs_asm_dot / gbs_zig_dot, gbs_zig_dot);
+
+        free(ascii_buf);
+        free(fa);
+        free(fb);
+    }
+#endif
+
+    /* 20. O(N) 4-Pass 8-Bit LSD Radix Sort (100,000 u32 key/payload pairs) */
+    {
+        const size_t N = 100000;
+        const int ITERS = 60;
+        uint32_t *seed_k = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *seed_p = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *keys   = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *pays   = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *sk     = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *sp     = (uint32_t *)malloc(N * sizeof(uint32_t));
+
+        uint32_t rng = 0xDEADBEEFu;
+        for (size_t i = 0; i < N; i++) {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            seed_k[i] = rng;
+            seed_p[i] = (uint32_t)i;
+        }
+
+        /* Warmup */
+        for (int w = 0; w < 4; w++) {
+            memcpy(keys, seed_k, N * sizeof(uint32_t));
+            memcpy(pays, seed_p, N * sizeof(uint32_t));
+            mf_radix_sort_u32_pairs(keys, pays, N, sk, sp);
+        }
+
+        uint64_t dt_total = 0;
+        uint64_t acc = 0;
+        for (int it = 0; it < ITERS; it++) {
+            memcpy(keys, seed_k, N * sizeof(uint32_t));
+            memcpy(pays, seed_p, N * sizeof(uint32_t));
+            uint64_t t0 = mf_time_now_ns();
+            mf_radix_sort_u32_pairs(keys, pays, N, sk, sp);
+            dt_total += mf_time_now_ns() - t0;
+            acc += keys[0] + keys[N / 2] + pays[N - 1];
+        }
+        g_sink_u64 += acc;
+        double ms_per_sort = ((double)dt_total / (double)ITERS) / 1e6;
+        double mpairs_s = ((double)N * (double)ITERS / 1e6) / ((double)dt_total / 1e9);
+        printf("[20] LSD Radix (100k pr) : %8.3f ms/sort    (%.1f M pairs/s)\n",
+               ms_per_sort, mpairs_s);
+
+        free(seed_k);
+        free(seed_p);
+        free(keys);
+        free(pays);
+        free(sk);
+        free(sp);
+    }
+
+    /* 21. 2D BVH (1,000 items): build / rect query / slab raycast */
+    {
+        const uint32_t N = 1000;
+        MfRect items[1000];
+        uint32_t rng = 0xCAFEBABEu;
+        for (uint32_t i = 0; i < N; i++) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float x = (float)(rng & 0xFFFFu) * (960.0f / 65535.0f);
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float y = (float)(rng & 0xFFFFu) * (960.0f / 65535.0f);
+            items[i] = (MfRect){ x, y, 24.0f + (float)(i & 15u), 18.0f + (float)((i >> 4) & 15u) };
+        }
+
+        /* Warmup */
+        for (int w = 0; w < 16; w++) {
+            mf_bvh_build(&g_bench_bvh, items, NULL, N);
+        }
+
+        const int BUILD_ITERS = 1000;
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t nsum = 0;
+        for (int it = 0; it < BUILD_ITERS; it++) {
+            mf_bvh_build(&g_bench_bvh, items, NULL, N);
+            nsum += g_bench_bvh.node_count;
+        }
+        uint64_t dt_build = mf_time_now_ns() - t0;
+
+        uint32_t hits[64];
+        const int QUERY_ITERS = 50000;
+        uint64_t t1 = mf_time_now_ns();
+        uint64_t qhits = 0;
+        for (int it = 0; it < QUERY_ITERS; it++) {
+            float qx = (float)((it * 37) % 900);
+            float qy = (float)((it * 53) % 900);
+            MfRect q = { qx, qy, 80.0f, 80.0f };
+            qhits += mf_bvh_query_rect(&g_bench_bvh, q, hits, 64);
+        }
+        uint64_t dt_query = mf_time_now_ns() - t1;
+
+        const int RAY_ITERS = 50000;
+        uint64_t t2 = mf_time_now_ns();
+        uint64_t rhits = 0;
+        float rt_acc = 0.0f;
+        for (int it = 0; it < RAY_ITERS; it++) {
+            float angle = (float)(it & 1023) * (6.2831853f / 1024.0f);
+            float ox = (float)((it * 19) % 1000);
+            float oy = (float)((it * 29) % 1000);
+            uint32_t hid = 0;
+            float ht = 0.0f;
+            if (mf_bvh_raycast(&g_bench_bvh, ox, oy, cosf(angle), sinf(angle), 1500.0f, &hid, &ht)) {
+                rhits += 1u + hid;
+                rt_acc += ht;
+            }
+        }
+        uint64_t dt_ray = mf_time_now_ns() - t2;
+
+        g_sink_u64 += nsum + qhits + rhits;
+        g_sink_f32 += rt_acc;
+        double us_build = ((double)dt_build / (double)BUILD_ITERS) / 1000.0;
+        double us_query = ((double)dt_query / (double)QUERY_ITERS) / 1000.0;
+        double us_ray   = ((double)dt_ray   / (double)RAY_ITERS)   / 1000.0;
+        printf("[21] 2D BVH (1,000 itm)  : %6.2f us build   | %5.3f us query | %5.3f us raycast\n",
+               us_build, us_query, us_ray);
+    }
+
+    /* 22. XPBD 2D Elastic Physics (16-link chain x 8 substeps) */
+    {
+        mf_xpbd_init(&g_bench_xpbd, 0.0f, 980.0f, 0.995f);
+        mf_xpbd_set_bounds(&g_bench_xpbd, (MfRect){ 0.0f, 0.0f, 800.0f, 600.0f }, 0.4f);
+        for (uint32_t i = 0; i <= 16; i++) {
+            float mass = (i == 0) ? 0.0f : 1.0f;
+            (void)mf_xpbd_add_particle(&g_bench_xpbd, 400.0f + (float)i * 20.0f, 100.0f, mass, 6.0f);
+        }
+        mf_xpbd_pin(&g_bench_xpbd, 0, true, 400.0f, 100.0f);
+        for (uint32_t i = 0; i < 16; i++) {
+            (void)mf_xpbd_add_distance_constraint(&g_bench_xpbd, i, i + 1u, 20.0f, 1e-4f);
+        }
+        mf_xpbd_impulse(&g_bench_xpbd, 16, 120.0f, -60.0f);
+
+        /* Warmup */
+        for (int w = 0; w < 64; w++) {
+            mf_xpbd_step(&g_bench_xpbd, 1.0f / 120.0f, 8u);
+        }
+
+        const int ITERS = 20000;
+        uint64_t t0 = mf_time_now_ns();
+        float acc = 0.0f;
+        for (int it = 0; it < ITERS; it++) {
+            if ((it & 255) == 0) {
+                mf_xpbd_impulse(&g_bench_xpbd, 16, 40.0f, -20.0f);
+            }
+            mf_xpbd_step(&g_bench_xpbd, 1.0f / 120.0f, 8u);
+            acc += g_bench_xpbd.particles[16].x + g_bench_xpbd.particles[16].y;
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_f32 += acc;
+        double us_step = ((double)dt / (double)ITERS) / 1000.0;
+        double steps_s = (double)ITERS / ((double)dt / 1e9);
+        printf("[22] XPBD (16-link x 8s) : %8.2f us/step    (%.0f steps/s)\n",
+               us_step, steps_s);
     }
 
     return (g_sink_u64 == 0 && g_sink_f32 == 123456.0f) ? 1 : 0;

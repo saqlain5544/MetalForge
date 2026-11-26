@@ -1,0 +1,76 @@
+name: MetalForge CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    name: macOS Apple Silicon (Zig 0.17 + Clang -Werror)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig 0.17.0
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.0
+
+      - name: Toolchain info
+        run: |
+          uname -a
+          zig version
+          clang --version
+
+      - name: Zig Unit Tests (Debug)
+        run: zig build test
+
+      - name: Zig Unit Tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe
+
+      - name: Zig Unit Tests (ReleaseFast)
+        run: zig build test -Doptimize=ReleaseFast
+
+      - name: Full Verification (Zig + 12 C-ABI -Werror Suites + Showcase & Studio GPU Snapshots)
+        run: zig build verify-all -Doptimize=ReleaseFast
+
+      - name: Core Microbenchmarks (ReleaseFast)
+        run: zig build bench -Doptimize=ReleaseFast
+
+      - name: Makefile Static Library & C-ABI Suites
+        run: make lib && make test-c
+
+      - name: Packaging & pkg-config Consumer Smoke Test
+        run: |
+          make install PREFIX=/tmp/mf_ci_prefix
+          if command -v pkg-config >/dev/null 2>&1; then
+            PKG_CONFIG_PATH=/tmp/mf_ci_prefix/lib/pkgconfig pkg-config --validate metalforge
+            CFLAGS=$(PKG_CONFIG_PATH=/tmp/mf_ci_prefix/lib/pkgconfig pkg-config --cflags metalforge)
+            LIBS=$(PKG_CONFIG_PATH=/tmp/mf_ci_prefix/lib/pkgconfig pkg-config --libs metalforge)
+          else
+            CFLAGS="-I/tmp/mf_ci_prefix/include/metalforge"
+            LIBS="-L/tmp/mf_ci_prefix/lib -lmetalforge -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework CoreText -framework CoreGraphics -framework AudioToolbox"
+          fi
+          cat << 'EOF' > /tmp/mf_ci_consumer.c
+          #include <metalforge.h>
+          #include <stdio.h>
+          int main(void) {
+              if (!mf_abi_is_compatible()) return 1;
+              MfColor4 c = mf_oklch_to_srgb((MfOklch){ 0.65f, 0.22f, 250.0f, 1.0f });
+              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f)\n",
+                     mf_version_string(), mf_abi_version(), c.r, c.g, c.b);
+              return 0;
+          }
+          EOF
+          clang -O2 -arch arm64 -Wall -Wextra -Werror /tmp/mf_ci_consumer.c $CFLAGS $LIBS -lm -o /tmp/mf_ci_consumer
+          /tmp/mf_ci_consumer
+          make uninstall PREFIX=/tmp/mf_ci_prefix
+          rm -rf /tmp/mf_ci_prefix /tmp/mf_ci_consumer /tmp/mf_ci_consumer.c

@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: MetalForge
+Description: Zero-dependency native macOS Metal UI, OKLCH, ARM64 NEON, Geometry/XPBD, SVG, Charts & Pro Audio framework
+Version: 5.0.0
+Libs: -L${libdir} -lmetalforge -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework CoreText -framework CoreGraphics -framework AudioToolbox
+Cflags: -I${includedir}/metalforge

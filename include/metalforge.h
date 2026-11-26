@@ -1,6 +1,7 @@
 #ifndef METALFORGE_H
 #define METALFORGE_H
 
+#include "mf_version.h"
 #include "mf_anim.h"
 #include "mf_math.h"
 #include "mf_utf8.h"
@@ -9,6 +10,8 @@
 #include "mf_a11y.h"
 #include "mf_layout.h"
 #include "mf_simd.h"
+#include "mf_oklch.h"
+#include "mf_geom.h"
 #include "mf_telemetry.h"
 #include "mf_platform.h"
 #include "mf_audio.h"
@@ -25,8 +28,8 @@
 #include "mf_ui.h"
 #endif
 
-#define METALFORGE_VERSION_MAJOR 1
-#define METALFORGE_VERSION_MINOR 2
-#define METALFORGE_VERSION_PATCH 0
+#define METALFORGE_VERSION_MAJOR MF_VERSION_MAJOR
+#define METALFORGE_VERSION_MINOR MF_VERSION_MINOR
+#define METALFORGE_VERSION_PATCH MF_VERSION_PATCH
 
 #endif /* METALFORGE_H */

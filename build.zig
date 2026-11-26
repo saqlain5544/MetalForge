@@ -10,16 +10,23 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.cpu.arch == .aarch64) {
+        mf_mod.addAssemblyFile(b.path("src/arm64_asm.S"));
+    }
 
-    // 2. Pure Zig C-ABI static library (`libmetalforge_zig.a`)
+    // 2. Pure Zig C-ABI static library (`libmetalforge_zig.a`, embeds ARM64 NEON ASM on aarch64)
+    const zig_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    if (target.result.cpu.arch == .aarch64) {
+        zig_mod.addAssemblyFile(b.path("src/arm64_asm.S"));
+    }
     const zig_lib = b.addLibrary(.{
         .name = "metalforge_zig",
         .linkage = .static,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/root.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = zig_mod,
     });
     b.installArtifact(zig_lib);
 
@@ -34,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 10 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 12 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
@@ -50,6 +57,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test_text_buffer", .src = "tests/test_text_buffer.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_svg_charts_style", .src = "tests/test_svg_charts_style.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_canvas", .src = "tests/test_canvas.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_oklch", .src = "tests/test_oklch.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_geom_physics", .src = "tests/test_geom_physics.c", .extra_flags = &.{"-lm"} },
     };
 
     for (c_tests) |tc| {
@@ -101,16 +110,21 @@ pub fn build(b: *std.Build) void {
     // 3c. Core Microbenchmarks (`zig build bench`, always ReleaseFast + -O3)
     const bench_zig_lib = if (optimize == .fast)
         zig_lib
-    else
-        b.addLibrary(.{
+    else blk: {
+        const bench_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
+            .target = target,
+            .optimize = .fast,
+        });
+        if (target.result.cpu.arch == .aarch64) {
+            bench_mod.addAssemblyFile(b.path("src/arm64_asm.S"));
+        }
+        break :blk b.addLibrary(.{
             .name = "metalforge_zig_bench",
             .linkage = .static,
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("src/root.zig"),
-                .target = target,
-                .optimize = .fast,
-            }),
+            .root_module = bench_mod,
         });
+    };
 
     const bench_cc_cmd = b.addSystemCommand(&.{
         "clang", "-O3", "-arch", "arm64", "-Wall", "-Wextra", "-Werror",
