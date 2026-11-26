@@ -10,12 +10,16 @@
 #include <string.h>
 #include <time.h>
 #include <simd/simd.h>
+#include "mf_audio.h"
+#include "mf_charts.h"
 #include "mf_concurrent.h"
 #include "mf_flexbox.h"
 #include "mf_layout.h"
 #include "mf_memory.h"
 #include "mf_reactive.h"
 #include "mf_simd.h"
+#include "mf_style.h"
+#include "mf_svg.h"
 #include "mf_text_buffer.h"
 
 static inline simd_float4 mf_r4(MfRect r) {
@@ -425,6 +429,9 @@ typedef enum {
     STUDIO_ACT_TAB_4,
     STUDIO_ACT_TAB_5,
     STUDIO_ACT_TAB_6,
+    STUDIO_ACT_TAB_7,
+    STUDIO_ACT_CYCLE_STYLE,
+    STUDIO_ACT_JUMP_GRAPHS,
     STUDIO_ACT_LOAD_10K_ZIG
 } StudioKeyAction;
 
@@ -441,6 +448,10 @@ static inline void studio_keymap_setup(MfKeymap *km) {
                          STUDIO_ACT_JUMP_IDE, "Jump to IDE & v3 Tab");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'P', MF_MOD_CMD },
                          STUDIO_ACT_OPEN_PALETTE, "Open Command Palette");
+    mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'S', MF_MOD_CMD },
+                         STUDIO_ACT_CYCLE_STYLE, "Cycle Any-Style Preset");
+    mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'G', MF_MOD_CMD },
+                         STUDIO_ACT_JUMP_GRAPHS, "Jump to SVGs & Graphs Tab");
     mf_keymap_bind_chord(km, "editor", cmdK, (MfKeyStroke){ 'L', MF_MOD_CMD },
                          STUDIO_ACT_LOAD_10K_ZIG, "Load 10k-Line Zig Stress Buffer");
 
@@ -454,6 +465,7 @@ static inline void studio_keymap_setup(MfKeymap *km) {
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '4', MF_MOD_CMD }, STUDIO_ACT_TAB_4, "Tab 4");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '5', MF_MOD_CMD }, STUDIO_ACT_TAB_5, "Tab 5");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '6', MF_MOD_CMD }, STUDIO_ACT_TAB_6, "Tab 6");
+    mf_keymap_bind_single(km, "global", (MfKeyStroke){ '7', MF_MOD_CMD }, STUDIO_ACT_TAB_7, "Tab 7");
 }
 
 /* =========================================================================
@@ -664,6 +676,140 @@ static inline bool studio_populate_10k_zig(MfTextBuffer *buf) {
         mf_textbuf_set_cursor(buf, mf_textbuf_line_col_to_byte(buf, 4, 19), false);
     }
     return ok;
+}
+
+/* =========================================================================
+ * 9. MetalForge v4.0 — 100k LTTB Telemetry, 36-Candle OHLC, 5-Node Patch & SVG
+ * ========================================================================= */
+#define STUDIO_LTTB_COUNT 100000u
+#define STUDIO_OHLC_COUNT 36u
+
+static const char *const kStudioGraphNodeNames[5] = {
+    "Karplus Pluck", "SVF Filter", "Stereo Reverb", "3-Band EQ", "Master Out"
+};
+
+static const char *const kStudioGraphNodeSubs[5] = {
+    "Physical String", "2-Pole LPF", "Freeverb 4x2", "RBJ 120/1k/6k", "4-Bus Limiter"
+};
+
+static inline void studio_generate_lttb_telemetry(float *raw, float *ma, uint32_t count, uint32_t seed) {
+    if (!raw || !ma || count == 0u) return;
+    uint32_t rng = seed ? seed : 0x4040C0DEu;
+    double winSum = 0.0;
+    const uint32_t winN = 1024u;
+    float phase = (float)(seed % 37u) * 0.21f;
+
+    for (uint32_t i = 0; i < count; i++) {
+        float t = (float)i / (float)count;
+        rng = rng * 1664525u + 1013904223u;
+        float n01 = (float)((rng >> 8) & 0xFFFFu) / 65536.0f - 0.5f;
+
+        float base = 54.0f
+            + 24.0f * sinf(t * 15.0f + phase)
+            + 12.5f * cosf(t * 41.0f - phase * 0.7f)
+            + 6.5f  * sinf(t * 118.0f + phase * 1.4f);
+
+        /* Periodic telemetry burst transients to showcase LTTB peak preservation */
+        float burst = 0.0f;
+        uint32_t bmod = i % 16667u;
+        if (bmod > 8200u && bmod < 8520u) {
+            float u = (float)(bmod - 8200u) / 320.0f;
+            burst = 18.0f * sinf(u * 3.1415926f) * (((i / 16667u) & 1u) ? 1.0f : -0.85f);
+        }
+
+        float v = base + burst + n01 * 9.5f;
+        raw[i] = v;
+
+        winSum += (double)v;
+        if (i >= winN) {
+            winSum -= (double)raw[i - winN];
+            ma[i] = (float)(winSum / (double)winN);
+        } else {
+            ma[i] = (float)(winSum / (double)(i + 1u));
+        }
+    }
+}
+
+static inline void studio_generate_ohlc(MfOhlcBar *bars, uint32_t count, uint32_t seed) {
+    if (!bars || count == 0u) return;
+    uint32_t rng = seed ? seed : 0x77A4BEEFu;
+    float price = 142.0f;
+    for (uint32_t i = 0; i < count; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        float r1 = (float)((rng >> 8) & 0xFFFFu) / 65536.0f;
+        rng = rng * 1664525u + 1013904223u;
+        float r2 = (float)((rng >> 8) & 0xFFFFu) / 65536.0f;
+        rng = rng * 1664525u + 1013904223u;
+        float r3 = (float)((rng >> 8) & 0xFFFFu) / 65536.0f;
+
+        float trend = 1.9f * sinf((float)i * 0.28f + (float)(seed % 11u) * 0.4f) + 0.35f;
+        float open = price;
+        float delta = trend + (r1 - 0.46f) * 8.4f;
+        float close = fmaxf(88.0f, open + delta);
+        float hiPad = 1.2f + r2 * 4.8f;
+        float loPad = 1.2f + r3 * 4.6f;
+        float high = fmaxf(open, close) + hiPad;
+        float low  = fmaxf(72.0f, fminf(open, close) - loPad);
+        float vol  = 240.0f + fabsf(close - open) * 72.0f + r2 * 220.0f;
+
+        bars[i] = (MfOhlcBar){
+            .open = open,
+            .high = high,
+            .low = low,
+            .close = close,
+            .volume = vol
+        };
+        price = close + (r3 - 0.5f) * 0.9f;
+    }
+}
+
+static inline void studio_setup_audio_node_graph(MfNodeGraph *g) {
+    if (!g) return;
+    mf_graph_init(g);
+
+    /* 5-node staggered left-to-right Audio/GPU Signal Patch inside ~580x274 canvas.
+     * Every edge flows strictly left-to-right so cubic Bezier S-curves are crisp & unobstructed! */
+    const float nw = 102.0f;
+    const float nh = 78.0f;
+    const float xs[5] = { 10.0f, 124.0f, 238.0f, 352.0f, 466.0f };
+    const float ys[5] = { 24.0f, 152.0f,  30.0f, 152.0f,  68.0f };
+
+    int32_t nIds[5];
+    for (int i = 0; i < 5; i++) {
+        nIds[i] = mf_graph_add_node(g, xs[i], ys[i], nw, nh, (uint32_t)i);
+    }
+    if (nIds[0] >= 0) g->nodes[nIds[0]].selected = true;
+
+    /* Typed colored ports (1=Cyan, 2=Emerald, 3=Amber, 4=Magenta) along clean bottom port row */
+    int32_t p0_out = mf_graph_add_port(g, (uint32_t)nIds[0], MF_PORT_OUTPUT, 1u, nw, 62.0f);
+    int32_t p1_in  = mf_graph_add_port(g, (uint32_t)nIds[1], MF_PORT_INPUT,  1u, 0.0f, 62.0f);
+    int32_t p1_out = mf_graph_add_port(g, (uint32_t)nIds[1], MF_PORT_OUTPUT, 2u, nw, 62.0f);
+    int32_t p2_in  = mf_graph_add_port(g, (uint32_t)nIds[2], MF_PORT_INPUT,  2u, 0.0f, 62.0f);
+    int32_t p2_out = mf_graph_add_port(g, (uint32_t)nIds[2], MF_PORT_OUTPUT, 3u, nw, 62.0f);
+    int32_t p3_in  = mf_graph_add_port(g, (uint32_t)nIds[3], MF_PORT_INPUT,  3u, 0.0f, 62.0f);
+    int32_t p3_out = mf_graph_add_port(g, (uint32_t)nIds[3], MF_PORT_OUTPUT, 4u, nw, 62.0f);
+    int32_t p4_in  = mf_graph_add_port(g, (uint32_t)nIds[4], MF_PORT_INPUT,  4u, 0.0f, 62.0f);
+
+    if (p0_out >= 0 && p1_in >= 0) (void)mf_graph_connect(g, (uint32_t)p0_out, (uint32_t)p1_in);
+    if (p1_out >= 0 && p2_in >= 0) (void)mf_graph_connect(g, (uint32_t)p1_out, (uint32_t)p2_in);
+    if (p2_out >= 0 && p3_in >= 0) (void)mf_graph_connect(g, (uint32_t)p2_out, (uint32_t)p3_in);
+    if (p3_out >= 0 && p4_in >= 0) (void)mf_graph_connect(g, (uint32_t)p3_out, (uint32_t)p4_in);
+}
+
+static inline bool studio_parse_emblem_svg(MfSvgDoc *out_doc) {
+    if (!out_doc) return false;
+    static const char *kEmblemXml =
+        "<svg viewBox=\"0 0 120 120\" width=\"120\" height=\"120\">"
+        "  <rect x=\"6\" y=\"6\" width=\"108\" height=\"108\" rx=\"22\" fill=\"#0B1228\" stroke=\"#00F0FF\" stroke-width=\"2.6\"/>"
+        "  <circle cx=\"60\" cy=\"60\" r=\"42\" fill=\"#141B3A\" stroke=\"#FF2A85\" stroke-width=\"2.2\" opacity=\"0.95\"/>"
+        "  <ellipse cx=\"60\" cy=\"60\" rx=\"46\" ry=\"18\" fill=\"none\" stroke=\"#00F0FF\" stroke-width=\"2.0\" opacity=\"0.85\"/>"
+        "  <ellipse cx=\"60\" cy=\"60\" rx=\"18\" ry=\"46\" fill=\"none\" stroke=\"#39FF14\" stroke-width=\"1.8\" opacity=\"0.78\"/>"
+        "  <polygon points=\"60,16 96,38 96,82 60,104 24,82 24,38\" fill=\"none\" stroke=\"#FFE600\" stroke-width=\"2.2\"/>"
+        "  <path d=\"M64 26 L38 64 L57 64 L52 94 L82 54 L62 54 Z\" fill=\"#00F0FF\" stroke=\"#FFFFFF\" stroke-width=\"1.6\"/>"
+        "  <polyline points=\"20,96 34,86 48,94 60,82 72,94 86,86 100,96\" fill=\"none\" stroke=\"#FF2A85\" stroke-width=\"2.4\"/>"
+        "  <circle cx=\"60\" cy=\"60\" r=\"5\" fill=\"#FFE600\"/>"
+        "</svg>";
+    return mf_svg_parse_doc(kEmblemXml, strlen(kEmblemXml), out_doc);
 }
 
 #endif /* STUDIO_HELPERS_H */

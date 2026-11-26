@@ -8,11 +8,12 @@
 #include <time.h>
 
 /* =========================================================================
- * MetalForge Studio v3.0 — Comprehensive Native macOS Companion App
- * Showcases MetalForge v3.0 ("Beyond GPUI"): 120Hz GPU Code Editor,
- * Single-Draw-Call Glyph Atlas, Real-Time Dual-Kawase Backdrop Blur,
- * 2-Pass Zero-Alloc Flexbox, Reactive Signal Store, Chord Keymap,
- * ARM64 NEON SIMD, 15 GPU SDF modes, 100k VirtualList & CoreAudio Synth.
+ * MetalForge Studio v4.0 — Any-Style, SVGs, Graphs, Pro Audio & Zero-Leak Safety
+ * Showcases MetalForge v4.0: 6-Preset Any-Style Design Token Engine, Live
+ * Safety Auditor, 100k LTTB Line/Area Charts, OHLC Candlesticks, GPU Vector
+ * Donut, Interactive Draggable Node-Graph, GPU SVG Tessellator, 64-Band FFT
+ * Spectrum Analyzer, Karplus-Strong/FM/Supersaw/WAV Sample Bank, 4-Bus Mixer,
+ * 120Hz GPU Code Editor, Single-Draw Glyph Atlas & Dual-Kawase Backdrop Blur.
  * ========================================================================= */
 
 static const uint32_t kAccentPalette[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
@@ -51,22 +52,45 @@ static const uint32_t kOklabPairs[3][2] = {
 
 static const char *kCodeLangLabels[4] = { "Zig", "C/ObjC", "JSON", "Markdown" };
 
-static const MfCommandItem kStudioCommands[15] = {
-    { "tab_motion",  "Switch to Motion & Physics",       "Tab 1 · Analytical Springs, Splines & Particles",           "⌘1"      },
-    { "tab_gpu",     "Switch to GPU & Shaders",          "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",     "⌘2"      },
-    { "tab_utf8",    "Switch to UTF-8 & 100k Virtual",   "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",      "⌘3"      },
-    { "tab_simd",    "Switch to SIMD, Memory & Jobs",    "Tab 4 · NEON SIMD, SlabPool, Interner, MPSC & ParFor",    "⌘4"      },
-    { "tab_audio",   "Switch to Audio Synth & UI Kit",   "Tab 5 · Oscilloscope, MIDI ADSR/SVF, Delay FX & A11y",    "⌘5"      },
-    { "tab_ide",     "Switch to IDE & v3 (Beyond GPUI)", "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas", "⌘K ⌘E"   },
-    { "theme",       "Toggle Dark / Light Appearance",   "Appearance · Reactive MfSignalStore Light/Dark toggle",   "⌘K ⌘T"   },
-    { "perf_hud",    "Toggle Performance Profiler HUD",  "Telemetry · Dual-Kawase PerfHUD + Glyph Atlas stats",     "⌘K ⌘H"   },
-    { "hc",          "Toggle High Contrast Mode",        "Accessibility · Boost borders & muted label contrast",    "HC"      },
-    { "rm",          "Toggle Reduced Motion",            "Accessibility · Disable spring overshoot & shimmer",      "RM"      },
-    { "delay_fx",    "Toggle Stereo Ping-Pong Delay FX", "Audio DSP · 220ms cross-coupled stereo feedback delay",   "FX"      },
-    { "midi_chord",  "Play MIDI Major-9 Synth Chord",    "Audio Synth · Polyphonic C4-E4-G4-B4-D5 with 2-pole SVF", "♪"       },
-    { "run_bench",   "Run NEON SIMD & ParallelFor Bench","Performance · Execute NEON + MPSC + JobPool suite",       "⚡"      },
-    { "drawer",      "Open Studio Settings Drawer",      "Overlay · Dual-Kawase slide-over configuration drawer",   "☰"       },
-    { "modal",       "Open About MetalForge v3.0 Modal", "Overlay · Architecture, Atlas, Blur & Flexbox dialog",    "ℹ"       }
+static const char *kStylePresetLabels[7] = {
+    "Default",
+    "Liquid Glass",
+    "Neobrutalist",
+    "Cyberpunk HUD",
+    "Swiss Minimal",
+    "Tactile Hardware",
+    "WCAG AAA"
+};
+
+static const char *kStyleMaterialNames[5] = {
+    "Flat", "Glass", "Blur", "Bevel", "Alum"
+};
+
+static const MfCommandItem kStudioCommands[24] = {
+    { "tab_motion",   "Switch to Motion & Physics",          "Tab 1 · Analytical Springs, Splines & Particles",             "⌘1"      },
+    { "tab_gpu",      "Switch to GPU & Shaders",             "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",       "⌘2"      },
+    { "tab_utf8",     "Switch to UTF-8 & 100k Virtual",      "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",        "⌘3"      },
+    { "tab_simd",     "Switch to SIMD, Memory & Jobs",       "Tab 4 · NEON SIMD, SlabPool, Interner, MPSC & ParFor",      "⌘4"      },
+    { "tab_audio",    "Switch to Pro Audio Studio & UI",     "Tab 5 · 64-Band FFT, Karplus/FM/WAV, 4-Bus Mixer & FX",     "⌘5"      },
+    { "tab_ide",      "Switch to IDE & v3 (Beyond GPUI)",    "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas",  "⌘K ⌘E"   },
+    { "tab_graphs",   "Switch to SVGs & Graphs (v4.0)",      "Tab 7 · 100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery",  "⌘K ⌘G"   },
+    { "style_cycle",  "Cycle Any-Style Preset",              "v4.0 Any-Style · Cycle all 7 built-in design token presets", "⌘K ⌘S"   },
+    { "style_def",    "Style Preset: Default (Light/Dark)",  "v4.0 Any-Style · Classic adaptive macOS Light/Dark theme",  "S0"      },
+    { "style_glass",  "Style Preset: Liquid Glass",          "v4.0 Any-Style · Translucent frosted glass & soft elevation","S1"      },
+    { "style_neo",    "Style Preset: Neobrutalist",          "v4.0 Any-Style · Cream/Yellow, 2.5px ink & hard shadows",   "S2"      },
+    { "style_cyber",  "Style Preset: Cyberpunk HUD",         "v4.0 Any-Style · Obsidian indigo, electric cyan & magenta",  "S3"      },
+    { "style_swiss",  "Style Preset: Swiss Minimal",         "v4.0 Any-Style · Gallery paper, hairlines & Swiss red",      "S4"      },
+    { "style_hw",     "Style Preset: Tactile Hardware",      "v4.0 Any-Style · Anodized aluminum, orange & LED green",     "S5"      },
+    { "style_aaa",    "Style Preset: WCAG AAA Contrast",     "v4.0 Any-Style · Pure black/white >=7:1 AAA accessibility",  "S6"      },
+    { "theme",        "Toggle Dark / Light Appearance",      "Appearance · Reactive MfSignalStore Light/Dark toggle",     "⌘K ⌘T"   },
+    { "perf_hud",     "Toggle Performance Profiler HUD",     "Telemetry · Dual-Kawase PerfHUD + Glyph Atlas stats",       "⌘K ⌘H"   },
+    { "hc",           "Toggle High Contrast Mode",           "Accessibility · Boost borders & muted label contrast",      "HC"      },
+    { "rm",           "Toggle Reduced Motion",               "Accessibility · Disable spring overshoot & shimmer",        "RM"      },
+    { "pro_jam",      "Play Karplus-Strong + FM + WAV Jam",  "Pro Audio · Pluck string, 2-Op FM Rhodes & WAV demo loop",  "♪"       },
+    { "delay_fx",     "Toggle Stereo Ping-Pong Delay FX",    "Audio DSP · 220ms cross-coupled stereo feedback delay",     "FX"      },
+    { "run_bench",    "Run NEON SIMD & ParallelFor Bench",   "Performance · Execute NEON + MPSC + JobPool suite",         "⚡"      },
+    { "drawer",       "Open Studio Settings Drawer",         "Overlay · Dual-Kawase slide-over configuration drawer",     "☰"       },
+    { "modal",        "Open About MetalForge v4.0 Modal",    "Overlay · Architecture, Any-Style, SVG & Pro Audio info",   "ℹ"       }
 };
 
 /* MFMetalView subclass that forwards both X & Y trackpad/wheel scroll deltas to MFUICtx */
@@ -91,10 +115,11 @@ static const MfCommandItem kStudioCommands[15] = {
 @end
 
 @implementation StudioApp {
-    /* Global Chrome & v2.0 Overlays */
+    /* Global Chrome & v2.0/v4.0 Overlays */
     int                   _tab;
     BOOL                  _dark;
     int                   _accentIdx;
+    int                   _stylePresetIdx; /* 0 = Default Light/Dark, 1..6 = MfStylePresetId + 1 */
     BOOL                  _drawerOpen;
     BOOL                  _modalOpen;
     BOOL                  _paletteOpen;
@@ -184,24 +209,35 @@ static const MfCommandItem kStudioCommands[15] = {
     uint64_t           _benchParChecksum;
     uint64_t           _benchMpscTotal;
 
-    /* Tab 4: Audio Oscilloscope, MIDI ADSR/SVF Synth, Ping-Pong Delay, Platform & UI Kit */
-    int   _synthWave;
-    int   _lastNoteIdx;
-    float _synthCutoff;
-    float _synthAttackMs;
-    float _synthReleaseMs;
-    float _delayMs;
-    float _delayFeedback;
-    float _delayWet;
-    float _audioGain;
-    int   _lastSfx;
-    char  _clipboardPreview[96];
-    char  _ioStatus[96];
-    BOOL  _kitToggle;
-    BOOL  _kitAccordion;
-    float _kitProgress;
-    float _kitSpark[14];
-    float _kitBars[5];
+    /* Tab 4: Pro Audio Studio (64-Band FFT, Oscilloscope, Instruments, WAV Bank, 4-Bus FX) & UI Kit */
+    int            _synthWave;
+    int            _lastNoteIdx;
+    float          _synthCutoff;
+    float          _synthAttackMs;
+    float          _synthReleaseMs;
+    float          _delayMs;
+    float          _delayFeedback;
+    float          _delayWet;
+    float          _reverbRoom;
+    float          _reverbWet;
+    float          _eqLowDb;
+    float          _eqMidDb;
+    float          _eqHighDb;
+    BOOL           _compEnabled;
+    float          _audioGain;
+    int            _lastSfx;
+    MfSampleHandle _demoSample;
+    size_t         _demoSampleBytes;
+    uint32_t       _demoSampleFrames;
+    uint32_t       _demoSampleCh;
+    float          _samplePitch;
+    char           _clipboardPreview[96];
+    char           _ioStatus[96];
+    BOOL           _kitToggle;
+    BOOL           _kitAccordion;
+    float          _kitProgress;
+    float          _kitSpark[14];
+    float          _kitBars[5];
 
     /* v3.0 Global Reactive Signal Store & Context-Scoped Chord Keymap */
     StudioReactiveState _reactive;
@@ -219,6 +255,16 @@ static const MfCommandItem kStudioCommands[15] = {
     int                 _flexJustify;  /* 0=Start, 1=Between, 2=Evenly */
     int                 _flexWrap;     /* 0=NoWrap, 1=Wrap */
     float               _flexSolveUs;
+
+    /* Tab 6 (Tab 7 in UI): v4.0 SVGs & Graphs (100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery) */
+    float              *_lttbRaw;
+    float              *_lttbAvg;
+    uint32_t            _lttbSeed;
+    MfOhlcBar           _ohlcBars[STUDIO_OHLC_COUNT];
+    uint32_t            _ohlcSeed;
+    MfNodeGraph         _nodeGraph;
+    MfSvgDoc            _emblemDoc;
+    BOOL                _svgStrokeIcons;
 }
 
 /* =========================================================================
@@ -260,8 +306,107 @@ static const MfCommandItem kStudioCommands[15] = {
     }
 }
 
+- (void)syncActiveTheme {
+    if (_stylePresetIdx > 0 && _stylePresetIdx <= MF_STYLE_PRESET_COUNT) {
+        [_ui applyStylePreset:(MfStylePresetId)(_stylePresetIdx - 1)];
+        _dark = _ui.theme.dark;
+    } else {
+        _ui.theme = _dark ? mf_theme_dark(kAccentPalette[_accentIdx])
+                          : mf_theme_light(kAccentPalette[_accentIdx]);
+        if (self.gfx) self.gfx.clearColor = _ui.theme.bg;
+    }
+}
+
+- (void)selectStylePresetIndex:(int)idx showToast:(BOOL)showToast {
+    _stylePresetIdx = (idx >= 0 && idx <= MF_STYLE_PRESET_COUNT) ? idx : 0;
+    [self syncActiveTheme];
+    if (showToast && _ui) {
+        char msg[80];
+        snprintf(msg, sizeof(msg), "Any-Style Preset: %s", kStylePresetLabels[_stylePresetIdx]);
+        [_ui pushToast:msg accentHex:kAccentPalette[_accentIdx] duration:2.0f];
+    }
+}
+
 - (void)applyDelayParams {
     mf_audio_set_delay(_delayMs, _delayFeedback, _delayWet);
+}
+
+- (void)applyAudioFxRack {
+    mf_audio_set_reverb(_reverbRoom, 0.35f, _reverbWet);
+    mf_audio_set_eq(_eqLowDb, _eqMidDb, _eqHighDb);
+    mf_audio_set_delay(_delayMs, _delayFeedback, _delayWet);
+    if (_compEnabled) {
+        mf_audio_set_compressor(-14.0f, 4.0f, 8.0f, 120.0f, 2.5f);
+    } else {
+        mf_audio_set_compressor(0.0f, 1.0f, 10.0f, 100.0f, 0.0f);
+    }
+}
+
+- (void)reloadDemoWavSample {
+    if (mf_audio_sample_is_valid(_demoSample)) {
+        mf_audio_sample_release(_demoSample);
+        _demoSample = (MfSampleHandle){ 0, 0 };
+    }
+    size_t need = 0;
+    (void)mf_audio_generate_demo_wav(NULL, 0, &need);
+    if (need > 0) {
+        uint8_t *wavBuf = (uint8_t *)malloc(need);
+        if (wavBuf) {
+            size_t written = 0;
+            if (mf_audio_generate_demo_wav(wavBuf, need, &written) && written > 0) {
+                _demoSample = mf_audio_sample_load_wav(wavBuf, written);
+                _demoSampleBytes = written;
+                _demoSampleFrames = 0;
+                _demoSampleCh = 0;
+                mf_audio_sample_info(_demoSample, &_demoSampleFrames, &_demoSampleCh);
+            }
+            free(wavBuf);
+        }
+    }
+}
+
+- (void)triggerKarplusChord {
+    static const float kNotes[4] = { 55.0f, 62.0f, 67.0f, 71.0f };
+    static const float kPans[4]  = { -0.55f, -0.18f, 0.18f, 0.55f };
+    for (int i = 0; i < 4; i++) {
+        mf_audio_play_pluck(kNotes[i], 0.992f, 0.78f, kPans[i], _audioGain * 0.52f);
+    }
+}
+
+- (void)triggerFmRhodesChord {
+    static const float kNotes[4] = { 60.0f, 64.0f, 67.0f, 71.0f };
+    static const float kPans[4]  = { -0.48f, -0.16f, 0.16f, 0.48f };
+    for (int i = 0; i < 4; i++) {
+        mf_audio_play_fm(kNotes[i], 2.0f, 3.2f, 1.15f, kPans[i], _audioGain * 0.42f);
+    }
+}
+
+- (void)triggerSupersawChord {
+    static const float kNotes[3] = { 48.0f, 55.0f, 64.0f };
+    static const float kPans[3]  = { -0.45f, 0.0f, 0.45f };
+    for (int i = 0; i < 3; i++) {
+        mf_audio_play_pad(kNotes[i], 14.0f, fmaxf(900.0f, _synthCutoff), 0.08f, 0.55f, kPans[i], _audioGain * 0.36f);
+    }
+}
+
+- (void)primeProAudioStudioOffline {
+    [self applyAudioFxRack];
+    mf_audio_set_master_gain(_audioGain);
+    mf_audio_reset_voices();
+    mf_audio_play_pluck(52.0f, 0.994f, 0.86f, -0.55f, 0.62f);
+    mf_audio_play_pluck(64.0f, 0.994f, 0.84f,  0.55f, 0.58f);
+    mf_audio_play_fm(60.0f, 2.0f, 3.8f, 1.4f, -0.25f, 0.48f);
+    mf_audio_play_fm(71.0f, 3.0f, 4.2f, 1.2f,  0.25f, 0.44f);
+    mf_audio_play_pad(48.0f, 16.0f, 3600.0f, 0.01f, 0.7f, 0.0f, 0.34f);
+    if (mf_audio_sample_is_valid(_demoSample)) {
+        mf_audio_sample_play(_demoSample, MF_AUDIO_BUS_MUSIC, 0.55f, 0.0f, _samplePitch, false);
+    }
+    mf_audio_play(MF_SFX_SUCCESS_CHIME, 1.0f, 0.15f);
+    /* Render 4 blocks offline so FFT 64-band spectrum, oscilloscope & MUSIC/SFX/MASTER bus meters are vibrant */
+    float tmpL[512], tmpR[512];
+    for (int b = 0; b < 4; b++) {
+        mf_audio_render_offline(tmpL, tmpR, 512);
+    }
 }
 
 - (void)playMidiNoteAtIndex:(int)idx {
@@ -276,7 +421,7 @@ static const MfCommandItem kStudioCommands[15] = {
 - (void)playMaj9ChordWithOfflinePrime:(BOOL)primeScope {
     static const int kChord[5] = { 60, 64, 67, 71, 74 };
     static const float kPans[5] = { -0.65f, -0.32f, 0.0f, 0.32f, 0.65f };
-    [self applyDelayParams];
+    [self applyAudioFxRack];
     if (primeScope) mf_audio_reset_voices();
     float noteGain = primeScope ? 0.56f : (_audioGain * 0.28f);
     for (int i = 0; i < 5; i++) {
@@ -286,7 +431,9 @@ static const MfCommandItem kStudioCommands[15] = {
     }
     _lastNoteIdx = 2;
     if (primeScope) {
-        /* Render 3 blocks offline so headless snapshots show authentic stereo synth waveform & VU peaks */
+        mf_audio_play_pluck(64.0f, 0.992f, 0.80f, -0.35f, 0.45f);
+        mf_audio_play(MF_SFX_SUCCESS_CHIME, 1.0f, 0.2f);
+        /* Render 3 blocks offline so headless snapshots show authentic stereo synth waveform, FFT & VU peaks */
         float tmpL[512], tmpR[512];
         for (int b = 0; b < 3; b++) {
             mf_audio_render_offline(tmpL, tmpR, 512);
@@ -446,7 +593,9 @@ static const MfCommandItem kStudioCommands[15] = {
 - (void)handleKeymapAction:(uint32_t)act {
     switch ((StudioKeyAction)act) {
         case STUDIO_ACT_TOGGLE_THEME:
+            _stylePresetIdx = 0;
             _dark = !_dark;
+            [self syncActiveTheme];
             studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
             [_ui pushToast:(_dark ? "Chord ⌘K ⌘T · Dark Theme" : "Chord ⌘K ⌘T · Light Theme")
                  accentHex:kAccentPalette[_accentIdx] duration:2.0f];
@@ -461,6 +610,14 @@ static const MfCommandItem kStudioCommands[15] = {
             studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
             [_ui pushToast:"Chord ⌘K ⌘E · IDE & v3 Tab" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
             break;
+        case STUDIO_ACT_JUMP_GRAPHS:
+            _tab = 6;
+            studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+            [_ui pushToast:"Chord ⌘K ⌘G · SVGs & Graphs Tab" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
+            break;
+        case STUDIO_ACT_CYCLE_STYLE:
+            [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES];
+            break;
         case STUDIO_ACT_OPEN_PALETTE:
             _paletteOpen = !_paletteOpen;
             break;
@@ -470,6 +627,7 @@ static const MfCommandItem kStudioCommands[15] = {
         case STUDIO_ACT_TAB_4: _tab = 3; break;
         case STUDIO_ACT_TAB_5: _tab = 4; break;
         case STUDIO_ACT_TAB_6: _tab = 5; break;
+        case STUDIO_ACT_TAB_7: _tab = 6; break;
         case STUDIO_ACT_LOAD_10K_ZIG:
             [self loadCode10kStress];
             break;
@@ -485,42 +643,57 @@ static const MfCommandItem kStudioCommands[15] = {
         case 1: _tab = 1; [_ui pushToast:"Switched to GPU & Shaders (13 SDF)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 2: _tab = 2; [_ui pushToast:"Switched to UTF-8 & 100k VirtualList" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 3: _tab = 3; [_ui pushToast:"Switched to SIMD, SlabPool & MPSC" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
-        case 4: _tab = 4; [_ui pushToast:"Switched to Audio Synth & Scope" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
+        case 4: _tab = 4; [_ui pushToast:"Switched to Pro Audio Studio & UI" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 5: _tab = 5; [_ui pushToast:"Switched to IDE & v3 (Beyond GPUI)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
-        case 6:
+        case 6: _tab = 6; [_ui pushToast:"Switched to SVGs & Graphs (v4.0)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
+        case 7: [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES]; break;
+        case 8:  [self selectStylePresetIndex:0 showToast:YES]; break;
+        case 9:  [self selectStylePresetIndex:1 showToast:YES]; break;
+        case 10: [self selectStylePresetIndex:2 showToast:YES]; break;
+        case 11: [self selectStylePresetIndex:3 showToast:YES]; break;
+        case 12: [self selectStylePresetIndex:4 showToast:YES]; break;
+        case 13: [self selectStylePresetIndex:5 showToast:YES]; break;
+        case 14: [self selectStylePresetIndex:6 showToast:YES]; break;
+        case 15:
+            _stylePresetIdx = 0;
             _dark = !_dark;
+            [self syncActiveTheme];
             [_ui pushToast:(_dark ? "Dark Theme Active" : "Light Theme Active") accentHex:kAccentPalette[_accentIdx] duration:2.0f];
             break;
-        case 7:
+        case 16:
             _perfHudOpen = !_perfHudOpen;
             [_ui pushToast:(_perfHudOpen ? "PerfHUD Overlay Enabled" : "PerfHUD Hidden") accentHex:0x10B981 duration:2.0f];
             break;
-        case 8:
+        case 17:
             _ui.highContrast = !_ui.highContrast;
             [_ui pushToast:(_ui.highContrast ? "High Contrast Enabled" : "High Contrast Off") accentHex:0x8B5CF6 duration:2.0f];
             break;
-        case 9:
+        case 18:
             _ui.reducedMotion = !_ui.reducedMotion;
             [_ui pushToast:(_ui.reducedMotion ? "Reduced Motion Enabled" : "Full 120Hz Springs") accentHex:0x0284C7 duration:2.0f];
             break;
-        case 10:
+        case 19:
+            [self triggerKarplusChord];
+            [self triggerFmRhodesChord];
+            if (mf_audio_sample_is_valid(_demoSample)) {
+                mf_audio_sample_play(_demoSample, MF_AUDIO_BUS_MUSIC, _audioGain * 0.65f, 0.0f, _samplePitch, false);
+            }
+            [_ui pushToast:"Playing Karplus-Strong + FM + WAV Jam" accentHex:0x10B981 duration:2.0f];
+            break;
+        case 20:
             _delayWet = (_delayWet > 0.05f) ? 0.0f : 0.38f;
-            [self applyDelayParams];
+            [self applyAudioFxRack];
             [_ui pushToast:(_delayWet > 0.05f ? "Stereo Ping-Pong Delay ON" : "Stereo Delay Bypassed") accentHex:0xF59E0B duration:2.0f];
             break;
-        case 11:
-            [self playMaj9ChordWithOfflinePrime:NO];
-            [_ui pushToast:"Playing MIDI Maj9 Chord (SVF)" accentHex:0x10B981 duration:2.0f];
-            break;
-        case 12:
+        case 21:
             _tab = 3;
             [self runV2BenchmarkSuite];
             [_ui pushToast:"NEON SIMD + ParallelFor Bench Done" accentHex:0x0284C7 duration:2.2f];
             break;
-        case 13:
+        case 22:
             _drawerOpen = YES;
             break;
-        case 14:
+        case 23:
             _modalOpen = YES;
             break;
         default:
@@ -530,9 +703,11 @@ static const MfCommandItem kStudioCommands[15] = {
 }
 
 - (void)initState {
+    mf_safety_reset();
     _tab = 0;
     _dark = NO;
     _accentIdx = 0;
+    _stylePresetIdx = 0;
     _drawerOpen = NO;
     _modalOpen = NO;
     _paletteOpen = NO;
@@ -644,19 +819,31 @@ static const MfCommandItem kStudioCommands[15] = {
     studio_tb_init(&_tripleBuf);
     [self runV2BenchmarkSuite];
 
-    /* Tab 4 */
+    /* Tab 4: Pro Audio Studio */
     _synthWave = MF_WAVE_SAW;
     _lastNoteIdx = 2;
-    _synthCutoff = 2400.0f;
+    _synthCutoff = 2600.0f;
     _synthAttackMs = 12.0f;
     _synthReleaseMs = 260.0f;
     _delayMs = 220.0f;
-    _delayFeedback = 0.42f;
-    _delayWet = 0.34f;
-    _audioGain = 0.78f;
+    _delayFeedback = 0.40f;
+    _delayWet = 0.28f;
+    _reverbRoom = 0.72f;
+    _reverbWet = 0.28f;
+    _eqLowDb = 2.5f;
+    _eqMidDb = -0.5f;
+    _eqHighDb = 3.0f;
+    _compEnabled = YES;
+    _audioGain = 0.80f;
     _lastSfx = 4;
+    _demoSample = (MfSampleHandle){ 0, 0 };
+    _demoSampleBytes = 0;
+    _demoSampleFrames = 0;
+    _demoSampleCh = 0;
+    _samplePitch = 1.00f;
     mf_audio_set_master_gain(_audioGain);
-    [self applyDelayParams];
+    [self applyAudioFxRack];
+    [self reloadDemoWavSample];
 
     snprintf(_clipboardPreview, sizeof(_clipboardPreview), "Ready · Click Copy or Paste");
     snprintf(_ioStatus, sizeof(_ioStatus), "Atomic temp+rename ready");
@@ -686,9 +873,26 @@ static const MfCommandItem kStudioCommands[15] = {
     _flexJustify = 2;  /* Evenly */
     _flexWrap = 1;     /* Wrap */
     _flexSolveUs = 1.4f;
+
+    /* Tab 6 (Tab 7 in UI): v4.0 SVGs & Graphs */
+    _lttbSeed = 4040u;
+    _lttbRaw = (float *)malloc((size_t)STUDIO_LTTB_COUNT * sizeof(float));
+    _lttbAvg = (float *)malloc((size_t)STUDIO_LTTB_COUNT * sizeof(float));
+    studio_generate_lttb_telemetry(_lttbRaw, _lttbAvg, STUDIO_LTTB_COUNT, _lttbSeed);
+    _ohlcSeed = 777u;
+    studio_generate_ohlc(_ohlcBars, STUDIO_OHLC_COUNT, _ohlcSeed);
+    studio_setup_audio_node_graph(&_nodeGraph);
+    studio_parse_emblem_svg(&_emblemDoc);
+    _svgStrokeIcons = NO;
 }
 
 - (void)cleanupResources {
+    if (mf_audio_sample_is_valid(_demoSample)) {
+        mf_audio_sample_release(_demoSample);
+        _demoSample = (MfSampleHandle){ 0, 0 };
+    }
+    if (_lttbRaw) { free(_lttbRaw); _lttbRaw = NULL; }
+    if (_lttbAvg) { free(_lttbAvg); _lttbAvg = NULL; }
     mf_frame_arena_destroy(&_frameArena);
     studio_slab_destroy(&_slab);
     if (_interner)  { mf_intern_destroy(_interner);       _interner  = NULL; }
@@ -1914,38 +2118,125 @@ static const MfCommandItem kStudioCommands[15] = {
 }
 
 /* =========================================================================
- * Tab 4: Audio Oscilloscope, MIDI ADSR/SVF Synth, Delay FX, Platform & UI Kit
+ * Tab 4 (Tab 5 in UI): Pro Audio Studio (64-Band FFT, Oscilloscope, Karplus,
+ * FM Rhodes, Supersaw, WAV Sample Bank, 4-Bus Mixer, FX Rack) & UI Kit
  * ========================================================================= */
 - (BOOL)drawAudioUiTab:(MFMetalContext *)ctx area:(MfRect)area {
-    MfRect topRow = mf_rect_split_top(&area, 416.0f, 14.0f);
+    float halfW[2]  = { 1.0f, 1.0f };
+    float thirdW[3] = { 1.0f, 1.0f, 1.0f };
+    float fourW[4]  = { 1.0f, 1.0f, 1.0f, 1.0f };
+
+    MfRect visRow  = mf_rect_split_top(&area, 194.0f, 12.0f);
+    MfRect midRow  = mf_rect_split_top(&area, 294.0f, 12.0f);
     MfRect botCard = area;
-    float halfW[2] = { 1, 1 };
-    float thirdW[3] = { 1, 1, 1 };
-    MfRect topCols[2];
-    mf_layout_hstack(topRow, halfW, 2, 16.0f, topCols);
 
-    /* --- Top-Left: Live CoreAudio Oscilloscope + MIDI ADSR/SVF Synth + Ping-Pong Delay --- */
-    [_ui card:mf_r4(topCols[0]) title:"CoreAudio Oscilloscope · MIDI ADSR/SVF Synth · Ping-Pong Delay" elevation:9.0f];
-    MfRect aArea = mf_rect_pad(topCols[0], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    /* --- Row 1: 64-Band Real-Time FFT Spectrum Analyzer + Stereo Oscilloscope & 4-Bus Meters --- */
+    float visW[2] = { 1.24f, 1.0f };
+    MfRect visCols[2];
+    mf_layout_hstack(visRow, visW, 2, 14.0f, visCols);
 
-    /* 1. Live CoreAudio Oscilloscope & Stereo VU Meter */
-    MfRect scopeR = mf_rect_split_top(&aArea, 114.0f, 8.0f);
-    [_ui oscilloscope:mf_r4(scopeR) title:"Live Stereo Oscilloscope & VU Meter" color:_ui.theme.accent];
+    simd_float4 fftLow  = _ui.theme.accent;
+    simd_float4 fftHigh = (_stylePresetIdx > 0)
+        ? mf_c4_to_simd([_ui currentStyle].accent2)
+        : _ui.theme.success;
+    [_ui spectrumAnalyzer:"v4_pro_fft_spectrum"
+                     rect:mf_r4(visCols[0])
+                    title:"64-Band Real-Time FFT Spectrum Analyzer"
+                 colorLow:fftLow
+                colorHigh:fftHigh];
 
-    /* 2. Oscillator Wave Selector + Polyphonic Chord Trigger */
-    MfRect waveRow = mf_rect_split_top(&aArea, 28.0f, 8.0f);
-    MfRect chordBtn = mf_rect_split_right(&waveRow, 152.0f, 8.0f);
-    [_ui segmentedControl:"synth_wave" rect:mf_r4(waveRow) labels:kWaveNames count:4 selected:&_synthWave];
-    if ([_ui button:"Play Maj9 Chord ♪" rect:mf_r4(chordBtn) variant:MF_BTN_PRIMARY]) {
-        [self playMaj9ChordWithOfflinePrime:NO];
-        [_ui pushToast:"Polyphonic Maj9 Chord (SVF + Delay)" accentHex:0x10B981 duration:1.8f];
+    [_ui card:mf_r4(visCols[1]) title:"Oscilloscope & Live 4-Bus RMS/Peak Meters" elevation:8.0f];
+    MfRect scArea = mf_rect_pad(visCols[1], (MfEdgeInsets){ 36.0f, 12.0f, 10.0f, 12.0f });
+    MfRect scopeR = mf_rect_split_top(&scArea, 90.0f, 8.0f);
+    [_ui oscilloscope:mf_r4(scopeR) title:"Stereo Output Scope" color:_ui.theme.accent];
+
+    /* Live MUSIC / SFX / MASTER Bus RMS & Peak Bars (mf_audio_bus_meter) */
+    static const MfAudioBus kBusIds[3] = { MF_AUDIO_BUS_MUSIC, MF_AUDIO_BUS_SFX, MF_AUDIO_BUS_MASTER };
+    static const char *kBusNames[3]    = { "MUSIC", "SFX", "MASTER" };
+    simd_float4 busCols[3] = { _ui.theme.accent, _ui.theme.warning, _ui.theme.success };
+    float busRowH = fmaxf(14.0f, scArea.h / 3.0f);
+    for (int b = 0; b < 3; b++) {
+        float pkL = 0.0f, pkR = 0.0f, rmsL = 0.0f, rmsR = 0.0f;
+        mf_audio_bus_meter(kBusIds[b], &pkL, &pkR, &rmsL, &rmsR);
+        float pk  = fminf(1.0f, fmaxf(pkL, pkR));
+        float rms = fminf(1.0f, fmaxf(rmsL, rmsR));
+        float by  = scArea.y + (float)b * busRowH;
+        float midY = by + busRowH * 0.5f;
+
+        [ctx drawText:kBusNames[b] x:scArea.x y:midY align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f
+                 clip:mf_no_clip() overlay:NO];
+
+        float trackX = scArea.x + 52.0f;
+        float trackW = fmaxf(40.0f, scArea.w - 114.0f);
+        float trackH = 8.0f;
+        float trackY = midY - trackH * 0.5f;
+        [ctx drawRoundedRect:simd_make_float4(trackX, trackY, trackW, trackH)
+                        fill:_ui.theme.pill border:_ui.theme.border
+                      radius:4.0f borderWidth:0.8f clip:mf_no_clip() overlay:NO];
+        if (rms > 0.004f) {
+            [ctx drawRoundedRect:simd_make_float4(trackX, trackY, fmaxf(4.0f, trackW * rms), trackH)
+                            fill:busCols[b] border:simd_make_float4(0)
+                          radius:4.0f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+        }
+        if (pk > 0.008f) {
+            float px = trackX + fminf(trackW - 3.0f, trackW * pk);
+            [ctx drawRoundedRect:simd_make_float4(px, trackY - 1.0f, 3.0f, trackH + 2.0f)
+                            fill:_ui.theme.danger border:simd_make_float4(0)
+                          radius:1.5f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+        }
+        char dbStr[24];
+        if (pk > 0.001f) snprintf(dbStr, sizeof(dbStr), "%+.0fdB", 20.0f * log10f(pk));
+        else snprintf(dbStr, sizeof(dbStr), "-inf");
+        [ctx drawText:dbStr x:(scArea.x + scArea.w) y:midY align:MF_ALIGN_RIGHT
+                 font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_primary alpha:0.92f
+                 clip:mf_no_clip() overlay:NO];
     }
 
-    /* 3. Interactive 1-Octave MIDI Piano Keys (mf_audio_play_note) */
-    MfRect keysRow = mf_rect_split_top(&aArea, 42.0f, 8.0f);
+    /* --- Row 2: Expressive Instruments + WAV Sample Bank (Left) | Studio FX Rack (Right) --- */
+    float midW[2] = { 1.06f, 0.94f };
+    MfRect midCols[2];
+    mf_layout_hstack(midRow, midW, 2, 14.0f, midCols);
+
+    /* Left Card: Expressive Instruments & Generational WAV Sample Bank */
+    [_ui card:mf_r4(midCols[0]) title:"Expressive Instruments & WAV Sample Bank" elevation:8.0f];
+    MfRect instA = mf_rect_pad(midCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
+
+    /* 1. v4 Expressive Instrument Pads */
+    MfRect padRow = mf_rect_split_top(&instA, 30.0f, 7.0f);
+    MfRect pads[4];
+    mf_layout_hstack(padRow, fourW, 4, 6.0f, pads);
+    if ([_ui button:"Karplus Pluck" rect:mf_r4(pads[0]) variant:MF_BTN_PRIMARY]) {
+        [self triggerKarplusChord];
+        [_ui pushToast:"Karplus-Strong Plucked String (4-voice)" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
+    }
+    if ([_ui button:"FM Rhodes" rect:mf_r4(pads[1]) variant:MF_BTN_SECONDARY]) {
+        [self triggerFmRhodesChord];
+        [_ui pushToast:"2-Op FM Rhodes / Bell Chord" accentHex:0x10B981 duration:1.8f];
+    }
+    if ([_ui button:"Supersaw Pad" rect:mf_r4(pads[2]) variant:MF_BTN_SECONDARY]) {
+        [self triggerSupersawChord];
+        [_ui pushToast:"3-Osc Detuned Stereo Supersaw Pad" accentHex:0x8B5CF6 duration:1.8f];
+    }
+    if ([_ui button:"Full Studio Jam" rect:mf_r4(pads[3]) variant:MF_BTN_PILL]) {
+        [self primeProAudioStudioOffline];
+        [_ui pushToast:"Karplus + FM + Pad + WAV Loop Active" accentHex:0xF59E0B duration:1.8f];
+    }
+
+    /* 2. Classic Polyphonic Synth Wave + Maj9 Trigger */
+    MfRect waveRow = mf_rect_split_top(&instA, 26.0f, 6.0f);
+    MfRect chordBtn = mf_rect_split_right(&waveRow, 126.0f, 8.0f);
+    [_ui segmentedControl:"synth_wave" rect:mf_r4(waveRow) labels:kWaveNames count:4 selected:&_synthWave];
+    if ([_ui button:"Maj9 Chord ♪" rect:mf_r4(chordBtn) variant:MF_BTN_PRIMARY]) {
+        [self playMaj9ChordWithOfflinePrime:NO];
+        [_ui pushToast:"Polyphonic Maj9 Synth Chord" accentHex:0x10B981 duration:1.8f];
+    }
+
+    /* 3. Interactive 1-Octave MIDI Piano Keys */
+    MfRect keysRow = mf_rect_split_top(&instA, 30.0f, 8.0f);
     float keyW[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
     MfRect keyBtns[8];
-    mf_layout_hstack(keysRow, keyW, 8, 5.0f, keyBtns);
+    mf_layout_hstack(keysRow, keyW, 8, 4.0f, keyBtns);
     for (int i = 0; i < 8; i++) {
         MfButtonVariant v = (i == _lastNoteIdx) ? MF_BTN_PRIMARY : MF_BTN_SECONDARY;
         if ([_ui button:kNoteNames[i] rect:mf_r4(keyBtns[i]) variant:v]) {
@@ -1953,138 +2244,145 @@ static const MfCommandItem kStudioCommands[15] = {
         }
     }
 
-    /* 4. Synth ADSR & 2-Pole SVF Lowpass Sliders */
-    MfRect adsrRow = mf_rect_split_top(&aArea, 36.0f, 8.0f);
-    MfRect adsrSl[3];
-    mf_layout_hstack(adsrRow, thirdW, 3, 8.0f, adsrSl);
-    [_ui slider:"SVF Cutoff" id:"syn_cut" rect:mf_r4(adsrSl[0]) value:&_synthCutoff    min:250.0f max:8000.0f format:"%.0f Hz"];
-    [_ui slider:"Attack"     id:"syn_atk" rect:mf_r4(adsrSl[1]) value:&_synthAttackMs  min:4.0f   max:250.0f  format:"%.0f ms"];
-    [_ui slider:"Release"    id:"syn_rel" rect:mf_r4(adsrSl[2]) value:&_synthReleaseMs min:40.0f  max:800.0f  format:"%.0f ms"];
+    /* 4. WAV Sample Bank Demo Pad with Generational Handle Badge & Pitch Slider */
+    MfRect wavBox = mf_rect_split_top(&instA, 92.0f, 7.0f);
+    [ctx drawRoundedRect:mf_r4(wavBox) fill:_ui.theme.pill border:_ui.theme.border
+                  radius:(_stylePresetIdx > 0 ? [_ui currentStyle].radius_sm : 8.0f)
+             borderWidth:(_stylePresetIdx > 0 ? fminf(2.0f, [_ui currentStyle].border_width) : 1.0f)
+                    clip:mf_no_clip() overlay:NO];
+    MfRect wavIn = mf_rect_inset(wavBox, 10.0f, 8.0f);
 
-    /* 5. Stereo Ping-Pong Delay FX Sliders (mf_audio_set_delay) */
-    MfRect delRow = mf_rect_split_top(&aArea, 36.0f, 8.0f);
+    MfRect wavTop = mf_rect_split_top(&wavIn, 26.0f, 8.0f);
+    MfRect playWavBtn = mf_rect_split_left(&wavTop, 134.0f, 6.0f);
+    MfRect relWavBtn  = mf_rect_split_left(&wavTop, 74.0f, 8.0f);
+    if ([_ui button:"▶ Play WAV Bank" rect:mf_r4(playWavBtn) variant:MF_BTN_PRIMARY]) {
+        if (!mf_audio_sample_is_valid(_demoSample)) [self reloadDemoWavSample];
+        if (mf_audio_sample_is_valid(_demoSample)) {
+            mf_audio_sample_play(_demoSample, MF_AUDIO_BUS_MUSIC, _audioGain * 0.85f, 0.0f, _samplePitch, false);
+            [_ui pushToast:"Playing 48kHz Stereo WAV Sample Loop" accentHex:0x10B981 duration:1.8f];
+        }
+    }
+    if ([_ui button:"Reload" rect:mf_r4(relWavBtn) variant:MF_BTN_SECONDARY]) {
+        [self reloadDemoWavSample];
+        [_ui pushToast:"Reloaded WAV (generation bumped)" accentHex:0x0284C7 duration:1.8f];
+    }
+    char handleLbl[48];
+    if (mf_audio_sample_is_valid(_demoSample)) {
+        snprintf(handleLbl, sizeof(handleLbl), "Handle #%u·g%u (%.0fKB)",
+                 _demoSample.index, _demoSample.gen, (float)_demoSampleBytes / 1024.0f);
+    } else {
+        snprintf(handleLbl, sizeof(handleLbl), "Handle Invalid");
+    }
+    [_ui badge:handleLbl x:wavTop.x y:(wavTop.y + 2.0f) colorHex:(mf_audio_sample_is_valid(_demoSample) ? 0x10B981 : 0xEF4444)];
+
+    [_ui slider:"WAV Pitch / Playback Rate" id:"aud_spitch" rect:mf_r4(wavIn)
+          value:&_samplePitch min:0.50f max:2.00f format:"%.2fx"];
+
+    /* 5. Master Gain Slider + SVF Cutoff */
+    MfRect gainCols[2];
+    mf_layout_hstack(instA, halfW, 2, 10.0f, gainCols);
+    float gainPct = _audioGain * 100.0f;
+    if ([_ui slider:"Master Bus Gain" id:"aud_gain" rect:mf_r4(gainCols[0]) value:&gainPct min:0.0f max:100.0f format:"%.0f%%"]) {
+        _audioGain = gainPct / 100.0f;
+        mf_audio_set_master_gain(_audioGain);
+        mf_audio_bus_set(MF_AUDIO_BUS_MASTER, _audioGain * 1.25f, 0.0f, !_soundEnabled);
+    }
+    [_ui slider:"Synth SVF Cutoff" id:"syn_cut" rect:mf_r4(gainCols[1]) value:&_synthCutoff min:300.0f max:8000.0f format:"%.0f Hz"];
+
+    /* Right Card: Studio FX Rack (Reverb · 3-Band EQ · Ping-Pong Delay · Compressor) */
+    [_ui card:mf_r4(midCols[1]) title:"4-Bus FX Rack (Reverb · 3-Band EQ · Delay · Comp)" elevation:8.0f];
+    MfRect fxA = mf_rect_pad(midCols[1], (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
+    BOOL fxChanged = NO;
+
+    /* 1. Stereo Reverb (mf_audio_set_reverb) */
+    MfRect revRow = mf_rect_split_top(&fxA, 36.0f, 8.0f);
+    MfRect revSl[2];
+    mf_layout_hstack(revRow, halfW, 2, 10.0f, revSl);
+    float roomPct = _reverbRoom * 100.0f;
+    if ([_ui slider:"Reverb Room" id:"fx_rroom" rect:mf_r4(revSl[0]) value:&roomPct min:10.0f max:95.0f format:"%.0f%%"]) {
+        _reverbRoom = roomPct / 100.0f; fxChanged = YES;
+    }
+    float revWetPct = _reverbWet * 100.0f;
+    if ([_ui slider:"Reverb Wet" id:"fx_rwet" rect:mf_r4(revSl[1]) value:&revWetPct min:0.0f max:100.0f format:"%.0f%%"]) {
+        _reverbWet = revWetPct / 100.0f; fxChanged = YES;
+    }
+
+    /* 2. 3-Band RBJ Stereo EQ (mf_audio_set_eq) */
+    MfRect eqRow = mf_rect_split_top(&fxA, 36.0f, 8.0f);
+    MfRect eqSl[3];
+    mf_layout_hstack(eqRow, thirdW, 3, 12.0f, eqSl);
+    if ([_ui slider:"EQ Lo"  id:"fx_eql" rect:mf_r4(eqSl[0]) value:&_eqLowDb  min:-12.0f max:12.0f format:"%+.1fdB"]) fxChanged = YES;
+    if ([_ui slider:"EQ Mid" id:"fx_eqm" rect:mf_r4(eqSl[1]) value:&_eqMidDb  min:-12.0f max:12.0f format:"%+.1fdB"]) fxChanged = YES;
+    if ([_ui slider:"EQ Hi"  id:"fx_eqh" rect:mf_r4(eqSl[2]) value:&_eqHighDb min:-12.0f max:12.0f format:"%+.1fdB"]) fxChanged = YES;
+
+    /* 3. Stereo Ping-Pong Delay (mf_audio_set_delay) */
+    MfRect delRow = mf_rect_split_top(&fxA, 36.0f, 8.0f);
     MfRect delSl[3];
-    mf_layout_hstack(delRow, thirdW, 3, 8.0f, delSl);
-    BOOL delChanged = NO;
-    if ([_ui slider:"Delay Time" id:"fx_dms" rect:mf_r4(delSl[0]) value:&_delayMs min:20.0f max:480.0f format:"%.0f ms"]) delChanged = YES;
+    mf_layout_hstack(delRow, thirdW, 3, 12.0f, delSl);
+    if ([_ui slider:"Delay" id:"fx_dms" rect:mf_r4(delSl[0]) value:&_delayMs min:20.0f max:480.0f format:"%.0fms"]) fxChanged = YES;
     float fbPct = _delayFeedback * 100.0f;
-    if ([_ui slider:"Feedback"   id:"fx_fb"  rect:mf_r4(delSl[1]) value:&fbPct    min:0.0f  max:80.0f  format:"%.0f%%"]) { _delayFeedback = fbPct / 100.0f; delChanged = YES; }
+    if ([_ui slider:"Fdbk"  id:"fx_fb"  rect:mf_r4(delSl[1]) value:&fbPct    min:0.0f  max:80.0f  format:"%.0f%%"]) {
+        _delayFeedback = fbPct / 100.0f; fxChanged = YES;
+    }
     float wetPct = _delayWet * 100.0f;
-    if ([_ui slider:"Delay Wet"  id:"fx_wet" rect:mf_r4(delSl[2]) value:&wetPct   min:0.0f  max:100.0f format:"%.0f%%"]) { _delayWet = wetPct / 100.0f; delChanged = YES; }
-    if (delChanged) [self applyDelayParams];
+    if ([_ui slider:"Wet"   id:"fx_wet" rect:mf_r4(delSl[2]) value:&wetPct   min:0.0f  max:100.0f format:"%.0f%%"]) {
+        _delayWet = wetPct / 100.0f; fxChanged = YES;
+    }
 
-    /* 6. Compact Procedural SFX Trigger Strip + Master Gain */
-    MfRect sfxRow = mf_rect_split_top(&aArea, 26.0f, 6.0f);
+    /* 4. Dynamics Compressor Toggle + Quick Reset Buttons */
+    MfRect compRow = mf_rect_split_top(&fxA, 28.0f, 8.0f);
+    MfRect resetBtn = mf_rect_split_right(&compRow, 82.0f, 6.0f);
+    MfRect flatBtn  = mf_rect_split_right(&compRow, 74.0f, 8.0f);
+    if ([_ui toggle:"Bus Compressor (4:1)" id:"fx_comp" rect:mf_r4(compRow) value:&_compEnabled]) {
+        fxChanged = YES;
+    }
+    if ([_ui button:"Flat EQ" rect:mf_r4(flatBtn) variant:MF_BTN_SECONDARY]) {
+        _eqLowDb = 0.0f; _eqMidDb = 0.0f; _eqHighDb = 0.0f; fxChanged = YES;
+    }
+    if ([_ui button:"Reset FX" rect:mf_r4(resetBtn) variant:MF_BTN_GHOST]) {
+        _reverbRoom = 0.65f; _reverbWet = 0.25f; _eqLowDb = 0.0f; _eqMidDb = 0.0f; _eqHighDb = 0.0f;
+        _delayMs = 220.0f; _delayFeedback = 0.35f; _delayWet = 0.25f; _compEnabled = YES; fxChanged = YES;
+    }
+    if (fxChanged) [self applyAudioFxRack];
+
+    /* 5. Procedural SFX Trigger Strip (feeds SFX Bus Meter) */
+    MfRect sfxRow = mf_rect_split_top(&fxA, 26.0f, 8.0f);
     float sfxW[6] = { 1, 1, 1, 1, 1, 1 };
     MfRect sfxBtns[6];
-    mf_layout_hstack(sfxRow, sfxW, 6, 5.0f, sfxBtns);
+    mf_layout_hstack(sfxRow, sfxW, 6, 4.0f, sfxBtns);
     for (int i = 0; i < 6; i++) {
-        if ([_ui button:kSfxNames[i] rect:mf_r4(sfxBtns[i]) variant:(i == _lastSfx ? MF_BTN_PILL : MF_BTN_GHOST)]) {
+        if ([_ui button:kSfxNames[i] rect:mf_r4(sfxBtns[i]) variant:(i == _lastSfx ? MF_BTN_PILL : MF_BTN_SECONDARY)]) {
             _lastSfx = i;
             if (_soundEnabled) mf_audio_play(kSfxPresets[i], 1.0f, 0.0f);
         }
     }
-    float gainPct = _audioGain * 100.0f;
-    if ([_ui slider:"Master Gain" id:"aud_gain" rect:mf_r4(aArea) value:&gainPct min:0.0f max:100.0f format:"%.0f%%"]) {
-        _audioGain = gainPct / 100.0f;
-        mf_audio_set_master_gain(_audioGain);
+
+    /* 6. Compact Platform, Haptics & VoiceOver A11y Strip */
+    MfRect platRow = fxA;
+    MfRect platBtns[4];
+    mf_layout_hstack(platRow, fourW, 4, 6.0f, platBtns);
+    if ([_ui button:"Haptic" rect:mf_r4(platBtns[0]) variant:MF_BTN_SECONDARY]) mf_haptic_perform(MF_HAPTIC_GENERIC);
+    if ([_ui button:"Copy UTF-8" rect:mf_r4(platBtns[1]) variant:MF_BTN_SECONDARY]) {
+        mf_clipboard_set("MetalForge Studio v4.0 · Pro Audio 🚀");
+        [_ui pushToast:"Copied UTF-8 to macOS Clipboard" accentHex:0x10B981 duration:1.8f];
+    }
+    if ([_ui button:"VoiceOver" rect:mf_r4(platBtns[2]) variant:MF_BTN_SECONDARY]) {
+        [_ui announce:"MetalForge Studio v4.0 Pro Audio Studio active"];
+        [_ui pushToast:"Sent VoiceOver announcement" accentHex:0x8B5CF6 duration:1.8f];
+    }
+    if ([_ui button:"Atomic I/O" rect:mf_r4(platBtns[3]) variant:MF_BTN_PILL]) {
+        const char *payload = "{\"engine\":\"MetalForge v4.0\",\"proAudio\":true}\n";
+        bool ok = mf_file_write_atomic("/tmp/metalforge_studio_v4_test.json", payload, strlen(payload));
+        if (ok) [_ui pushToast:"Atomic temp+rename verified" accentHex:0x10B981 duration:1.8f];
     }
 
-    /* --- Top-Right: Platform, Haptics, Clipboard, Atomic I/O & VoiceOver A11y --- */
-    [_ui card:mf_r4(topCols[1]) title:"Platform, Haptics, Clipboard, Atomic I/O & VoiceOver A11y" elevation:9.0f];
-    MfRect pArea = mf_rect_pad(topCols[1], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
-
-    MfRect hapRow = mf_rect_split_top(&pArea, 28.0f, 10.0f);
-    MfRect hb[3];
-    mf_layout_hstack(hapRow, thirdW, 3, 8.0f, hb);
-    if ([_ui button:"Haptic: Generic" rect:mf_r4(hb[0]) variant:MF_BTN_SECONDARY]) mf_haptic_perform(MF_HAPTIC_GENERIC);
-    if ([_ui button:"Haptic: Align"   rect:mf_r4(hb[1]) variant:MF_BTN_SECONDARY]) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
-    if ([_ui button:"Haptic: Level"   rect:mf_r4(hb[2]) variant:MF_BTN_SECONDARY]) mf_haptic_perform(MF_HAPTIC_LEVEL_CHANGE);
-
-    MfRect clipRow = mf_rect_split_top(&pArea, 28.0f, 6.0f);
-    MfRect cb[2];
-    mf_layout_hstack(clipRow, halfW, 2, 8.0f, cb);
-    if ([_ui button:"Copy UTF-8 (⌘C)" rect:mf_r4(cb[0]) variant:MF_BTN_PRIMARY]) {
-        mf_clipboard_set("MetalForge Studio v2.0 · إتقان 🚀");
-        snprintf(_clipboardPreview, sizeof(_clipboardPreview), "Copied: MetalForge Studio v2.0 · إتقان 🚀");
-        [_ui pushToast:"Copied UTF-8 to macOS Clipboard" accentHex:0x10B981 duration:2.0f];
-    }
-    if ([_ui button:"Paste (⌘V)" rect:mf_r4(cb[1]) variant:MF_BTN_SECONDARY]) {
-        char pbuf[96];
-        size_t n = mf_clipboard_get(pbuf, sizeof(pbuf));
-        if (n > 0) snprintf(_clipboardPreview, sizeof(_clipboardPreview), "Pasted: %s", pbuf);
-        else snprintf(_clipboardPreview, sizeof(_clipboardPreview), "(Clipboard empty)");
-    }
-    MfRect clipStat = mf_rect_split_top(&pArea, 18.0f, 10.0f);
-    [ctx drawTextClipped:_clipboardPreview x:clipStat.x y:(clipStat.y + 8.0f) maxWidth:clipStat.w
-                    font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-
-    MfRect ioRow = mf_rect_split_top(&pArea, 28.0f, 6.0f);
-    MfRect iob[3];
-    mf_layout_hstack(ioRow, thirdW, 3, 8.0f, iob);
-    if ([_ui button:"Save Preset..." rect:mf_r4(iob[0]) variant:MF_BTN_SECONDARY]) {
-        char path[512];
-        if (mf_dialog_save_file("Save MetalForge Studio Preset", "studio_preset.json", path, sizeof(path))) {
-            const char *payload = "{\"app\":\"MetalForge Studio\",\"version\":\"2.0.0\"}\n";
-            bool ok = mf_file_write_atomic(path, payload, strlen(payload));
-            snprintf(_ioStatus, sizeof(_ioStatus), ok ? "Atomic save OK" : "Atomic save failed");
-        }
-    }
-    if ([_ui button:"Open Preset..." rect:mf_r4(iob[1]) variant:MF_BTN_SECONDARY]) {
-        char path[512];
-        if (mf_dialog_open_file("Open MetalForge Preset", "json", path, sizeof(path))) {
-            snprintf(_ioStatus, sizeof(_ioStatus), "Opened: %s", path);
-        }
-    }
-    if ([_ui button:"Atomic Test" rect:mf_r4(iob[2]) variant:MF_BTN_PILL]) {
-        const char *tmp = "/tmp/metalforge_studio_atomic_test.json";
-        const char *payload = "{\"atomic\":true,\"engine\":\"MetalForge v2.0\"}\n";
-        bool ok = mf_file_write_atomic(tmp, payload, strlen(payload));
-        snprintf(_ioStatus, sizeof(_ioStatus), ok ? "Atomic write verified (/tmp)" : "Atomic write error");
-        if (ok) [_ui pushToast:"Crash-safe atomic write succeeded!" accentHex:0x10B981 duration:2.0f];
-    }
-    MfRect ioStat = mf_rect_split_top(&pArea, 18.0f, 12.0f);
-    [ctx drawTextClipped:_ioStatus x:ioStat.x y:(ioStat.y + 8.0f) maxWidth:ioStat.w
-                    font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-
-    /* VoiceOver / A11y Inspector */
-    [ctx drawRoundedRect:mf_r4(pArea) fill:_ui.theme.pill border:_ui.theme.border radius:9.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    MfRect ai = mf_rect_inset(pArea, 12.0f, 10.0f);
-    float fs = _ui.fontScale;
-    MfRect fsSl = mf_rect_split_top(&ai, 36.0f, 10.0f);
-    if ([_ui slider:"Dynamic Font Scale" id:"a11y_fscale" rect:mf_r4(fsSl) value:&fs min:0.85f max:1.30f format:"%.2fx"]) {
-        _ui.fontScale = fs;
-    }
-    MfRect aBtnR = mf_rect_split_top(&ai, 28.0f, 10.0f);
-    MfRect ab[2];
-    mf_layout_hstack(aBtnR, halfW, 2, 8.0f, ab);
-    if ([_ui button:"Announce VoiceOver" rect:mf_r4(ab[0]) variant:MF_BTN_PRIMARY]) {
-        [_ui announce:"MetalForge Studio v2.0 accessibility tree is active"];
-        [_ui pushToast:"Sent VoiceOver live announcement" accentHex:0x8B5CF6 duration:2.0f];
-    }
-    if ([_ui button:"Cycle Focus (Tab)" rect:mf_r4(ab[1]) variant:MF_BTN_SECONDARY]) {
-        mf_a11y_focus_next(_ui.a11yTree);
-    }
-    char a11yInfo[96];
-    snprintf(a11yInfo, sizeof(a11yInfo), "A11y Nodes: %u/256 · OS Dark: %s · Focus Ring: %s",
-             _ui.a11yTree->count, mf_os_is_dark_mode() ? "Yes" : "No",
-             _ui.a11yTree->keyboard_nav_active ? "Visible" : "Idle");
-    [ctx drawTextClipped:a11yInfo x:ai.x y:(ai.y + 12.0f) maxWidth:ai.w
-                    font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-    char synthInfo[96];
-    snprintf(synthInfo, sizeof(synthInfo), "MIDI Note %s (%.1f Hz) · Delay %.0fms / %.0f%% wet",
-             kNoteNames[_lastNoteIdx], mf_audio_midi_to_hz(kNoteMidi[_lastNoteIdx]),
-             _delayMs, _delayWet * 100.0f);
-    [ctx drawTextClipped:synthInfo x:ai.x y:(ai.y + 34.0f) maxWidth:ai.w
-                    font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.accent alpha:1.0f overlay:NO];
-
-    /* --- Bottom Card: Complete Immediate-Mode Native UI Kit Showcase --- */
-    [_ui card:mf_r4(botCard) title:"Complete Immediate-Mode Native UI Kit Showcase" elevation:9.0f];
-    MfRect uk = mf_rect_pad(botCard, (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    /* --- Row 3: Any-Style Adaptive Immediate-Mode Native UI Kit --- */
+    [_ui card:mf_r4(botCard) title:"Any-Style Immediate-Mode Native UI Kit" elevation:8.0f];
+    MfRect uk = mf_rect_pad(botCard, (MfEdgeInsets){ 36.0f, 14.0f, 10.0f, 14.0f });
     MfRect uCols[3];
-    mf_layout_hstack(uk, thirdW, 3, 18.0f, uCols);
+    mf_layout_hstack(uk, thirdW, 3, 16.0f, uCols);
 
-    /* Col 1: 5 Button Variants, Badges, Toggle, Accordion */
+    /* Col 1: 5 Button Variants, Semantic Badges, Spring Toggle */
     MfRect k1 = uCols[0];
     MfRect bRow1 = mf_rect_split_top(&k1, 26.0f, 7.0f);
     MfRect b3[3];
@@ -2093,59 +2391,54 @@ static const MfCommandItem kStudioCommands[15] = {
     [_ui button:"Secondary" rect:mf_r4(b3[1]) variant:MF_BTN_SECONDARY];
     [_ui button:"Ghost"     rect:mf_r4(b3[2]) variant:MF_BTN_GHOST];
 
-    MfRect bRow2 = mf_rect_split_top(&k1, 26.0f, 8.0f);
+    MfRect bRow2 = mf_rect_split_top(&k1, 26.0f, 7.0f);
     MfRect b2[2];
     mf_layout_hstack(bRow2, halfW, 2, 8.0f, b2);
     [_ui button:"Danger"   rect:mf_r4(b2[0]) variant:MF_BTN_DANGER];
     [_ui button:"Pill CTA" rect:mf_r4(b2[1]) variant:MF_BTN_PILL];
 
-    MfRect bdgR = mf_rect_split_top(&k1, 22.0f, 8.0f);
-    [_ui badge:"Accent"  x:bdgR.x          y:bdgR.y colorHex:kAccentPalette[_accentIdx]];
-    [_ui badge:"Success" x:(bdgR.x + 68.0f)  y:bdgR.y colorHex:0x10B981];
+    MfRect bdgR = mf_rect_split_top(&k1, 22.0f, 7.0f);
+    [_ui badge:"Accent"  x:bdgR.x           y:bdgR.y colorHex:kAccentPalette[_accentIdx]];
+    [_ui badge:"Success" x:(bdgR.x + 68.0f) y:bdgR.y colorHex:0x10B981];
     [_ui badge:"Warning" x:(bdgR.x + 140.0f) y:bdgR.y colorHex:0xF59E0B];
     [_ui badge:"Danger"  x:(bdgR.x + 214.0f) y:bdgR.y colorHex:0xEF4444];
 
-    MfRect togR = mf_rect_split_top(&k1, 26.0f, 7.0f);
+    MfRect togR = mf_rect_split_top(&k1, 26.0f, 4.0f);
     [_ui toggle:"Spring Toggle Switch" id:"kit_tog" rect:mf_r4(togR) value:&_kitToggle];
 
-    float accP = 0.0f;
-    MfRect accR = mf_rect_split_top(&k1, 28.0f, 6.0f);
-    [_ui accordionHeader:"Collapsible Accordion" id:"kit_acc" rect:mf_r4(accR) expanded:&_kitAccordion animProgress:&accP];
-    if (accP > 0.05f) {
-        [ctx drawText:"Zero WebView · Pure Metal + Zig 0.17" x:(k1.x + 8.0f) y:(k1.y + 10.0f)
-                align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO
-                color:_ui.theme.text_muted alpha:accP clip:mf_no_clip() overlay:NO];
-    }
+    char a11yLine[72];
+    snprintf(a11yLine, sizeof(a11yLine), "A11y Nodes: %u · Style: %s · Latency %.1fms",
+             _ui.a11yTree->count, kStylePresetLabels[_stylePresetIdx], mf_audio_get_latency_ms());
+    [ctx drawTextClipped:a11yLine x:k1.x y:(k1.y + 12.0f) maxWidth:k1.w
+                    font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
-    /* Col 2: Shimmer Bar, Radial Rings, Tooltip, Toast, Drawer/Modal/Palette triggers */
+    /* Col 2: Shimmer Progress, Radial Progress Rings, Overlay Triggers */
     MfRect k2 = uCols[1];
     float kp = _kitProgress * 100.0f;
-    MfRect kSlR = mf_rect_split_top(&k2, 34.0f, 7.0f);
+    MfRect kSlR = mf_rect_split_top(&k2, 34.0f, 6.0f);
     if ([_ui slider:"Shimmer & Radial Progress" id:"kit_prog" rect:mf_r4(kSlR) value:&kp min:0.0f max:100.0f format:"%.0f%%"]) {
         _kitProgress = kp / 100.0f;
     }
-    MfRect kBarR = mf_rect_split_top(&k2, 12.0f, 10.0f);
+    MfRect kBarR = mf_rect_split_top(&k2, 10.0f, 8.0f);
     [_ui progressBar:mf_r4(kBarR) progress:_kitProgress shimmer:YES color:_ui.theme.accent];
 
-    MfRect ringRow = mf_rect_split_top(&k2, 82.0f, 10.0f);
-    [_ui radialProgress:simd_make_float4(ringRow.x + 24.0f, ringRow.y, 78.0f, 78.0f)
-               progress:_kitProgress label:"Progress" color:_ui.theme.accent];
-    [_ui radialProgress:simd_make_float4(ringRow.x + 140.0f, ringRow.y, 78.0f, 78.0f)
-               progress:0.95f label:"Quality" color:_ui.theme.success];
+    MfRect ringRow = mf_rect_split_top(&k2, 62.0f, 6.0f);
+    [_ui radialProgress:simd_make_float4(ringRow.x + 28.0f, ringRow.y, 60.0f, 60.0f)
+               progress:_kitProgress label:"DSP" color:_ui.theme.accent];
+    [_ui radialProgress:simd_make_float4(ringRow.x + 134.0f, ringRow.y, 60.0f, 60.0f)
+               progress:0.96f label:"HiFi" color:_ui.theme.success];
 
-    MfRect ovRow = mf_rect_split_top(&k2, 28.0f, 6.0f);
     MfRect ovBtns[3];
-    mf_layout_hstack(ovRow, thirdW, 3, 6.0f, ovBtns);
+    mf_layout_hstack(k2, thirdW, 3, 6.0f, ovBtns);
     if ([_ui button:"⌘K Palette" rect:mf_r4(ovBtns[0]) variant:MF_BTN_PRIMARY])   _paletteOpen = YES;
     if ([_ui button:"Drawer"     rect:mf_r4(ovBtns[1]) variant:MF_BTN_SECONDARY]) _drawerOpen = YES;
     if ([_ui button:"Modal"      rect:mf_r4(ovBtns[2]) variant:MF_BTN_SECONDARY]) _modalOpen = YES;
-    [_ui setTooltip:"Open Spotlight Command Palette (⌘K)" forRect:mf_r4(ovBtns[0])];
 
     /* Col 3: Sparkline + Bar Chart */
     MfRect k3 = uCols[2];
-    MfRect spR = mf_rect_split_top(&k3, 100.0f, 10.0f);
+    MfRect spR = mf_rect_split_top(&k3, 72.0f, 8.0f);
     [_ui sparkline:mf_r4(spR) values:_kitSpark count:14 color:_ui.theme.accent fillArea:YES];
-    const char *kbLbl[5] = { "Q1", "Q2", "Q3", "Q4", "Q5" };
+    const char *kbLbl[5] = { "Sub", "Low", "Mid", "Pres", "Air" };
     [_ui barChart:mf_r4(k3) values:_kitBars labels:kbLbl count:5 color:_ui.theme.success];
 
     return NO;
@@ -2536,6 +2829,184 @@ static const MfCommandItem kStudioCommands[15] = {
 }
 
 /* =========================================================================
+ * Tab 6 (Tab 7 in UI): v4.0 SVGs & Graphs — 100k LTTB Line/Area, OHLC
+ * Candlesticks, GPU Vector Donut, Draggable Node-Graph & GPU SVG Gallery
+ * ========================================================================= */
+- (BOOL)drawSvgGraphsTab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt {
+    (void)dt;
+    BOOL anim = !_ui.reducedMotion;
+
+    /* Compact Top Action & Telemetry Strip */
+    MfRect toolBar = mf_rect_split_top(&area, 28.0f, 10.0f);
+    MfRect bRegen  = mf_rect_split_left(&toolBar, 126.0f, 8.0f);
+    MfRect bOhlc   = mf_rect_split_left(&toolBar, 120.0f, 8.0f);
+    MfRect bResetG = mf_rect_split_left(&toolBar, 122.0f, 8.0f);
+    MfRect bSvgMod = mf_rect_split_left(&toolBar, 120.0f, 12.0f);
+
+    if ([_ui button:"Regen 100k Wave" rect:mf_r4(bRegen) variant:MF_BTN_PRIMARY]) {
+        _lttbSeed += 137u;
+        studio_generate_lttb_telemetry(_lttbRaw, _lttbAvg, STUDIO_LTTB_COUNT, _lttbSeed);
+        [_ui pushToast:"Generated 100,000-pt telemetry wave" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
+    }
+    if ([_ui button:"New OHLC Bars" rect:mf_r4(bOhlc) variant:MF_BTN_SECONDARY]) {
+        _ohlcSeed += 91u;
+        studio_generate_ohlc(_ohlcBars, STUDIO_OHLC_COUNT, _ohlcSeed);
+    }
+    if ([_ui button:"Reset Node Patch" rect:mf_r4(bResetG) variant:MF_BTN_SECONDARY]) {
+        studio_setup_audio_node_graph(&_nodeGraph);
+        [_ui pushToast:"Reset 5-node Audio/GPU signal patch" accentHex:0x10B981 duration:1.8f];
+    }
+    if ([_ui button:(_svgStrokeIcons ? "SVG: Stroke" : "SVG: Filled") rect:mf_r4(bSvgMod) variant:MF_BTN_PILL]) {
+        _svgStrokeIcons = !_svgStrokeIcons;
+    }
+
+    char barMeta[112];
+    snprintf(barMeta, sizeof(barMeta), "LTTB 100,000 pts · %u OHLC · 5-Node DAG · %u SVG Shapes",
+             (unsigned)STUDIO_OHLC_COUNT, _emblemDoc.shape_count);
+    [ctx drawText:barMeta x:(toolBar.x + toolBar.w) y:(toolBar.y + 14.0f) align:MF_ALIGN_RIGHT
+             font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f
+             clip:mf_r4(toolBar) overlay:NO];
+
+    MfRect topRow = mf_rect_split_top(&area, 316.0f, 14.0f);
+    MfRect botRow = area;
+
+    /* --- Row 1: Data Visualization Row (LTTB Line/Area · OHLC Candlestick · GPU Donut) --- */
+    float vizW[3] = { 1.38f, 1.16f, 0.90f };
+    MfRect vizCols[3];
+    mf_layout_hstack(topRow, vizW, 3, 14.0f, vizCols);
+
+    simd_float4 accent2 = (_stylePresetIdx > 0)
+        ? mf_c4_to_simd([_ui currentStyle].accent2)
+        : mf_rgba(0xEC4899, 1.0f);
+
+    /* 1A. Multi-Series LTTB Line / Area Chart (100,000 points downsampled in O(N)) */
+    MfLineChartSeries lineSeries[2] = {
+        { .name = "100k Raw", .values = _lttbRaw, .count = STUDIO_LTTB_COUNT, .color = _ui.theme.accent, .fill_area = true  },
+        { .name = "MA-1024",  .values = _lttbAvg, .count = STUDIO_LTTB_COUNT, .color = accent2,          .fill_area = false }
+    };
+    [_ui lineChart:"v4_lttb_line" rect:mf_r4(vizCols[0]) title:"LTTB 100k Telemetry"
+            series:lineSeries seriesCount:2];
+
+    /* 1B. OHLC Financial Candlestick Chart (36 candles + volume bars) */
+    [_ui candlestickChart:"v4_ohlc_chart" rect:mf_r4(vizCols[1]) title:"OHLC Market (36)"
+                  candles:_ohlcBars count:STUDIO_OHLC_COUNT];
+
+    /* 1C. GPU Vector Donut Chart (MetalForge 120Hz Frame/Memory Budget) */
+    MfDonutItem donutItems[5] = {
+        { .label = "SDF Pass",    .value = 28.0f, .color = _ui.theme.accent  },
+        { .label = "Glyph Atlas", .value = 19.0f, .color = accent2           },
+        { .label = "Dual-Kawase", .value = 16.0f, .color = _ui.theme.success },
+        { .label = "SVG & Graph", .value = 21.0f, .color = _ui.theme.warning },
+        { .label = "CoreAudio",   .value = 16.0f, .color = mf_rgba(0xA78BFA, 1.0f) }
+    };
+    [_ui donutChart:"v4_budget_donut" rect:mf_r4(vizCols[2]) title:"Frame Budget (%)"
+              items:donutItems count:5 innerRatio:0.56f];
+
+    /* --- Row 2: Interactive Draggable Node-Graph (Left) + GPU SVG Vector Gallery (Right) --- */
+    float botW[2] = { 1.66f, 1.0f };
+    MfRect botCols[2];
+    mf_layout_hstack(botRow, botW, 2, 14.0f, botCols);
+
+    /* 2A. Interactive Audio/GPU Signal Patch Node-Graph */
+    [_ui card:mf_r4(botCols[0]) title:"Interactive Audio/GPU Signal Patch (Drag Nodes & Wires)" elevation:8.0f];
+    MfRect ngPad  = mf_rect_pad(botCols[0], (MfEdgeInsets){ 38.0f, 12.0f, 10.0f, 12.0f });
+    MfRect ngFoot = mf_rect_split_bottom(&ngPad, 18.0f, 6.0f);
+
+    MfNodeGraphResult ngRes = [_ui nodeGraph:"v4_audio_node_graph" rect:mf_r4(ngPad) graph:&_nodeGraph];
+
+    /* Overlay human-readable DSP module names cleanly inside each node body (above port row) */
+    [ctx pushRoundedClipRect:mf_r4(ngPad) radius:(_stylePresetIdx > 0 ? [_ui currentStyle].radius_md : 12.0f)];
+    for (uint32_t ni = 0; ni < 5u && ni < MF_GRAPH_MAX_NODES; ni++) {
+        const MfGraphNode *nd = &_nodeGraph.nodes[ni];
+        if (!nd->alive) continue;
+        float nx = ngPad.x + nd->x;
+        float ny = ngPad.y + nd->y;
+        uint32_t tag = nd->user_tag % 5u;
+        [ctx drawTextClipped:kStudioGraphNodeNames[tag] x:(nx + 8.0f) y:(ny + 35.0f) maxWidth:(nd->w - 16.0f)
+                        font:MF_FONT_SANS size:10.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+        [ctx drawTextClipped:kStudioGraphNodeSubs[tag] x:(nx + 8.0f) y:(ny + 48.0f) maxWidth:(nd->w - 16.0f)
+                        font:MF_FONT_MONO size:8.5f bold:NO color:_ui.theme.text_muted alpha:0.95f overlay:NO];
+    }
+    [ctx popRoundedClipRect];
+
+    if (ngRes.edge_created) {
+        [_ui pushToast:"Connected typed Bezier wire (DAG valid)" accentHex:0x10B981 duration:1.8f];
+    } else if (ngRes.cycle_rejected) {
+        [_ui pushToast:"Blocked cycle or mismatched port type!" accentHex:0xEF4444 duration:2.0f];
+    }
+
+    uint32_t topo[8];
+    uint32_t topoN = mf_graph_topo_sort(&_nodeGraph, topo, 8u);
+    char topoBuf[48];
+    size_t toff = 0;
+    for (uint32_t i = 0; i < topoN && toff + 8 < sizeof(topoBuf); i++) {
+        toff += (size_t)snprintf(topoBuf + toff, sizeof(topoBuf) - toff, "%s%u", i ? "→" : "", topo[i] + 1u);
+    }
+    char ngStatus[128];
+    snprintf(ngStatus, sizeof(ngStatus), "Kahn Topo: [%s] · %u Nodes · %u Wires · Sel: %s",
+             topoN ? topoBuf : "-", _nodeGraph.node_count, _nodeGraph.edge_count,
+             (ngRes.selected_node >= 0 && ngRes.selected_node < 5) ? kStudioGraphNodeNames[ngRes.selected_node] : "None");
+    [ctx drawTextClipped:ngStatus x:ngFoot.x y:(ngFoot.y + 9.0f) maxWidth:ngFoot.w
+                    font:MF_FONT_MONO size:9.6f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+
+    /* 2B. GPU SVG Vector Gallery (Built-in svgIcon: Grid + Multi-Shape <svg> svgDoc: Emblem) */
+    [_ui card:mf_r4(botCols[1]) title:"GPU SVG Vector Gallery (svgIcon & svgDoc)" elevation:8.0f];
+    MfRect svgPad = mf_rect_pad(botCols[1], (MfEdgeInsets){ 38.0f, 12.0f, 10.0f, 12.0f });
+
+    /* Top: 4x3 Grid of 12 Crisp GPU-Tessellated Built-in 24x24 Icons */
+    MfRect iconGrid = mf_rect_split_top(&svgPad, 152.0f, 10.0f);
+    static const MfIconId kGalleryIcons[12] = {
+        MF_ICON_PLAY, MF_ICON_WAVEFORM, MF_ICON_VOLUME, MF_ICON_BOLT,
+        MF_ICON_GRAPH, MF_ICON_CHART, MF_ICON_LAYERS, MF_ICON_SLIDERS,
+        MF_ICON_CODE, MF_ICON_TERMINAL, MF_ICON_SPARKLES, MF_ICON_LOCK
+    };
+    static const char *kGalleryLabels[12] = {
+        "Play", "Wave", "Audio", "Bolt",
+        "Graph", "Chart", "Layers", "Sliders",
+        "Code", "Term", "Spark", "Lock"
+    };
+    simd_float4 iconCols[4] = { _ui.theme.accent, accent2, _ui.theme.success, _ui.theme.warning };
+    float tileRad = (_stylePresetIdx > 0) ? [_ui currentStyle].radius_sm : 7.0f;
+    for (int i = 0; i < 12; i++) {
+        MfRect cell = mf_layout_grid_cell(iconGrid, 4, i, 46.0f, 6.0f, 6.0f);
+        [ctx drawRoundedRect:mf_r4(cell) fill:_ui.theme.pill border:_ui.theme.border
+                      radius:tileRad borderWidth:0.9f clip:mf_no_clip() overlay:NO];
+        simd_float4 icR = simd_make_float4(cell.x + (cell.w - 19.0f) * 0.5f, cell.y + 6.0f, 19.0f, 19.0f);
+        [_ui svgIcon:kGalleryIcons[i] rect:icR color:iconCols[i % 4]
+         strokeWidth:(_svgStrokeIcons ? 1.8f : 0.0f)];
+        [ctx drawText:kGalleryLabels[i] x:(cell.x + cell.w * 0.5f) y:(cell.y + cell.h - 9.0f)
+                align:MF_ALIGN_CENTER font:MF_FONT_MONO size:8.8f bold:YES
+                color:_ui.theme.text_muted alpha:0.95f clip:mf_no_clip() overlay:NO];
+    }
+
+    /* Bottom: Multi-Shape Custom <svg> Emblem via svgDoc: + Live Vector Engine Info */
+    float embDim = fminf(124.0f, svgPad.h);
+    MfRect embBox = mf_rect_split_left(&svgPad, embDim, 10.0f);
+    MfRect embFrame = mf_rect_center(embBox, embDim, embDim);
+    [ctx drawRoundedRect:mf_r4(embFrame) fill:_ui.theme.pill border:_ui.theme.accent
+                  radius:tileRad borderWidth:1.2f clip:mf_no_clip() overlay:NO];
+    MfRect embInner = mf_rect_inset(embFrame, 6.0f, 6.0f);
+    [_ui svgDoc:&_emblemDoc rect:mf_r4(embInner)];
+
+    [ctx drawTextClipped:"Custom <svg> Emblem" x:svgPad.x y:(svgPad.y + 14.0f) maxWidth:svgPad.w
+                    font:MF_FONT_SANS size:12.0f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    char sInfo1[64], sInfo2[64], sInfo3[64];
+    snprintf(sInfo1, sizeof(sInfo1), "ViewBox: %.0f×%.0f · %u Shapes",
+             _emblemDoc.viewbox_w, _emblemDoc.viewbox_h, _emblemDoc.shape_count);
+    snprintf(sInfo2, sizeof(sInfo2), "Ear-Clip Triangulation");
+    snprintf(sInfo3, sizeof(sInfo3), "AA Stroke + Zero Heap");
+    [ctx drawTextClipped:sInfo1 x:svgPad.x y:(svgPad.y + 36.0f) maxWidth:svgPad.w
+                    font:MF_FONT_MONO size:9.6f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:sInfo2 x:svgPad.x y:(svgPad.y + 56.0f) maxWidth:svgPad.w
+                    font:MF_FONT_MONO size:9.4f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:sInfo3 x:svgPad.x y:(svgPad.y + 74.0f) maxWidth:svgPad.w
+                    font:MF_FONT_MONO size:9.4f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [_ui badge:"32 Built-in Icons" x:svgPad.x y:(svgPad.y + 92.0f) colorHex:0x10B981];
+
+    return anim;
+}
+
+/* =========================================================================
  * Main 120Hz Render Frame (with MfFrameProfiler + Named Spans + v2 Overlays)
  * ========================================================================= */
 - (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
@@ -2543,12 +3014,12 @@ static const MfCommandItem kStudioCommands[15] = {
     mf_profiler_begin_frame(&_profiler);
     int32_t spChrome = mf_profiler_begin_span(&_profiler, "chrome");
 
-    _ui.theme = _dark ? mf_theme_dark(kAccentPalette[_accentIdx]) : mf_theme_light(kAccentPalette[_accentIdx]);
+    [self syncActiveTheme];
     _ui.soundEnabled = _soundEnabled;
 
     [_ui beginFrameWithDt:dt];
 
-    /* v3.0 Context-Scoped Chord Keymap Dispatch (⌘K ⌘T / ⌘K ⌘H / ⌘K ⌘E / ⌘K ⌘P / ⌘1..6) */
+    /* v3.0/v4.0 Context-Scoped Chord Keymap Dispatch (⌘K ⌘T/H/E/P/S/G · ⌘1..7) */
     if (!_paletteOpen) {
         const char *kmCtx = (_tab == 5 && _codeFocused) ? "editor" : "global";
         uint32_t kmAct = STUDIO_ACT_NONE;
@@ -2560,25 +3031,26 @@ static const MfCommandItem kStudioCommands[15] = {
 
     /* Sync global MfSignalStore (theme/tab/accent -> derived hash + observer flush) */
     studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
-    _ui.theme = _dark ? mf_theme_dark(kAccentPalette[_accentIdx]) : mf_theme_light(kAccentPalette[_accentIdx]);
+    [self syncActiveTheme];
 
     float w = ctx.viewportWidth;
     float h = ctx.viewportHeight;
+    float chromeBorderW = (_stylePresetIdx > 0) ? fmaxf(1.0f, [_ui currentStyle].border_width) : 1.0f;
 
     /* 1. Top Toolbar (54px) */
     [ctx drawRoundedRect:simd_make_float4(0, 0, w, 54.0f) fill:_ui.theme.surface_elevated
-                  border:_ui.theme.border radius:0.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+                  border:_ui.theme.border radius:0.0f borderWidth:chromeBorderW clip:mf_no_clip() overlay:NO];
 
-    if ([_ui button:"☰ Drawer" rect:simd_make_float4(14.0f, 13.0f, 82.0f, 28.0f) variant:MF_BTN_SECONDARY]) {
+    if ([_ui button:"☰ Drawer" rect:simd_make_float4(14.0f, 13.0f, 80.0f, 28.0f) variant:MF_BTN_SECONDARY]) {
         _drawerOpen = !_drawerOpen;
     }
-    [ctx drawText:"MetalForge Studio" x:108.0f y:27.0f align:MF_ALIGN_LEFT
-             font:MF_FONT_ROUNDED size:16.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
+    [ctx drawText:"MetalForge Studio" x:104.0f y:27.0f align:MF_ALIGN_LEFT
+             font:MF_FONT_ROUNDED size:15.5f bold:YES color:_ui.theme.text_primary alpha:1.0f
              clip:mf_no_clip() overlay:NO];
-    [_ui badge:"v3.0 · Beyond GPUI" x:260.0f y:17.0f colorHex:kAccentPalette[_accentIdx]];
+    [_ui badge:"v4.0 · Any-Style" x:250.0f y:17.0f colorHex:kAccentPalette[_accentIdx]];
 
     /* Top-Bar ⌘K ⌘P Spotlight Command Palette Pill */
-    simd_float4 cmdBtnR = simd_make_float4(398.0f, 13.0f, 138.0f, 28.0f);
+    simd_float4 cmdBtnR = simd_make_float4(372.0f, 13.0f, 122.0f, 28.0f);
     if ([_ui button:"⌘K ⌘P Palette" rect:cmdBtnR variant:(_paletteOpen ? MF_BTN_PRIMARY : MF_BTN_PILL)]) {
         _paletteOpen = !_paletteOpen;
     }
@@ -2586,109 +3058,165 @@ static const MfCommandItem kStudioCommands[15] = {
 
     /* Top-right controls */
     float rx = w - 14.0f;
-    rx -= 74.0f;
-    if ([_ui button:(_dark ? "☀ Light" : "☾ Dark") rect:simd_make_float4(rx, 13.0f, 74.0f, 28.0f) variant:MF_BTN_SECONDARY]) {
+    rx -= 72.0f;
+    if ([_ui button:(_dark ? "☀ Light" : "☾ Dark") rect:simd_make_float4(rx, 13.0f, 72.0f, 28.0f) variant:MF_BTN_SECONDARY]) {
+        _stylePresetIdx = 0;
         _dark = !_dark;
+        [self syncActiveTheme];
         [_ui pushToast:(_dark ? "Dark Theme Active" : "Light Theme Active") accentHex:kAccentPalette[_accentIdx] duration:2.0f];
     }
-    rx -= 64.0f;
-    if ([_ui button:"About" rect:simd_make_float4(rx, 13.0f, 58.0f, 28.0f) variant:MF_BTN_PILL]) {
+    rx -= 60.0f;
+    if ([_ui button:"About" rect:simd_make_float4(rx, 13.0f, 54.0f, 28.0f) variant:MF_BTN_PILL]) {
         _modalOpen = YES;
     }
-    rx -= 58.0f;
-    simd_float4 hudBtnR = simd_make_float4(rx, 13.0f, 52.0f, 28.0f);
+    rx -= 52.0f;
+    simd_float4 hudBtnR = simd_make_float4(rx, 13.0f, 46.0f, 28.0f);
     if ([_ui button:"HUD" rect:hudBtnR variant:(_perfHudOpen ? MF_BTN_PRIMARY : MF_BTN_SECONDARY)]) {
         _perfHudOpen = !_perfHudOpen;
     }
     [_ui setTooltip:"Toggle PerfHUD Profiler Overlay (⇧⌘P)" forRect:hudBtnR];
 
-    rx -= 60.0f;
-    if ([_ui button:(_soundEnabled ? "SFX On" : "Muted") rect:simd_make_float4(rx, 13.0f, 54.0f, 28.0f)
+    rx -= 58.0f;
+    if ([_ui button:(_soundEnabled ? "SFX On" : "Muted") rect:simd_make_float4(rx, 13.0f, 52.0f, 28.0f)
             variant:(_soundEnabled ? MF_BTN_SECONDARY : MF_BTN_DANGER)]) {
         _soundEnabled = !_soundEnabled;
         mf_audio_set_muted(!_soundEnabled);
     }
-    rx -= 42.0f;
-    if ([_ui button:"RM" rect:simd_make_float4(rx, 13.0f, 36.0f, 28.0f)
+    rx -= 38.0f;
+    if ([_ui button:"RM" rect:simd_make_float4(rx, 13.0f, 32.0f, 28.0f)
             variant:(_ui.reducedMotion ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
         _ui.reducedMotion = !_ui.reducedMotion;
     }
-    [_ui setTooltip:"Toggle Reduced Motion" forRect:simd_make_float4(rx, 13.0f, 36.0f, 28.0f)];
+    [_ui setTooltip:"Toggle Reduced Motion" forRect:simd_make_float4(rx, 13.0f, 32.0f, 28.0f)];
 
-    rx -= 42.0f;
-    if ([_ui button:"HC" rect:simd_make_float4(rx, 13.0f, 36.0f, 28.0f)
+    rx -= 38.0f;
+    if ([_ui button:"HC" rect:simd_make_float4(rx, 13.0f, 32.0f, 28.0f)
             variant:(_ui.highContrast ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
         _ui.highContrast = !_ui.highContrast;
     }
-    [_ui setTooltip:"Toggle High Contrast" forRect:simd_make_float4(rx, 13.0f, 36.0f, 28.0f)];
+    [_ui setTooltip:"Toggle High Contrast" forRect:simd_make_float4(rx, 13.0f, 32.0f, 28.0f)];
 
-    rx -= 118.0f;
+    rx -= 104.0f;
     NSArray<NSString *> *accItems = @[ @"Ocean Sky", @"Emerald", @"Violet", @"Amber" ];
-    [_ui dropdownButton:kAccentLabels[_accentIdx] id:"top_acc_dd"
-                   rect:simd_make_float4(rx, 13.0f, 112.0f, 28.0f)
-                  items:accItems selectedIndex:&_accentIdx inView:ctx.view];
+    if ([_ui dropdownButton:kAccentLabels[_accentIdx] id:"top_acc_dd"
+                       rect:simd_make_float4(rx, 13.0f, 98.0f, 28.0f)
+                      items:accItems selectedIndex:&_accentIdx inView:ctx.view]) {
+        if (_stylePresetIdx != 0) _stylePresetIdx = 0;
+        [self syncActiveTheme];
+    }
 
-    float dispMs = (ctx.lastFrameMs > 0.01f) ? ctx.lastFrameMs : ctx.stats.lastCpuEncodeMs;
-    char hud[64];
-    snprintf(hud, sizeof(hud), "%.2f ms · %.0f FPS", dispMs, ctx.smoothedFps);
-    [ctx drawText:hud x:(rx - 12.0f) y:27.0f align:MF_ALIGN_RIGHT
-             font:MF_FONT_MONO size:10.5f bold:NO color:_ui.theme.text_muted alpha:1.0f
-             clip:mf_no_clip() overlay:NO];
+    /* v4.0 Live Any-Style 6-Preset Switcher Dropdown Pill */
+    rx -= 148.0f;
+    NSArray<NSString *> *styleItems = @[
+        @"Default", @"Liquid Glass", @"Neobrutalist", @"Cyberpunk HUD",
+        @"Swiss Minimal", @"Tactile Hardware", @"WCAG AAA"
+    ];
+    simd_float4 styleDdR = simd_make_float4(rx, 13.0f, 142.0f, 28.0f);
+    if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"top_style_dd"
+                       rect:styleDdR items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
+        [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
+    }
+    [_ui setTooltip:"Switch Any-Style Design Preset (⌘K ⌘S)" forRect:styleDdR];
 
-    /* 2. Left Navigation Sidebar (212px) */
-    float sideW = 212.0f;
+    if (rx > 620.0f) {
+        float dispMs = (ctx.lastFrameMs > 0.01f) ? ctx.lastFrameMs : ctx.stats.lastCpuEncodeMs;
+        char hud[64];
+        snprintf(hud, sizeof(hud), "%.2f ms · %.0f FPS", dispMs, ctx.smoothedFps);
+        [ctx drawText:hud x:(rx - 10.0f) y:27.0f align:MF_ALIGN_RIGHT
+                 font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f
+                 clip:mf_no_clip() overlay:NO];
+    }
+
+    /* 2. Left Navigation Sidebar (276px — fits 7 modules, Any-Style card, Telemetry & full SafetyBadge at 1.04x) */
+    float sideW = 276.0f;
     [ctx drawRoundedRect:simd_make_float4(0, 54.0f, sideW, h - 54.0f) fill:_ui.theme.surface
-                  border:_ui.theme.border radius:0.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+                  border:_ui.theme.border radius:0.0f borderWidth:chromeBorderW clip:mf_no_clip() overlay:NO];
 
-    [ctx drawText:"STUDIO MODULES" x:16.0f y:76.0f align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"STUDIO MODULES (v4.0)" x:14.0f y:72.0f align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
 
-    const char *navLabels[6] = {
+    const char *navLabels[7] = {
         "1 · Motion & Physics",
         "2 · GPU & Shaders",
         "3 · UTF-8 & Virtual",
         "4 · SIMD & Memory",
-        "5 · Audio & UI Kit",
-        "6 · IDE & v3"
+        "5 · Pro Audio & UI",
+        "6 · IDE & v3",
+        "7 · SVGs & Graphs"
     };
-    const char *navSubs[6] = {
+    const char *navSubs[7] = {
         "Springs · Splines · Particles",
         "13 SDF · Aurora · MetalStats",
         "BiDi · SplitPane · 100k List",
         "NEON · Slab · Intern · MPSC",
-        "Scope · Synth · Delay · A11y",
-        "Editor · Flex · Blur · Chords"
+        "FFT · Pluck · FM · WAV · Mixer",
+        "Editor · Flex · Blur · Chords",
+        "LTTB · OHLC · Donut · Nodes"
     };
-    for (int i = 0; i < 6; i++) {
-        float ny = 90.0f + (float)i * 54.0f;
-        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 32.0f);
+    for (int i = 0; i < 7; i++) {
+        float ny = 84.0f + (float)i * 48.0f;
+        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 30.0f);
         if ([_ui button:navLabels[i] rect:nr variant:(i == _tab ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
             _tab = i;
         }
-        [ctx drawText:navSubs[i] x:20.0f y:(ny + 41.0f) align:MF_ALIGN_LEFT
-                 font:MF_FONT_MONO size:9.1f bold:NO color:_ui.theme.text_muted alpha:0.9f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:navSubs[i] x:20.0f y:(ny + 38.0f) align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
     }
 
-    /* Sidebar Bottom Live Engine Telemetry Card (v3.0 Atlas + Reactive Signals + Chords) */
-    MFMetalStats mStats = ctx.stats;
+    /* Sidebar Any-Style Quick Preset & WCAG Contrast Card */
+    MfThemeSpec curSpec = [_ui currentStyle];
+    float sideCardRad = (_stylePresetIdx > 0) ? curSpec.radius_md : 10.0f;
+    float sideCardBw  = (_stylePresetIdx > 0) ? fminf(2.2f, curSpec.border_width) : 1.0f;
+    simd_float4 stCardR = simd_make_float4(12.0f, h - 322.0f, sideW - 24.0f, 108.0f);
+    [ctx drawRoundedRect:stCardR fill:_ui.theme.pill border:_ui.theme.border
+                  radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"ANY-STYLE ENGINE (⌘K ⌘S)" x:(stCardR.x + 10.0f) y:(stCardR.y + 16.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
+    if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"side_style_dd"
+                       rect:simd_make_float4(stCardR.x + 10.0f, stCardR.y + 28.0f, stCardR.z - 20.0f, 26.0f)
+                      items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
+        [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
+    }
+    char stMeta1[64], stMeta2[64];
+    float contrast = (_stylePresetIdx > 0)
+        ? curSpec.contrast_ratio
+        : mf_style_contrast_ratio(
+              (MfColor4){ _ui.theme.text_primary.x, _ui.theme.text_primary.y, _ui.theme.text_primary.z, 1.0f },
+              (MfColor4){ _ui.theme.surface.x, _ui.theme.surface.y, _ui.theme.surface.z, 1.0f });
+    const char *matName = (_stylePresetIdx > 0 && curSpec.material_style < 5u) ? kStyleMaterialNames[curSpec.material_style] : "Adaptive";
+    snprintf(stMeta1, sizeof(stMeta1), "Mat: %s · WCAG %.1f:1", matName, contrast);
+    snprintf(stMeta2, sizeof(stMeta2), "Rad %.0fpx · Border %.1fpx · %s",
+             (_stylePresetIdx > 0 ? curSpec.radius_md : 12.0f),
+             (_stylePresetIdx > 0 ? curSpec.border_width : 1.0f),
+             (_stylePresetIdx > 0 && curSpec.hard_shadow) ? "HardSh" : "SoftSh");
+    [ctx drawTextClipped:stMeta1 x:(stCardR.x + 10.0f) y:(stCardR.y + 70.0f) maxWidth:(stCardR.z - 20.0f)
+                    font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:stMeta2 x:(stCardR.x + 10.0f) y:(stCardR.y + 90.0f) maxWidth:(stCardR.z - 20.0f)
+                    font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
-    simd_float4 telR = simd_make_float4(12.0f, h - 178.0f, sideW - 24.0f, 164.0f);
-    [ctx drawRoundedRect:telR fill:_ui.theme.pill border:_ui.theme.border radius:10.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ENGINE TELEMETRY v3.0" x:(telR.x + 12.0f) y:(telR.y + 18.0f) align:MF_ALIGN_LEFT
+    /* Sidebar Bottom Live Engine Telemetry Card (v4.0 Atlas + Reactive Signals + Chords) */
+    MFMetalStats mStats = ctx.stats;
+    simd_float4 telR = simd_make_float4(12.0f, h - 204.0f, sideW - 24.0f, 156.0f);
+    [ctx drawRoundedRect:telR fill:_ui.theme.pill border:_ui.theme.border
+                  radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"ENGINE TELEMETRY v4.0" x:(telR.x + 10.0f) y:(telR.y + 17.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
-    char t1[48], t2[48], t3[48], t4[48], t5[48];
-    snprintf(t1, sizeof(t1), "View: %.0f×%.0f @%.0fx", w, h, ctx.backingScale);
+    char t1[56], t2[56], t3[56], t4[56], t5[56];
+    snprintf(t1, sizeof(t1), "View: %.0f×%.0f @%.0fx Retina", w, h, ctx.backingScale);
     snprintf(t2, sizeof(t2), "GPU: %.2fms · Draws: %u", mStats.lastGpuMs, mStats.drawCalls);
-    snprintf(t3, sizeof(t3), "Atlas: %u gl (%.1f%%)", mStats.atlasGlyphCount, mStats.atlasOccupancy * 100.0f);
+    snprintf(t3, sizeof(t3), "Atlas: %u glyphs (%.1f%%)", mStats.atlasGlyphCount, mStats.atlasOccupancy * 100.0f);
     snprintf(t4, sizeof(t4), "SigGen: #%llu · A11y: %u",
              (unsigned long long)mf_signal_dirty_generation(&_reactive.store),
              _ui.a11yTree->count);
-    snprintf(t5, sizeof(t5), "⌘K ⌘T Theme · ⌘K ⌘E IDE");
-    [ctx drawText:t1 x:(telR.x + 12.0f) y:(telR.y + 42.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:t2 x:(telR.x + 12.0f) y:(telR.y + 64.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:t3 x:(telR.x + 12.0f) y:(telR.y + 86.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:t4 x:(telR.x + 12.0f) y:(telR.y + 108.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:t5 x:(telR.x + 12.0f) y:(telR.y + 140.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:9.1f bold:YES color:_ui.theme.accent alpha:0.95f clip:mf_no_clip() overlay:NO];
+    snprintf(t5, sizeof(t5), "⌘K ⌘S Style · ⌘K ⌘G Graphs");
+    [ctx drawTextClipped:t1 x:(telR.x + 10.0f) y:(telR.y + 40.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t2 x:(telR.x + 10.0f) y:(telR.y + 62.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t3 x:(telR.x + 10.0f) y:(telR.y + 84.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t4 x:(telR.x + 10.0f) y:(telR.y + 106.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t5 x:(telR.x + 10.0f) y:(telR.y + 134.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:0.95f overlay:NO];
+
+    /* Sidebar Footer Live Zero-Leak Safety Auditor Badge (w = 264px -> full unclipped text even at 1.04x!) */
+    [_ui safetyBadge:simd_make_float4(6.0f, h - 38.0f, sideW - 12.0f, 28.0f)];
     mf_profiler_end_span(&_profiler, spChrome);
 
     /* 3. Active Tab Content Area */
@@ -2700,7 +3228,8 @@ static const MfCommandItem kStudioCommands[15] = {
     else if (_tab == 2) anim = [self drawUtf8LayoutTab:ctx area:content];
     else if (_tab == 3) anim = [self drawMathMemTab:ctx area:content];
     else if (_tab == 4) anim = [self drawAudioUiTab:ctx area:content];
-    else                anim = [self drawIdeV3Tab:ctx area:content dt:dt];
+    else if (_tab == 5) anim = [self drawIdeV3Tab:ctx area:content dt:dt];
+    else                anim = [self drawSvgGraphsTab:ctx area:content dt:dt];
     mf_profiler_end_span(&_profiler, spTab);
 
     /* 4. Global Overlays (Drawer, Modal, ⌘K Command Palette, Frosted PerfHUD) */
@@ -2709,10 +3238,13 @@ static const MfCommandItem kStudioCommands[15] = {
     /* Slide-Over Drawer */
     float dx = [_ui beginDrawer:"studio_drawer" open:&_drawerOpen width:290.0f fromRight:NO];
     if (dx > -290.0f) {
-        [ctx drawText:"Studio Settings" x:(dx + 20.0f) y:30.0f align:MF_ALIGN_LEFT
+        [ctx drawText:"Studio Settings (v4.0)" x:(dx + 20.0f) y:30.0f align:MF_ALIGN_LEFT
                  font:MF_FONT_ROUNDED size:16.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
                  clip:mf_no_clip() overlay:YES];
-        [_ui toggle:"Dark Appearance" id:"drw_dark" rect:simd_make_float4(dx + 20.0f, 62.0f, 250.0f, 28.0f) value:&_dark];
+        if ([_ui toggle:"Dark Appearance" id:"drw_dark" rect:simd_make_float4(dx + 20.0f, 62.0f, 250.0f, 28.0f) value:&_dark]) {
+            _stylePresetIdx = 0;
+            [self syncActiveTheme];
+        }
         BOOL rm = _ui.reducedMotion;
         if ([_ui toggle:"Reduced Motion" id:"drw_rm" rect:simd_make_float4(dx + 20.0f, 98.0f, 250.0f, 28.0f) value:&rm]) {
             _ui.reducedMotion = rm;
@@ -2729,10 +3261,15 @@ static const MfCommandItem kStudioCommands[15] = {
         if ([_ui toggle:"Force Touch Haptics" id:"drw_hap" rect:simd_make_float4(dx + 20.0f, 242.0f, 250.0f, 28.0f) value:&hap]) {
             _ui.hapticsEnabled = hap;
         }
-        if ([_ui button:"Trigger Studio Toast" rect:simd_make_float4(dx + 20.0f, 290.0f, 250.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
-            [_ui pushToast:"MetalForge Studio v3.0 120Hz Active" accentHex:0x10B981 duration:2.4f];
+        if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"drw_style_dd"
+                           rect:simd_make_float4(dx + 20.0f, 282.0f, 250.0f, 28.0f)
+                          items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
+            [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
         }
-        if ([_ui button:"Close Settings Drawer" rect:simd_make_float4(dx + 20.0f, 334.0f, 250.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
+        if ([_ui button:"Trigger Studio Toast" rect:simd_make_float4(dx + 20.0f, 322.0f, 250.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
+            [_ui pushToast:"MetalForge Studio v4.0 120Hz Active" accentHex:0x10B981 duration:2.4f];
+        }
+        if ([_ui button:"Close Settings Drawer" rect:simd_make_float4(dx + 20.0f, 364.0f, 250.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
             _drawerOpen = NO;
         }
         [_ui endDrawer];
@@ -2740,23 +3277,26 @@ static const MfCommandItem kStudioCommands[15] = {
 
     /* Spring Modal Dialog */
     simd_float4 mr;
-    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(546.0f, 240.0f)
-                  title:"About MetalForge Studio v3.0" outRect:&mr]) {
-        [ctx drawText:"Pure Zig 0.17 + Objective-C + Metal 120Hz Native Framework"
-                    x:(mr.x + 20.0f) y:(mr.y + 64.0f) align:MF_ALIGN_LEFT font:MF_FONT_SANS size:12.5f bold:YES
+    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(556.0f, 252.0f)
+                  title:"About MetalForge Studio v4.0" outRect:&mr]) {
+        [ctx drawText:"Any-Style, SVGs, Graphs, Pro Audio & Zero-Leak Safety"
+                    x:(mr.x + 20.0f) y:(mr.y + 62.0f) align:MF_ALIGN_LEFT font:MF_FONT_SANS size:12.5f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 120Hz GPU CodeEditor · 2048×2048 Glyph Atlas · Squiggles"
-                    x:(mr.x + 20.0f) y:(mr.y + 92.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• 6-Preset Any-Style Engine + Live Zero-Leak Safety Auditor"
+                    x:(mr.x + 20.0f) y:(mr.y + 88.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• Real-Time Dual-Kawase Blur · 2-Pass Flexbox · Signals"
-                    x:(mr.x + 20.0f) y:(mr.y + 114.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• 100k LTTB Charts · OHLC · Donut · Draggable Node-Graph · SVGs"
+                    x:(mr.x + 20.0f) y:(mr.y + 110.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• Chord Keymap (⌘K ⌘T/H/E/P) · NEON SIMD · MIDI Synth"
-                    x:(mr.x + 20.0f) y:(mr.y + 136.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• 64-Band FFT · Karplus/FM/Supersaw/WAV · 4-Bus Mixer & FX"
+                    x:(mr.x + 20.0f) y:(mr.y + 132.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+                color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
+        [ctx drawText:"• 120Hz GPU CodeEditor · Dual-Kawase Blur · 2048px Glyph Atlas"
+                    x:(mr.x + 20.0f) y:(mr.y + 154.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
         char gpuLine[96];
         snprintf(gpuLine, sizeof(gpuLine), "• Active GPU: %s", ctx.device.name ? [ctx.device.name UTF8String] : "Apple GPU");
-        [ctx drawTextClipped:gpuLine x:(mr.x + 20.0f) y:(mr.y + 162.0f) maxWidth:(mr.z - 40.0f)
+        [ctx drawTextClipped:gpuLine x:(mr.x + 20.0f) y:(mr.y + 178.0f) maxWidth:(mr.z - 40.0f)
                         font:MF_FONT_MONO size:10.5f bold:NO color:_ui.theme.accent alpha:1.0f overlay:YES];
         if ([_ui button:"Close Modal" rect:simd_make_float4(mr.x + mr.z - 124.0f, mr.y + mr.w - 46.0f, 104.0f, 30.0f)
                 variant:MF_BTN_PRIMARY]) {
@@ -2771,7 +3311,7 @@ static const MfCommandItem kStudioCommands[15] = {
                             open:&_paletteOpen
                            state:&_paletteState
                            items:kStudioCommands
-                           count:15
+                           count:24
                 outExecutedIndex:&execCmd]) {
         [_ui endCommandPalette];
     }
@@ -2845,8 +3385,8 @@ static const MfCommandItem kStudioCommands[15] = {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"MetalForge Studio v3.0 — Native macOS Companion App";
-    self.window.minSize = NSMakeSize(1120, 720);
+    self.window.title = @"MetalForge Studio v4.0 — Any-Style, SVGs, Graphs & Pro Audio";
+    self.window.minSize = NSMakeSize(1160, 720);
     [self.window center];
 
     self.view = [[StudioMetalView alloc] initWithFrame:frame device:MTLCreateSystemDefaultDevice()];
@@ -2889,10 +3429,10 @@ static const MfCommandItem kStudioCommands[15] = {
     self.view.uiCtx = self.ui;
 
     /* 1. Motion & Physics (Light) with active particles, ripples, springs & toast */
-    _tab = 0; _dark = NO; _accentIdx = 0; _perfHudOpen = NO; _paletteOpen = NO;
-    mf_particles_confetti(&_particles, 1005.0f, 610.0f, 56);
-    mf_ripples_spawn(&_ripples, 1005.0f, 610.0f, 82.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
-    [_ui pushToast:"MetalForge Studio v3.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
+    _tab = 0; _dark = NO; _accentIdx = 0; _stylePresetIdx = 0; _perfHudOpen = NO; _paletteOpen = NO;
+    mf_particles_confetti(&_particles, 1020.0f, 610.0f, 56);
+    mf_ripples_spawn(&_ripples, 1020.0f, 610.0f, 82.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
+    [_ui pushToast:"MetalForge Studio v4.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
     for (int i = 0; i < 16; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:(double)i * 0.016];
     BOOL ok1 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"01_motion_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:0.35];
@@ -2901,33 +3441,33 @@ static const MfCommandItem kStudioCommands[15] = {
     for (int i = 0; i < 32; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:0.4 + (double)i * 0.016];
 
     /* 2. GPU Materials & Shaders (Dark) — 13 SDF Modes + Live MFMetalStats */
-    _tab = 1; _dark = YES; _accentIdx = 2;
-    mf_particles_burst(&_gpuParticles, 482.0f, 650.0f, 40, 35.0f, 130.0f, 4.5f, 1.0f, 30.0f, 0.54f, 0.36f, 0.96f);
+    _tab = 1; _dark = YES; _accentIdx = 2; _stylePresetIdx = 0;
+    mf_particles_burst(&_gpuParticles, 510.0f, 650.0f, 40, 35.0f, 130.0f, 4.5f, 1.0f, 30.0f, 0.54f, 0.36f, 0.96f);
     for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:1.0 + (double)i * 0.016];
     BOOL ok2 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"02_gpu_dark.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:1.25];
 
     /* 3. UTF-8, Split-Pane & 100,000-Row Virtualized List (Light) */
-    _tab = 2; _dark = NO; _accentIdx = 1;
+    _tab = 2; _dark = NO; _accentIdx = 1; _stylePresetIdx = 0;
     for (int i = 0; i < 10; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:1.5 + (double)i * 0.016];
     BOOL ok3 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"03_utf8_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:1.7];
 
     /* 4. NEON SIMD, Math, Guard-Canaried SlabPool, Interner, MPSC & ParallelFor (Dark) */
-    _tab = 3; _dark = YES; _accentIdx = 0;
+    _tab = 3; _dark = YES; _accentIdx = 0; _stylePresetIdx = 0;
     for (int i = 0; i < 10; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:2.0 + (double)i * 0.016];
     BOOL ok4 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"04_math_dark.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:2.2];
 
-    /* 5. Live CoreAudio Oscilloscope, MIDI ADSR/SVF Synth, Ping-Pong Delay & UI Kit (Light) */
-    _tab = 4; _dark = NO; _accentIdx = 3;
+    /* 5. Pro Audio Studio & Native UI Kit (Light Default) */
+    _tab = 4; _dark = NO; _accentIdx = 3; _stylePresetIdx = 0;
     [self playMaj9ChordWithOfflinePrime:YES];
     for (int i = 0; i < 10; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:2.5 + (double)i * 0.016];
     BOOL ok5 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"05_audio_ui_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:2.7];
 
     /* 6. Slide-Over Drawer + High Contrast + Keyboard Focus Ring (Dark) */
-    _tab = 1; _dark = YES; _accentIdx = 0; _drawerOpen = YES; _modalOpen = NO;
+    _tab = 1; _dark = YES; _accentIdx = 0; _stylePresetIdx = 0; _drawerOpen = YES; _modalOpen = NO;
     _ui.highContrast = YES;
     for (int i = 0; i < 26; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:3.0 + (double)i * 0.016];
     uint64_t drwFocusId = mf_fnv1a("Trigger Studio Toast", strlen("Trigger Studio Toast"), 0);
@@ -2936,17 +3476,17 @@ static const MfCommandItem kStudioCommands[15] = {
                                        width:W height:H dt:(1.0f / 60.0f) time:3.5];
 
     /* 7. Spring Modal Dialog (Light) */
-    _drawerOpen = NO; _modalOpen = YES; _dark = NO; _ui.highContrast = NO; _tab = 0;
+    _drawerOpen = NO; _modalOpen = YES; _dark = NO; _stylePresetIdx = 0; _ui.highContrast = NO; _tab = 0;
     mf_a11y_clear_focus(_ui.a11yTree);
     for (int i = 0; i < 30; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:3.7 + (double)i * 0.016];
     BOOL ok7 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"07_modal_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:4.2];
 
     /* 8. v2.0 Spotlight ⌘K Command Palette + Frosted PerfHUD + Live Shaders (Dark) */
-    _modalOpen = NO; _drawerOpen = NO; _dark = YES; _accentIdx = 0; _tab = 1;
+    _modalOpen = NO; _drawerOpen = NO; _dark = YES; _accentIdx = 0; _stylePresetIdx = 0; _tab = 1;
     _paletteOpen = YES; _perfHudOpen = YES;
     for (int i = 0; i < 30; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:4.5 + (double)i * 0.016];
-    _paletteState.selected_index = 2;
+    _paletteState.selected_index = 6;
     /* Seed profiler with smooth 120Hz ProMotion frame pacing right before snapshot */
     mf_profiler_reset(&_profiler);
     for (int i = 0; i < 48; i++) {
@@ -2958,7 +3498,7 @@ static const MfCommandItem kStudioCommands[15] = {
 
     /* 9. v3.0 IDE & v3 Tab (Dark) — GPU CodeEditor + Squiggles + Flexbox + Dual-Kawase Blur + Glyph Atlas */
     _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
-    _tab = 5; _dark = YES; _accentIdx = 0;
+    _tab = 5; _dark = YES; _accentIdx = 0; _stylePresetIdx = 0;
     _flexDir = 0; _flexJustify = 2; _flexWrap = 1;
     [self loadCodeLangIndex:0];
     _codeFocused = YES;
@@ -2967,10 +3507,28 @@ static const MfCommandItem kStudioCommands[15] = {
     BOOL ok9 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"09_v3_ide_dark.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:5.75];
 
+    /* 10. v4.0 SVGs & Graphs Tab in Cyberpunk HUD Preset — 100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 6; _stylePresetIdx = (int)MF_STYLE_CYBERPUNK_HUD + 1;
+    studio_setup_audio_node_graph(&_nodeGraph);
+    for (int i = 0; i < 14; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:6.0 + (double)i * 0.016];
+    BOOL ok10 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"10_v4_svg_graphs_cyber.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:6.35];
+
+    /* 11. v4.0 Pro Audio Studio in Neobrutalist Preset — 64-Band FFT, Oscilloscope, Karplus+FM+WAV, FX Rack */
+    _tab = 4; _stylePresetIdx = (int)MF_STYLE_NEOBRUTALIST + 1;
+    _reverbRoom = 0.76f; _reverbWet = 0.34f;
+    _eqLowDb = 3.5f; _eqMidDb = -1.0f; _eqHighDb = 4.0f;
+    _compEnabled = YES;
+    [self primeProAudioStudioOffline];
+    for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:6.6 + (double)i * 0.016];
+    BOOL ok11 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"11_v4_audio_neobrutal.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:6.95];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) ? 0 : 1;
 }
 
 @end
