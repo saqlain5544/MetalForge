@@ -1,12 +1,18 @@
 pub const anim = @import("anim.zig");
 pub const math = @import("math.zig");
 pub const utf8 = @import("utf8.zig");
+pub const memory = @import("memory.zig");
+pub const concurrent = @import("concurrent.zig");
+pub const comptime_kit = @import("comptime_kit.zig");
 pub const audio = @import("audio.zig");
 
 comptime {
     _ = anim;
     _ = math;
     _ = utf8;
+    _ = memory;
+    _ = concurrent;
+    _ = comptime_kit;
     _ = audio;
 }
 

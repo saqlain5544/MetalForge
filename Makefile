@@ -19,7 +19,7 @@ all: lib showcase
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(ZIG_LIB): src/root.zig src/anim.zig src/math.zig src/utf8.zig src/audio.zig build.zig
+$(ZIG_LIB): src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig src/concurrent.zig src/comptime_kit.zig src/audio.zig build.zig
 	$(ZIG) build -Doptimize=ReleaseFast
 
 $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUILD_DIR)

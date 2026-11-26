@@ -272,7 +272,7 @@ pub fn ease(kind: EaseKind, t_in: f32) f32 {
             break :blk 1.0 - u * u * u;
         },
         .in_out_cubic => if (t < 0.5) 4.0 * t * t * t else 1.0 - math.pow(f32, -2.0 * t + 2.0, 3.0) * 0.5,
-        .out_expo => if (t >= 1.0) 1.0 else 1.0 - math.pow(f32, 2.0, -10.0 * t),
+        .out_expo => if (t >= 1.0) 1.0 else 1.0 - @exp2(-10.0 * t),
         .out_back => blk: {
             const c1: f32 = 1.70158;
             const c3: f32 = c1 + 1.0;
@@ -283,7 +283,7 @@ pub fn ease(kind: EaseKind, t_in: f32) f32 {
             if (t <= 0.0) break :blk 0.0;
             if (t >= 1.0) break :blk 1.0;
             const c4: f32 = (2.0 * math.pi) / 3.0;
-            break :blk math.pow(f32, 2.0, -10.0 * t) * @sin((t * 10.0 - 0.75) * c4) + 1.0;
+            break :blk @exp2(-10.0 * t) * @sin((t * 10.0 - 0.75) * c4) + 1.0;
         },
     };
 }

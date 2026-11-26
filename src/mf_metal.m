@@ -1,6 +1,7 @@
 #import "mf_metal.h"
 #import "mf_math.h"
 #import "mf_utf8.h"
+#import "mf_memory.h"
 #import <QuartzCore/QuartzCore.h>
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -120,6 +121,7 @@ typedef struct {
 
     MfTextCacheEntry   _textCache[MF_TEXT_CACHE_CAP];
     uint64_t           _frameId;
+    MfFrameArena       _frameArena;
 
     double _lastSec;
     float  _vpW, _vpH, _scale;
@@ -159,10 +161,15 @@ typedef struct {
         _lastSec = CACurrentMediaTime();
         _smoothedFps = 120.0f;
         _needsDraw = YES;
+        mf_frame_arena_init(&_frameArena, 2 * 1024 * 1024); /* 2MB double-buffered ping-pong GPU/text scratch */
 
         [self buildPipelines];
     }
     return self;
+}
+
+- (void)dealloc {
+    mf_frame_arena_destroy(&_frameArena);
 }
 
 - (id<MTLRenderPipelineState>)makePipeWithLib:(id<MTLLibrary>)lib
@@ -376,7 +383,16 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     if (pxH > 512)  pxH = 512;
 
     size_t bpr = (size_t)pxW * 4;
-    uint8_t *buf = (uint8_t *)calloc((size_t)pxH, bpr);
+    size_t bytesNeeded = (size_t)pxH * bpr;
+    size_t arenaMark = mf_frame_arena_mark(&_frameArena);
+    uint8_t *buf = (uint8_t *)mf_frame_arena_alloc(&_frameArena, bytesNeeded, 64);
+    BOOL heapFallback = NO;
+    if (!buf) {
+        buf = (uint8_t *)calloc((size_t)pxH, bpr);
+        heapFallback = YES;
+    } else {
+        memset(buf, 0, bytesNeeded);
+    }
     if (!buf) { CFRelease(line); return NULL; }
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
@@ -399,7 +415,8 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     id<MTLTexture> tex = [_device newTextureWithDescriptor:td];
     [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH)
            mipmapLevel:0 withBytes:buf bytesPerRow:bpr];
-    free(buf);
+    if (heapFallback) free(buf);
+    else mf_frame_arena_rewind(&_frameArena, arenaMark);
 
     MfTextCacheEntry *e = &_textCache[lru];
     e->key = h;
@@ -614,6 +631,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     _vpH = MAX(1.0f, (float)view.bounds.size.height);
     _scale = (float)(view.window.backingScaleFactor > 0.0 ? view.window.backingScaleFactor : 2.0);
     _frameId++;
+    mf_frame_arena_swap(&_frameArena);
 
     _sdfN = _ovSdfN = _lineN = _ovLineN = _quadN = _ovQuadN = _partN = _ovPartN = 0;
 

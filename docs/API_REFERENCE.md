@@ -24,7 +24,20 @@
 | `mf_utf8_truncate_clusters` / `utf8.truncateClusters` | Truncates to $N$ grapheme clusters with `…` (`U+2026`) |
 | `mf_utf8_bidi_isolate` / `utf8.bidiIsolate` | Wraps text in Unicode FSI (`U+2068`) / PDI (`U+2069`) for safe mixed menus |
 
-## 3. Adaptive Math & Memory (`include/mf_math.h` / `src/math.zig`)
+## 3. Memory, Concurrency & Comptime (`mf_memory.h`, `mf_concurrent.h`, `memory.zig`, `concurrent.zig`, `comptime_kit.zig`)
+
+| Symbol (C-ABI / Zig) | Purpose |
+|---|---|
+| `mf_frame_arena_init/swap/alloc/mark/rewind/peak` / `memory.FrameArena` | Double-buffered ping-pong arena with 64-byte alignment + `std.mem.Allocator` |
+| `memory.FixedPool(T, cap)` | Comptime-generic generational handle object pool (prevents ABA / use-after-free) |
+| `mf_event_ring_create/push/pop/len` / `concurrent.SpscRing(T, N)` | Wait-free 64-byte cache-line-padded SPSC ring buffer |
+| `concurrent.TripleBuffer(T)` | Wait-free zero-tearing snapshot handoff to 120Hz render thread |
+| `mf_jobpool_create/submit/wait_idle/destroy` / `concurrent.JobPool` | Persistent `std.Thread` worker pool with bounded circular queue |
+| `mf_ease_fast` / `comptime_kit.EASING_LUT` | Compile-time baked `[12][257]f32` $O(1)$ easing lookup table |
+| `mf_spring_batch_step` / `comptime_kit.stepSpringBatch` | 4-wide ARM64 NEON SIMD `@Vector(4, f32)` analytical spring batch stepper |
+| `comptime_kit.contrastRatio` | Compile-time WCAG luminance & contrast enforcement |
+
+## 4. Adaptive Math & Memory (`include/mf_math.h` / `src/math.zig`)
 
 | Symbol (C-ABI / Zig) | Purpose |
 |---|---|

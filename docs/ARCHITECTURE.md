@@ -10,6 +10,9 @@ flowchart TD
     UI --> ZigCore
     ZigCore --> Anim["anim.zig (SIMD Springs, Splines, Pools)"]
     ZigCore --> UTF8["utf8.zig (Arabic RTL, Harakat, BiDi, Emoji)"]
+    ZigCore --> Mem["memory.zig (FrameArena + Generational FixedPool)"]
+    ZigCore --> Conc["concurrent.zig (Wait-Free SpscRing, TripleBuffer, JobPool)"]
+    ZigCore --> Comp["comptime_kit.zig (Comptime Easing LUT, WCAG, NEON Batch)"]
     ZigCore --> Math["math.zig (Arena, Kalman, Beta, WLS, Ring)"]
     ZigCore --> AudioDSP["audio.zig (Lock-free 16-Voice DSP)"]
     AudioDSP --> AudioMac["mf_audio_mac.c (CoreAudio AudioUnit)"]
