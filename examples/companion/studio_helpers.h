@@ -1,87 +1,239 @@
 #ifndef STUDIO_HELPERS_H
 #define STUDIO_HELPERS_H
 
+#include <math.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <simd/simd.h>
+#include "mf_concurrent.h"
 #include "mf_layout.h"
+#include "mf_memory.h"
+#include "mf_simd.h"
 
 static inline simd_float4 mf_r4(MfRect r) {
     return simd_make_float4(r.x, r.y, r.w, r.h);
 }
 
+static inline MfColor4 mf_hex_to_color4(uint32_t hex, float a) {
+    return (MfColor4){
+        ((hex >> 16) & 0xFF) / 255.0f,
+        ((hex >> 8) & 0xFF) / 255.0f,
+        (hex & 0xFF) / 255.0f,
+        a
+    };
+}
+
+static inline simd_float4 mf_c4_to_simd(MfColor4 c) {
+    return simd_make_float4(c.r, c.g, c.b, c.a);
+}
+
+static inline double studio_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
 /* =========================================================================
- * 1. Generational Handle Pool (mirrors Zig memory.FixedPool(T, cap))
- *    Prevents ABA & use-after-free via 32-bit index + 32-bit generation.
+ * 1. Guard-Canaried MfSlabPool Slot Tracker (wraps Zig C-ABI MfSlabPool)
  * ========================================================================= */
-#define STUDIO_POOL_CAP 8
+#define STUDIO_SLAB_TRACK_CAP 16
 
 typedef struct {
-    uint32_t index;
-    uint32_t generation;
-} StudioPoolHandle;
+    MfSlabPool  *pool;
+    MfSlabHandle handles[STUDIO_SLAB_TRACK_CAP];
+    bool         occupied[STUDIO_SLAB_TRACK_CAP];
+    uint32_t     last_gen[STUDIO_SLAB_TRACK_CAP];
+    char         labels[STUDIO_SLAB_TRACK_CAP][20];
+    uint32_t     colors[STUDIO_SLAB_TRACK_CAP];
+    MfSlabHandle stale_handle;
+    bool         has_stale_handle;
+    uint32_t     spawn_seq;
+} StudioSlabTracker;
 
-typedef struct {
-    bool     occupied;
-    uint32_t generation;
-    char     label[24];
-    uint32_t color_hex;
-} StudioPoolSlot;
+static inline void studio_slab_init(StudioSlabTracker *t) {
+    memset(t, 0, sizeof(*t));
+    t->pool = mf_slab_pool_create(64, STUDIO_SLAB_TRACK_CAP);
+    for (int i = 0; i < STUDIO_SLAB_TRACK_CAP; i++) {
+        t->handles[i] = (MfSlabHandle){ MF_SLAB_INVALID_INDEX, 0 };
+        t->last_gen[i] = 1;
+    }
+    t->stale_handle = (MfSlabHandle){ MF_SLAB_INVALID_INDEX, 0 };
+}
 
-typedef struct {
-    StudioPoolSlot slots[STUDIO_POOL_CAP];
-    uint32_t       alive_count;
-    uint32_t       total_allocs;
-    uint32_t       aba_rejections;
-} StudioFixedPool;
-
-static inline void studio_pool_init(StudioFixedPool *p) {
-    memset(p, 0, sizeof(*p));
-    for (int i = 0; i < STUDIO_POOL_CAP; i++) {
-        p->slots[i].generation = 1;
+static inline void studio_slab_destroy(StudioSlabTracker *t) {
+    if (t->pool) {
+        mf_slab_pool_destroy(t->pool);
+        t->pool = NULL;
     }
 }
 
-static inline bool studio_pool_alloc(StudioFixedPool *p, const char *label, uint32_t color_hex, StudioPoolHandle *out) {
-    for (uint32_t i = 0; i < STUDIO_POOL_CAP; i++) {
-        if (!p->slots[i].occupied) {
-            p->slots[i].occupied = true;
-            p->slots[i].color_hex = color_hex;
-            snprintf(p->slots[i].label, sizeof(p->slots[i].label), "%s", label ? label : "Obj");
-            p->alive_count++;
-            p->total_allocs++;
-            if (out) {
-                out->index = i;
-                out->generation = p->slots[i].generation;
+static inline bool studio_slab_alloc(StudioSlabTracker *t, const char *label, uint32_t color_hex, MfSlabHandle *out) {
+    if (!t->pool) return false;
+    void *ptr = NULL;
+    MfSlabHandle h = mf_slab_pool_alloc(t->pool, &ptr);
+    if (!mf_slab_handle_is_valid(h) || h.index >= STUDIO_SLAB_TRACK_CAP) return false;
+    if (ptr) {
+        memset(ptr, 0x5A, 64);
+        snprintf((char *)ptr, 64, "%s#%u", label ? label : "Blk", ++t->spawn_seq);
+    }
+    t->handles[h.index] = h;
+    t->occupied[h.index] = true;
+    t->last_gen[h.index] = h.gen;
+    t->colors[h.index] = color_hex;
+    snprintf(t->labels[h.index], sizeof(t->labels[h.index]), "%s", label ? label : "Blk");
+    if (out) *out = h;
+    return true;
+}
+
+static inline bool studio_slab_free_first(StudioSlabTracker *t, MfSlabHandle *out_freed) {
+    if (!t->pool) return false;
+    for (uint32_t i = 0; i < STUDIO_SLAB_TRACK_CAP; i++) {
+        if (t->occupied[i]) {
+            MfSlabHandle h = t->handles[i];
+            if (mf_slab_pool_free(t->pool, h)) {
+                t->occupied[i] = false;
+                t->last_gen[i] = h.gen + 1;
+                t->stale_handle = h;
+                t->has_stale_handle = true;
+                if (out_freed) *out_freed = h;
+                return true;
             }
-            return true;
         }
     }
     return false;
 }
 
-static inline bool studio_pool_get(const StudioFixedPool *p, StudioPoolHandle h) {
-    if (h.index >= STUDIO_POOL_CAP) return false;
-    const StudioPoolSlot *s = &p->slots[h.index];
-    return s->occupied && s->generation == h.generation;
+/* =========================================================================
+ * 2. NEON SIMD Live Micro-Demo & Benchmark State
+ * ========================================================================= */
+#define STUDIO_SIMD_DEMO_RECTS  48
+#define STUDIO_SIMD_BENCH_RECTS 2048
+#define STUDIO_SIMD_SIGNAL_LEN  4096
+
+typedef struct {
+    MfRect  demo_rects[STUDIO_SIMD_DEMO_RECTS];
+    uint8_t demo_visible[STUDIO_SIMD_DEMO_RECTS];
+    size_t  demo_vis_count;
+    MfRect  clip_norm;        /* Normalized [0..1] viewport rect */
+    int     clip_phase;
+    int     oklab_pair_idx;
+    size_t  bench_vis_count;
+    float   cull_us;
+    float   minmax_us;
+    float   sig_min;
+    float   sig_max;
+    bool    ascii_pure_ok;
+    bool    ascii_utf8_ok;    /* Expected false for Arabic/Emoji UTF-8 */
+} StudioSimdState;
+
+static inline void studio_simd_init(StudioSimdState *s) {
+    memset(s, 0, sizeof(*s));
+    uint32_t rng = 0xA11CE202u;
+    for (int i = 0; i < STUDIO_SIMD_DEMO_RECTS; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        float rx = (float)((rng >> 8) & 0xFFFFu) / 65536.0f;
+        rng = rng * 1664525u + 1013904223u;
+        float ry = (float)((rng >> 8) & 0xFFFFu) / 65536.0f;
+        rng = rng * 1664525u + 1013904223u;
+        float rw = 0.055f + 0.065f * ((float)((rng >> 8) & 0xFFFFu) / 65536.0f);
+        rng = rng * 1664525u + 1013904223u;
+        float rh = 0.10f + 0.11f * ((float)((rng >> 8) & 0xFFFFu) / 65536.0f);
+        s->demo_rects[i] = (MfRect){ rx * (1.0f - rw), ry * (1.0f - rh), rw, rh };
+    }
+    s->clip_norm = (MfRect){ 0.20f, 0.16f, 0.56f, 0.66f };
+    s->clip_phase = 0;
+    s->oklab_pair_idx = 0;
 }
 
-static inline bool studio_pool_free(StudioFixedPool *p, StudioPoolHandle h) {
-    if (!studio_pool_get(p, h)) {
-        p->aba_rejections++;
-        return false;
+static inline void studio_simd_run(StudioSimdState *s) {
+    /* 1. Demo 48-rect spatial cull */
+    s->demo_vis_count = mf_simd_cull_rects(s->demo_rects, STUDIO_SIMD_DEMO_RECTS,
+                                           s->clip_norm, s->demo_visible);
+
+    /* 2. 2048-rect NEON culling benchmark */
+    MfRect bench_rects[STUDIO_SIMD_BENCH_RECTS];
+    for (int i = 0; i < STUDIO_SIMD_BENCH_RECTS; i++) {
+        bench_rects[i] = s->demo_rects[i % STUDIO_SIMD_DEMO_RECTS];
     }
-    p->slots[h.index].occupied = false;
-    p->slots[h.index].generation++;
-    p->alive_count--;
-    return true;
+    double t0 = studio_now_sec();
+    size_t vis = 0;
+    for (int rep = 0; rep < 8; rep++) {
+        vis = mf_simd_cull_rects(bench_rects, STUDIO_SIMD_BENCH_RECTS, s->clip_norm, NULL);
+    }
+    double t1 = studio_now_sec();
+    s->bench_vis_count = vis;
+    s->cull_us = (float)(((t1 - t0) / 8.0) * 1e6);
+
+    /* 3. 4096-float NEON minmax benchmark */
+    float sig[STUDIO_SIMD_SIGNAL_LEN];
+    for (int i = 0; i < STUDIO_SIMD_SIGNAL_LEN; i++) {
+        float x = (float)i * 0.017f;
+        sig[i] = 48.0f * sinf(x) + 14.5f * cosf(x * 2.7f) + ((i == 1337) ? 31.2f : 0.0f);
+    }
+    float mn = 0.0f, mx = 0.0f;
+    double t2 = studio_now_sec();
+    for (int rep = 0; rep < 8; rep++) {
+        mf_simd_minmax_f32(sig, STUDIO_SIMD_SIGNAL_LEN, &mn, &mx);
+    }
+    double t3 = studio_now_sec();
+    s->sig_min = mn;
+    s->sig_max = mx;
+    s->minmax_us = (float)(((t3 - t2) / 8.0) * 1e6);
+
+    /* 4. 16-byte NEON ASCII fast check */
+    const char *pure_ascii = "MetalForge v2.0 ARM64 NEON SIMD Fast-Path Verification 0123456789";
+    const char *utf8_mixed = "MetalForge v2.0 · إتقان النصوص المشكّلة 🚀";
+    s->ascii_pure_ok = mf_simd_is_ascii((const uint8_t *)pure_ascii, strlen(pure_ascii));
+    s->ascii_utf8_ok = mf_simd_is_ascii((const uint8_t *)utf8_mixed, strlen(utf8_mixed));
 }
 
 /* =========================================================================
- * 2. Lock-Free TripleBuffer (mirrors Zig concurrent.TripleBuffer(T))
- *    Wait-free zero-tearing snapshot handoff to the 120Hz render thread.
+ * 3. ParallelFor & Multi-Producer MPSC Queue Benchmark Helpers
+ * ========================================================================= */
+typedef struct {
+    _Atomic uint64_t sum;
+    uint32_t         salt;
+} StudioParallelForCtx;
+
+static inline void studio_parallel_for_kernel(size_t start, size_t end, void *raw) {
+    StudioParallelForCtx *ctx = (StudioParallelForCtx *)raw;
+    uint64_t local = 0;
+    uint32_t salt = ctx->salt;
+    for (size_t i = start; i < end; i++) {
+        uint64_t v = (uint64_t)i ^ (uint64_t)salt;
+        local += (v * 2654435761ULL) ^ (v >> 7);
+    }
+    atomic_fetch_add_explicit(&ctx->sum, local, memory_order_relaxed);
+}
+
+typedef struct {
+    MfMpscQueue     *queue;
+    uint32_t         producer_id;
+    uint32_t         count;
+    _Atomic uint32_t pushed;
+} StudioMpscProducerCtx;
+
+static inline void studio_mpsc_producer_job(void *raw) {
+    StudioMpscProducerCtx *ctx = (StudioMpscProducerCtx *)raw;
+    uint32_t ok = 0;
+    for (uint32_t i = 0; i < ctx->count; i++) {
+        MfMpscMsg m = {
+            .kind    = ctx->producer_id + 1u,
+            .flags   = i & 0xFFu,
+            .tag     = ((uint64_t)ctx->producer_id << 32) | (uint64_t)i,
+            .payload = NULL
+        };
+        if (mf_mpsc_push(ctx->queue, m)) ok++;
+    }
+    atomic_fetch_add_explicit(&ctx->pushed, ok, memory_order_relaxed);
+}
+
+/* =========================================================================
+ * 4. Lock-Free TripleBuffer (mirrors Zig concurrent.TripleBuffer(T))
  * ========================================================================= */
 typedef struct {
     uint64_t frame_id;
@@ -124,7 +276,7 @@ static inline bool studio_tb_consume(StudioTripleBuffer *tb, StudioTelemetrySnap
 }
 
 /* =========================================================================
- * 3. Bounded Undo/Redo Stack (mirrors Zig layout.UndoStack(T, cap))
+ * 5. Bounded Undo/Redo Stack (mirrors Zig layout.UndoStack(T, cap))
  * ========================================================================= */
 #define STUDIO_UNDO_CAP 16
 
@@ -138,7 +290,7 @@ typedef struct {
 typedef struct {
     StudioDocState items[STUDIO_UNDO_CAP];
     int            count;
-    int            cursor; /* points to current active state index */
+    int            cursor;
 } StudioUndoStack;
 
 static inline void studio_undo_init(StudioUndoStack *u, StudioDocState initial) {
