@@ -15,13 +15,16 @@
 #include "mf_charts.h"
 #include "mf_concurrent.h"
 #include "mf_flexbox.h"
+#include "mf_geom.h"
 #include "mf_layout.h"
 #include "mf_memory.h"
+#include "mf_oklch.h"
 #include "mf_reactive.h"
 #include "mf_simd.h"
 #include "mf_style.h"
 #include "mf_svg.h"
 #include "mf_text_buffer.h"
+#include "mf_version.h"
 
 static inline simd_float4 mf_r4(MfRect r) {
     return simd_make_float4(r.x, r.y, r.w, r.h);
@@ -38,6 +41,13 @@ static inline MfColor4 mf_hex_to_color4(uint32_t hex, float a) {
 
 static inline simd_float4 mf_c4_to_simd(MfColor4 c) {
     return simd_make_float4(c.r, c.g, c.b, c.a);
+}
+
+static inline uint32_t mf_simd_to_hex(simd_float4 c) {
+    uint32_t r = (uint32_t)fmaxf(0.0f, fminf(255.0f, roundf(c.x * 255.0f)));
+    uint32_t g = (uint32_t)fmaxf(0.0f, fminf(255.0f, roundf(c.y * 255.0f)));
+    uint32_t b = (uint32_t)fmaxf(0.0f, fminf(255.0f, roundf(c.z * 255.0f)));
+    return (r << 16) | (g << 8) | b;
 }
 
 static inline double studio_now_sec(void) {
@@ -122,6 +132,7 @@ static inline bool studio_slab_free_first(StudioSlabTracker *t, MfSlabHandle *ou
 #define STUDIO_SIMD_DEMO_RECTS  48
 #define STUDIO_SIMD_BENCH_RECTS 2048
 #define STUDIO_SIMD_SIGNAL_LEN  4096
+#define STUDIO_RADIX_COUNT      4096u
 
 typedef struct {
     MfRect  demo_rects[STUDIO_SIMD_DEMO_RECTS];
@@ -137,6 +148,17 @@ typedef struct {
     float   sig_max;
     bool    ascii_pure_ok;
     bool    ascii_utf8_ok;    /* Expected false for Arabic/Emoji UTF-8 */
+    /* MetalForge v5.0 — Hand-tuned ARM64 ASM & O(N) Radix Sort telemetry */
+    float   asm_minmax_us;
+    float   asm_dot_val;
+    float   asm_dot_us;
+    bool    asm_ascii_pure_ok;
+    bool    asm_ascii_utf8_ok;
+    float   asm_ascii_us;
+    bool    used_arm64_asm;
+    float   radix_us;
+    bool    radix_sorted_ok;
+    uint32_t radix_count;
 } StudioSimdState;
 
 static inline void studio_simd_init(StudioSimdState *s) {
@@ -194,10 +216,81 @@ static inline void studio_simd_run(StudioSimdState *s) {
     s->minmax_us = (float)(((t3 - t2) / 8.0) * 1e6);
 
     /* 4. 16-byte NEON ASCII fast check */
-    const char *pure_ascii = "MetalForge v2.0 ARM64 NEON SIMD Fast-Path Verification 0123456789";
-    const char *utf8_mixed = "MetalForge v2.0 · إتقان النصوص المشكّلة 🚀";
+    const char *pure_ascii = "MetalForge v5.0 ARM64 NEON ASM Fast-Path Verification 0123456789 OKLCH XPBD BVH";
+    const char *utf8_mixed = "MetalForge v5.0 · إتقان النصوص المشكّلة 🚀";
     s->ascii_pure_ok = mf_simd_is_ascii((const uint8_t *)pure_ascii, strlen(pure_ascii));
     s->ascii_utf8_ok = mf_simd_is_ascii((const uint8_t *)utf8_mixed, strlen(utf8_mixed));
+
+    /* 5. v5.0 Hand-Tuned ARM64 NEON Assembly kernels (minmax, FMA dot, 64B ASCII) */
+    float sig_b[STUDIO_SIMD_SIGNAL_LEN];
+    for (int i = 0; i < STUDIO_SIMD_SIGNAL_LEN; i++) {
+        sig_b[i] = 0.001f * cosf((float)i * 0.013f) + 0.0005f;
+    }
+    size_t pure_len = strlen(pure_ascii);
+    size_t utf8_len = strlen(utf8_mixed);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    s->used_arm64_asm = true;
+    double ta0 = studio_now_sec();
+    for (int rep = 0; rep < 16; rep++) {
+        (void)mf_asm_minmax_f32(sig, STUDIO_SIMD_SIGNAL_LEN, &mn, &mx);
+    }
+    double ta1 = studio_now_sec();
+    s->asm_minmax_us = (float)(((ta1 - ta0) / 16.0) * 1e6);
+    s->sig_min = mn;
+    s->sig_max = mx;
+
+    float dot_acc = 0.0f;
+    double td0 = studio_now_sec();
+    for (int rep = 0; rep < 16; rep++) {
+        dot_acc = mf_asm_dot_f32(sig, sig_b, STUDIO_SIMD_SIGNAL_LEN);
+    }
+    double td1 = studio_now_sec();
+    s->asm_dot_val = dot_acc;
+    s->asm_dot_us = (float)(((td1 - td0) / 16.0) * 1e6);
+
+    bool ap = false, au = true;
+    double tc0 = studio_now_sec();
+    for (int rep = 0; rep < 2048; rep++) {
+        ap = mf_asm_is_ascii((const uint8_t *)pure_ascii, pure_len);
+        au = mf_asm_is_ascii((const uint8_t *)utf8_mixed, utf8_len);
+    }
+    double tc1 = studio_now_sec();
+    s->asm_ascii_pure_ok = ap;
+    s->asm_ascii_utf8_ok = au;
+    s->asm_ascii_us = (float)(((tc1 - tc0) / 4096.0) * 1e6);
+#else
+    s->used_arm64_asm = false;
+    s->asm_minmax_us = s->minmax_us;
+    double td0 = studio_now_sec();
+    s->asm_dot_val = mf_simd_dot_f32(sig, sig_b, STUDIO_SIMD_SIGNAL_LEN);
+    double td1 = studio_now_sec();
+    s->asm_dot_us = (float)((td1 - td0) * 1e6);
+    s->asm_ascii_pure_ok = s->ascii_pure_ok;
+    s->asm_ascii_utf8_ok = s->ascii_utf8_ok;
+    s->asm_ascii_us = 0.1f;
+#endif
+
+    /* 6. v5.0 Zero-Alloc O(N) 4-Pass LSD Radix Sort (4096 u32 key/payload pairs) */
+    static uint32_t rKeys[STUDIO_RADIX_COUNT];
+    static uint32_t rVals[STUDIO_RADIX_COUNT];
+    static uint32_t rScratchK[STUDIO_RADIX_COUNT];
+    static uint32_t rScratchV[STUDIO_RADIX_COUNT];
+    uint32_t rng = 0x5050C0DEu;
+    for (uint32_t i = 0; i < STUDIO_RADIX_COUNT; i++) {
+        rng = rng * 1664525u + 1013904223u;
+        rKeys[i] = rng;
+        rVals[i] = i;
+    }
+    double tr0 = studio_now_sec();
+    mf_radix_sort_u32_pairs(rKeys, rVals, STUDIO_RADIX_COUNT, rScratchK, rScratchV);
+    double tr1 = studio_now_sec();
+    bool sorted = true;
+    for (uint32_t i = 1; i < STUDIO_RADIX_COUNT; i++) {
+        if (rKeys[i] < rKeys[i - 1]) { sorted = false; break; }
+    }
+    s->radix_us = (float)((tr1 - tr0) * 1e6);
+    s->radix_sorted_ok = sorted;
+    s->radix_count = STUDIO_RADIX_COUNT;
 }
 
 /* =========================================================================
@@ -433,6 +526,7 @@ typedef enum {
     STUDIO_ACT_TAB_7,
     STUDIO_ACT_TAB_8,
     STUDIO_ACT_CYCLE_STYLE,
+    STUDIO_ACT_TOGGLE_OKLCH,
     STUDIO_ACT_JUMP_GRAPHS,
     STUDIO_ACT_JUMP_CANVAS,
     STUDIO_ACT_LOAD_10K_ZIG
@@ -453,6 +547,8 @@ static inline void studio_keymap_setup(MfKeymap *km) {
                          STUDIO_ACT_OPEN_PALETTE, "Open Command Palette");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'S', MF_MOD_CMD },
                          STUDIO_ACT_CYCLE_STYLE, "Cycle Any-Style Preset");
+    mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'O', MF_MOD_CMD },
+                         STUDIO_ACT_TOGGLE_OKLCH, "Toggle OKLCH Live Seed Theme");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'G', MF_MOD_CMD },
                          STUDIO_ACT_JUMP_GRAPHS, "Jump to SVGs & Graphs Tab");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'C', MF_MOD_CMD },
@@ -816,6 +912,207 @@ static inline bool studio_parse_emblem_svg(MfSvgDoc *out_doc) {
         "  <circle cx=\"60\" cy=\"60\" r=\"5\" fill=\"#FFE600\"/>"
         "</svg>";
     return mf_svg_parse_doc(kEmblemXml, strlen(kEmblemXml), out_doc);
+}
+
+/* =========================================================================
+ * 10. MetalForge v5.0 — XPBD 12-Link Elastic Chain + 2D BVH Raycast + Hull
+ * ========================================================================= */
+#define STUDIO_XPBD_LINKS   12u
+#define STUDIO_XPBD_STAGE_W 376.0f
+#define STUDIO_XPBD_STAGE_H 200.0f
+
+typedef struct {
+    MfXpbdWorld world;
+    MfBvh2D     bvh;
+    MfRect      link_bounds[STUDIO_XPBD_LINKS];
+    MfVec2      hull[32];
+    uint32_t    hull_count;
+    float       solve_us;
+    float       bvh_us;
+    float       ray_ox;
+    float       ray_oy;
+    float       ray_dx;
+    float       ray_dy;
+    bool        ray_hit;
+    uint32_t    hit_id;
+    float       hit_t;
+    float       sweep_phase;
+    bool        show_bvh;
+    bool        soft_elastic;
+} StudioXpbdLab;
+
+static inline void studio_xpbd_reset(StudioXpbdLab *lab, bool soft_elastic) {
+    if (!lab) return;
+    bool prevBvh = lab->show_bvh;
+    memset(lab, 0, sizeof(*lab));
+    lab->show_bvh = prevBvh ? prevBvh : true;
+    lab->soft_elastic = soft_elastic;
+    mf_xpbd_init(&lab->world, 0.0f, 520.0f, 0.992f);
+    mf_xpbd_set_bounds(&lab->world, (MfRect){ 10.0f, 10.0f, STUDIO_XPBD_STAGE_W - 20.0f, STUDIO_XPBD_STAGE_H - 20.0f }, 0.45f);
+
+    float compliance = soft_elastic ? 0.012f : 0.0002f;
+    float ax = STUDIO_XPBD_STAGE_W * 0.56f;
+    float ay = 24.0f;
+    for (uint32_t i = 0; i < STUDIO_XPBD_LINKS; i++) {
+        float px = ax + (float)i * 11.2f;
+        float py = ay + (float)i * 7.4f;
+        (void)mf_xpbd_add_particle(&lab->world, px, py, 1.0f, 5.5f);
+    }
+    mf_xpbd_pin(&lab->world, 0u, true, ax, ay);
+    for (uint32_t i = 0; i + 1u < STUDIO_XPBD_LINKS; i++) {
+        (void)mf_xpbd_add_distance_constraint(&lab->world, i, i + 1u, 13.0f, compliance);
+    }
+    lab->ray_ox = 16.0f;
+    lab->ray_oy = STUDIO_XPBD_STAGE_H * 0.56f;
+    lab->ray_dx = 1.0f;
+    lab->ray_dy = 0.0f;
+    lab->sweep_phase = 0.55f;
+}
+
+static inline void studio_xpbd_set_elasticity(StudioXpbdLab *lab, bool soft_elastic) {
+    if (!lab) return;
+    lab->soft_elastic = soft_elastic;
+    float compliance = soft_elastic ? 0.012f : 0.0002f;
+    for (uint32_t i = 0; i < lab->world.constraint_count; i++) {
+        lab->world.constraints[i].compliance = compliance;
+    }
+}
+
+static inline void studio_xpbd_impulse_chain(StudioXpbdLab *lab, float ix, float iy) {
+    if (!lab) return;
+    for (uint32_t i = 2u; i < lab->world.particle_count; i++) {
+        float weight = (float)i / (float)STUDIO_XPBD_LINKS;
+        mf_xpbd_impulse(&lab->world, i, ix * weight, iy * weight);
+    }
+}
+
+static inline void studio_xpbd_impulse_at(StudioXpbdLab *lab, float lx, float ly) {
+    if (!lab) return;
+    for (uint32_t i = 1u; i < lab->world.particle_count; i++) {
+        float dx = lab->world.particles[i].x - lx;
+        float dy = lab->world.particles[i].y - ly;
+        float dist2 = dx * dx + dy * dy;
+        float inv = 1.0f / fmaxf(18.0f, sqrtf(dist2));
+        float gain = (dist2 < 12000.0f) ? 320.0f : 110.0f;
+        mf_xpbd_impulse(&lab->world, i, dx * inv * gain, dy * inv * gain - 95.0f);
+    }
+}
+
+static inline void studio_xpbd_step(StudioXpbdLab *lab, float dt, bool has_aim, float aim_x, float aim_y) {
+    if (!lab) return;
+    float safeDt = fmaxf(1.0f / 240.0f, fminf(1.0f / 30.0f, dt > 0.0f ? dt : (1.0f / 60.0f)));
+
+    double t0 = studio_now_sec();
+    mf_xpbd_step(&lab->world, safeDt, 8u);
+    double t1 = studio_now_sec();
+    float curSolveUs = (float)((t1 - t0) * 1e6);
+    lab->solve_us = (lab->solve_us > 0.01f) ? (lab->solve_us * 0.85f + curSolveUs * 0.15f) : curSolveUs;
+
+    MfVec2 pts[STUDIO_XPBD_LINKS];
+    float sumX = 0.0f, sumY = 0.0f;
+    uint32_t n = lab->world.particle_count;
+    if (n > STUDIO_XPBD_LINKS) n = STUDIO_XPBD_LINKS;
+    const float halfBox = 9.5f;
+    for (uint32_t i = 0; i < n; i++) {
+        float px = lab->world.particles[i].x;
+        float py = lab->world.particles[i].y;
+        pts[i] = (MfVec2){ px, py };
+        lab->link_bounds[i] = (MfRect){ px - halfBox, py - halfBox, halfBox * 2.0f, halfBox * 2.0f };
+        sumX += px;
+        sumY += py;
+    }
+
+    double tb0 = studio_now_sec();
+    mf_bvh_build(&lab->bvh, lab->link_bounds, NULL, n);
+    lab->hull_count = mf_geom_convex_hull(pts, n, lab->hull, 32u);
+
+    lab->sweep_phase += safeDt * 1.45f;
+    float targetX = (n > 0) ? (sumX / (float)n) : (STUDIO_XPBD_STAGE_W * 0.5f);
+    float targetY = (n > 0) ? (sumY / (float)n + sinf(lab->sweep_phase) * 28.0f) : (STUDIO_XPBD_STAGE_H * 0.5f);
+    if (has_aim) {
+        targetX = aim_x;
+        targetY = aim_y;
+    }
+
+    float dx = targetX - lab->ray_ox;
+    float dy = targetY - lab->ray_oy;
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 1e-3f) { dx = 1.0f; dy = 0.0f; len = 1.0f; }
+    lab->ray_dx = dx / len;
+    lab->ray_dy = dy / len;
+
+    uint32_t hitId = 0u;
+    float hitT = 440.0f;
+    lab->ray_hit = mf_bvh_raycast(&lab->bvh, lab->ray_ox, lab->ray_oy,
+                                  lab->ray_dx, lab->ray_dy, 440.0f, &hitId, &hitT);
+    lab->hit_id = hitId;
+    lab->hit_t = hitT;
+    double tb1 = studio_now_sec();
+    float curBvhUs = (float)((tb1 - tb0) * 1e6);
+    lab->bvh_us = (lab->bvh_us > 0.01f) ? (lab->bvh_us * 0.85f + curBvhUs * 0.15f) : curBvhUs;
+}
+
+/* =========================================================================
+ * 11. MetalForge v5.0 — Segregated Size-Class MfSmallBlockPool Tracker
+ * ========================================================================= */
+#define STUDIO_SB_TRACK_CAP 12
+
+typedef struct {
+    MfSmallBlockPool *pool;
+    void             *ptrs[STUDIO_SB_TRACK_CAP];
+    size_t            sizes[STUDIO_SB_TRACK_CAP];
+    uint32_t          alloc_seq;
+} StudioSmallBlockTracker;
+
+static inline void studio_sb_init(StudioSmallBlockTracker *t) {
+    memset(t, 0, sizeof(*t));
+    t->pool = mf_sballoc_create(32u);
+}
+
+static inline void studio_sb_destroy(StudioSmallBlockTracker *t) {
+    if (!t) return;
+    if (t->pool) {
+        for (int i = 0; i < STUDIO_SB_TRACK_CAP; i++) {
+            if (t->ptrs[i]) {
+                (void)mf_sballoc_free(t->pool, t->ptrs[i]);
+                t->ptrs[i] = NULL;
+                t->sizes[i] = 0;
+            }
+        }
+        mf_sballoc_destroy(t->pool);
+        t->pool = NULL;
+    }
+}
+
+static inline bool studio_sb_alloc_next(StudioSmallBlockTracker *t) {
+    static const size_t kClassSizes[6] = { 24, 56, 112, 224, 448, 896 };
+    if (!t || !t->pool) return false;
+    for (int i = 0; i < STUDIO_SB_TRACK_CAP; i++) {
+        if (!t->ptrs[i]) {
+            size_t sz = kClassSizes[t->alloc_seq % 6u];
+            void *p = mf_sballoc_alloc(t->pool, sz);
+            if (!p) return false;
+            memset(p, 0x3C, sz);
+            t->ptrs[i] = p;
+            t->sizes[i] = sz;
+            t->alloc_seq++;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline bool studio_sb_free_one(StudioSmallBlockTracker *t) {
+    if (!t || !t->pool) return false;
+    for (int i = 0; i < STUDIO_SB_TRACK_CAP; i++) {
+        if (t->ptrs[i]) {
+            bool ok = mf_sballoc_free(t->pool, t->ptrs[i]);
+            t->ptrs[i] = NULL;
+            t->sizes[i] = 0;
+            return ok;
+        }
+    }
+    return false;
 }
 
 #endif /* STUDIO_HELPERS_H */

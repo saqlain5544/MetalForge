@@ -8,12 +8,8 @@
 #include <time.h>
 
 /* =========================================================================
- * MetalForge Studio v4.0 — Any-Style, SVGs, Graphs, Pro Audio & Zero-Leak Safety
- * Showcases MetalForge v4.0: 6-Preset Any-Style Design Token Engine, Live
- * Safety Auditor, 100k LTTB Line/Area Charts, OHLC Candlesticks, GPU Vector
- * Donut, Interactive Draggable Node-Graph, GPU SVG Tessellator, 64-Band FFT
- * Spectrum Analyzer, Karplus-Strong/FM/Supersaw/WAV Sample Bank, 4-Bus Mixer,
- * 120Hz GPU Code Editor, Single-Draw Glyph Atlas & Dual-Kawase Backdrop Blur.
+ * MetalForge Studio v5.0 — OKLCH Color System, XPBD/BVH/Hull Physics,
+ * ARM64 NEON ASM, O(N) Radix Sort, SmallBlockPool, Any-Style, SVGs & Audio
  * ========================================================================= */
 
 static const uint32_t kAccentPalette[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
@@ -111,11 +107,11 @@ static const char *kCanvasLayerLockIds[MF_CANVAS_MAX_LAYERS] = {
     "                     ", "                      ", "                       ", "                        "
 };
 
-static const MfCommandItem kStudioCommands[25] = {
-    { "tab_motion",   "Switch to Motion & Physics",          "Tab 1 · Analytical Springs, Splines & Particles",             "⌘1"      },
-    { "tab_gpu",      "Switch to GPU & Shaders",             "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",       "⌘2"      },
+static const MfCommandItem kStudioCommands[27] = {
+    { "tab_motion",   "Switch to Motion & Physics",          "Tab 1 · Analytical Springs, XPBD Chain, 2D BVH & Hull",     "⌘1"      },
+    { "tab_gpu",      "Switch to GPU & Shaders",             "Tab 2 · 13 SDF Modes, OKLCH Wheel (Mode 15) & Ramp",        "⌘2"      },
     { "tab_utf8",     "Switch to UTF-8 & 100k Virtual",      "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",        "⌘3"      },
-    { "tab_simd",     "Switch to SIMD, Memory & Jobs",       "Tab 4 · NEON SIMD, SlabPool, Interner, MPSC & ParFor",      "⌘4"      },
+    { "tab_simd",     "Switch to SIMD, ASM & Concurrency",   "Tab 4 · ARM64 ASM, Radix Sort, SmallBlock, Slab & MPSC",    "⌘4"      },
     { "tab_audio",    "Switch to Pro Audio Studio & UI",     "Tab 5 · 64-Band FFT, Karplus/FM/WAV, 4-Bus Mixer & FX",     "⌘5"      },
     { "tab_ide",      "Switch to IDE & v3 (Beyond GPUI)",    "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas",  "⌘K ⌘E"   },
     { "tab_graphs",   "Switch to SVGs & Graphs (v4.0)",      "Tab 7 · 100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery",  "⌘K ⌘G"   },
@@ -134,9 +130,11 @@ static const MfCommandItem kStudioCommands[25] = {
     { "rm",           "Toggle Reduced Motion",               "Accessibility · Disable spring overshoot & shimmer",        "RM"      },
     { "pro_jam",      "Play Karplus-Strong + FM + WAV Jam",  "Pro Audio · Pluck string, 2-Op FM Rhodes & WAV demo loop",  "♪"       },
     { "delay_fx",     "Toggle Stereo Ping-Pong Delay FX",    "Audio DSP · 220ms cross-coupled stereo feedback delay",     "FX"      },
-    { "run_bench",    "Run NEON SIMD & ParallelFor Bench",   "Performance · Execute NEON + MPSC + JobPool suite",         "⚡"      },
-    { "drawer",       "Open Studio Settings Drawer",         "Overlay · Dual-Kawase slide-over configuration drawer",     "☰"       },
-    { "modal",        "Open About MetalForge v4.0 Modal",    "Overlay · Architecture, Any-Style, SVG & Pro Audio info",   "ℹ"       }
+    { "run_bench",    "Run ARM64 ASM, Radix & ParFor Bench", "Performance · Execute ASM + NEON + Radix + MPSC suite",     "⚡"      },
+    { "drawer",       "Open Studio Settings Drawer",         "Overlay · Dual-Kawase drawer + OKLCH Seed controls",        "☰"       },
+    { "modal",        "Open About MetalForge v5.0 Modal",    "Overlay · v5.0.0 Architecture, OKLCH, XPBD & ARM64 ASM",    "ℹ"       },
+    { "oklch_seed",   "Apply OKLCH Seed Theme",              "v5.0 OKLCH · Generate WCAG-verified theme from OKLCH seed", "⌘K ⌘O"   },
+    { "oklch_cycle",  "Cycle OKLCH Hue (+30°)",              "v5.0 OKLCH · Rotate perceptual OKLCH seed hue & live ramp", "H+30°"   }
 };
 
 /* MFMetalView subclass that forwards both X & Y trackpad/wheel scroll deltas to MFUICtx */
@@ -161,11 +159,17 @@ static const MfCommandItem kStudioCommands[25] = {
 @end
 
 @implementation StudioApp {
-    /* Global Chrome & v2.0/v4.0 Overlays */
+    /* Global Chrome & v2.0/v4.0/v5.0 Overlays */
     int                   _tab;
     BOOL                  _dark;
     int                   _accentIdx;
     int                   _stylePresetIdx; /* 0 = Default Light/Dark, 1..6 = MfStylePresetId + 1 */
+    BOOL                  _useOklchSeed;   /* v5.0 OKLCH Live Seed Theme active */
+    float                 _oklchHue;       /* 0..360 deg */
+    float                 _oklchChroma;    /* 0.04..0.24 */
+    int                   _oklchWheelStyle;/* 0=Disc, 1=Ring+Swatch, 2=Annular */
+    BOOL                  _draggingOklchWheel;
+    MfRect                _oklchWheelRect;
     BOOL                  _drawerOpen;
     BOOL                  _modalOpen;
     BOOL                  _paletteOpen;
@@ -194,6 +198,8 @@ static const MfCommandItem kStudioCommands[25] = {
     MfShake         _motionShake;
     MfRipplePool    _ripples;
     MfParticlePool  _particles;
+    StudioXpbdLab   _xpbdLab;
+    MfRect          _xpbdStageRect;
 
     /* Tab 1: GPU Materials & Shaders (13 Modes + MFMetalStats) */
     float          _matRadius;
@@ -236,9 +242,10 @@ static const MfCommandItem kStudioCommands[25] = {
     float              _wlsY[10];
     float              _wlsW[10];
     MfLinearFit        _wlsFit;
-    MfFrameArena       _frameArena;
-    StudioSlabTracker  _slab;
-    char               _slabStatus[112];
+    MfFrameArena            _frameArena;
+    StudioSlabTracker       _slab;
+    StudioSmallBlockTracker _sbPool;
+    char                    _slabStatus[112];
     MfStringInterner  *_interner;
     uint32_t           _internDedupHits;
     uint32_t           _internLastId;
@@ -361,7 +368,13 @@ static const MfCommandItem kStudioCommands[25] = {
 }
 
 - (void)syncActiveTheme {
-    if (_stylePresetIdx > 0 && _stylePresetIdx <= MF_STYLE_PRESET_COUNT) {
+    if (_useOklchSeed) {
+        MfStylePresetId basePreset = (_stylePresetIdx > 0 && _stylePresetIdx <= MF_STYLE_PRESET_COUNT)
+            ? (MfStylePresetId)(_stylePresetIdx - 1)
+            : MF_STYLE_LIQUID_GLASS;
+        MfThemeSpec spec = mf_style_from_oklch_seed(_oklchHue, _oklchChroma, _dark ? true : false, basePreset);
+        [_ui applyThemeSpec:spec];
+    } else if (_stylePresetIdx > 0 && _stylePresetIdx <= MF_STYLE_PRESET_COUNT) {
         [_ui applyStylePreset:(MfStylePresetId)(_stylePresetIdx - 1)];
         _dark = _ui.theme.dark;
     } else {
@@ -371,7 +384,27 @@ static const MfCommandItem kStudioCommands[25] = {
     }
 }
 
+- (void)updateOklchWheelFromPoint:(NSPoint)pt {
+    if (_oklchWheelRect.w <= 8.0f || _oklchWheelRect.h <= 8.0f) return;
+    float cx = _oklchWheelRect.x + _oklchWheelRect.w * 0.5f;
+    float cy = _oklchWheelRect.y + _oklchWheelRect.h * 0.5f;
+    float dx = (float)pt.x - cx;
+    float dy = (float)pt.y - cy;
+    float maxR = fminf(_oklchWheelRect.w, _oklchWheelRect.h) * 0.5f - 1.5f;
+    float dist = sqrtf(dx * dx + dy * dy);
+    float angDeg = atan2f(dy, dx) * (180.0f / 3.14159265f);
+    if (angDeg < 0.0f) angDeg += 360.0f;
+    _oklchHue = fmodf(angDeg, 360.0f);
+    if (_oklchWheelStyle == 0 && maxR > 1.0f) {
+        float normR = fmaxf(0.0f, fminf(1.0f, dist / maxR));
+        _oklchChroma = fmaxf(0.04f, fminf(0.24f, 0.04f + normR * 0.20f));
+    }
+    _useOklchSeed = YES;
+    [self syncActiveTheme];
+}
+
 - (void)selectStylePresetIndex:(int)idx showToast:(BOOL)showToast {
+    _useOklchSeed = NO;
     _stylePresetIdx = (idx >= 0 && idx <= MF_STYLE_PRESET_COUNT) ? idx : 0;
     [self syncActiveTheme];
     if (showToast && _ui) {
@@ -590,8 +623,8 @@ static const MfCommandItem kStudioCommands[25] = {
     _benchBars[0] = fminf(100.0f, fmaxf(25.0f, log2f(1.0f + _benchSpscMops) * 11.5f));
     _benchBars[1] = fminf(100.0f, fmaxf(22.0f, log2f(1.0f + _benchMpscMops) * 14.0f));
     _benchBars[2] = fminf(100.0f, fmaxf(28.0f, 82.0f - _benchParForMs * 42.0f));
-    _benchBars[3] = 74.0f; /* Guard-Canaried SlabPool O(1) */
-    _benchBars[4] = fminf(100.0f, fmaxf(32.0f, 96.0f - _simd.cull_us * 2.2f));
+    _benchBars[3] = fminf(100.0f, fmaxf(38.0f, 95.0f - _simd.radix_us * 0.35f)); /* O(N) Radix 4K */
+    _benchBars[4] = fminf(100.0f, fmaxf(44.0f, 98.0f - _simd.asm_minmax_us * 6.0f)); /* ARM64 ASM */
 }
 
 - (void)applyUtf8Preset:(int)idx {
@@ -677,6 +710,12 @@ static const MfCommandItem kStudioCommands[25] = {
         case STUDIO_ACT_CYCLE_STYLE:
             [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES];
             break;
+        case STUDIO_ACT_TOGGLE_OKLCH:
+            _useOklchSeed = !_useOklchSeed;
+            [self syncActiveTheme];
+            [_ui pushToast:(_useOklchSeed ? "Chord ⌘K ⌘O · OKLCH Seed Theme ON" : "Chord ⌘K ⌘O · OKLCH Seed OFF")
+                 accentHex:0x10B981 duration:2.0f];
+            break;
         case STUDIO_ACT_OPEN_PALETTE:
             _paletteOpen = !_paletteOpen;
             break;
@@ -757,6 +796,25 @@ static const MfCommandItem kStudioCommands[25] = {
         case 24:
             _modalOpen = YES;
             break;
+        case 25:
+            _useOklchSeed = YES;
+            [self syncActiveTheme];
+            {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "OKLCH Seed Theme Active (H %.0f° · C %.2f)", _oklchHue, _oklchChroma);
+                [_ui pushToast:msg accentHex:0x10B981 duration:2.2f];
+            }
+            break;
+        case 26:
+            _oklchHue = fmodf(_oklchHue + 30.0f, 360.0f);
+            _useOklchSeed = YES;
+            [self syncActiveTheme];
+            {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "OKLCH Seed Hue -> %.0f° (C %.2f)", _oklchHue, _oklchChroma);
+                [_ui pushToast:msg accentHex:0x10B981 duration:2.0f];
+            }
+            break;
         default:
             break;
     }
@@ -807,6 +865,12 @@ static const MfCommandItem kStudioCommands[25] = {
     _dark = NO;
     _accentIdx = 0;
     _stylePresetIdx = 0;
+    _useOklchSeed = NO;
+    _oklchHue = 166.0f;
+    _oklchChroma = 0.18f;
+    _oklchWheelStyle = 0;
+    _draggingOklchWheel = NO;
+    _oklchWheelRect = (MfRect){ 0, 0, 0, 0 };
     _drawerOpen = NO;
     _modalOpen = NO;
     _paletteOpen = NO;
@@ -838,6 +902,10 @@ static const MfCommandItem kStudioCommands[25] = {
     memset(&_motionShake, 0, sizeof(_motionShake));
     mf_ripples_init(&_ripples);
     mf_particles_init(&_particles, 2026);
+    studio_xpbd_reset(&_xpbdLab, true);
+    studio_xpbd_impulse_chain(&_xpbdLab, -220.0f, -40.0f);
+    for (int i = 0; i < 12; i++) studio_xpbd_step(&_xpbdLab, 1.0f / 60.0f, false, 0.0f, 0.0f);
+    _xpbdStageRect = (MfRect){ 0, 0, 0, 0 };
 
     /* Tab 1 */
     _matRadius = 11.0f;
@@ -903,6 +971,9 @@ static const MfCommandItem kStudioCommands[25] = {
         (void)mf_slab_pool_free(_slab.pool, freedH);
     }
     [self refreshSlabStatus:NULL];
+
+    studio_sb_init(&_sbPool);
+    for (int i = 0; i < 4; i++) studio_sb_alloc_next(&_sbPool);
 
     _interner = mf_intern_create(4096, 64);
     _internDedupHits = 0;
@@ -1016,6 +1087,7 @@ static const MfCommandItem kStudioCommands[25] = {
     if (_lttbAvg) { free(_lttbAvg); _lttbAvg = NULL; }
     mf_frame_arena_destroy(&_frameArena);
     studio_slab_destroy(&_slab);
+    studio_sb_destroy(&_sbPool);
     if (_interner)  { mf_intern_destroy(_interner);       _interner  = NULL; }
     if (_eventRing) { mf_event_ring_destroy(_eventRing);  _eventRing = NULL; }
     if (_mpscQueue) { mf_mpsc_destroy(_mpscQueue);        _mpscQueue = NULL; }
@@ -1029,16 +1101,17 @@ static const MfCommandItem kStudioCommands[25] = {
 }
 
 /* =========================================================================
- * Tab 0: Motion & Physics
+ * Tab 0: Motion & Physics (+ v5.0 XPBD Elastic Chain, 2D BVH & Convex Hull)
  * ========================================================================= */
 - (BOOL)drawMotionTab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt {
-    BOOL anim = NO;
-    MfRect topRow = mf_rect_split_top(&area, 366.0f, 16.0f);
+    BOOL anim = !_ui.reducedMotion;
+    MfRect topRow = mf_rect_split_top(&area, 342.0f, 12.0f);
     MfRect botRow = area;
     float halfW[2] = { 1.0f, 1.0f };
-    MfRect topCols[2], botCols[2];
-    mf_layout_hstack(topRow, halfW, 2, 16.0f, topCols);
-    mf_layout_hstack(botRow, halfW, 2, 16.0f, botCols);
+    float botW[3]  = { 1.38f, 0.81f, 0.81f };
+    MfRect topCols[2], botCols[3];
+    mf_layout_hstack(topRow, halfW, 2, 14.0f, topCols);
+    mf_layout_hstack(botRow, botW,  3, 12.0f, botCols);
 
     /* Physics ticks */
     float prev1 = _spring1D.x;
@@ -1061,9 +1134,9 @@ static const MfCommandItem kStudioCommands[25] = {
 
     /* --- Card 0A: Analytical 1D/2D Springs & 4-Wide NEON Batch --- */
     [_ui card:mf_r4(topCols[0]) title:"Analytical 1D/2D Springs & 4-Wide NEON Batch" elevation:9.0f];
-    MfRect c0 = mf_rect_pad(topCols[0], (MfEdgeInsets){ 42.0f, 16.0f, 14.0f, 16.0f });
+    MfRect c0 = mf_rect_pad(topCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
 
-    MfRect presetRow = mf_rect_split_top(&c0, 28.0f, 8.0f);
+    MfRect presetRow = mf_rect_split_top(&c0, 26.0f, 7.0f);
     float pW[4] = { 1, 1, 1, 1 };
     MfRect pBtns[4];
     mf_layout_hstack(presetRow, pW, 4, 8.0f, pBtns);
@@ -1078,26 +1151,26 @@ static const MfCommandItem kStudioCommands[25] = {
         anim = YES;
     }
 
-    MfRect slRow = mf_rect_split_top(&c0, 38.0f, 8.0f);
+    MfRect slRow = mf_rect_split_top(&c0, 36.0f, 7.0f);
     MfRect slCols[2];
     mf_layout_hstack(slRow, halfW, 2, 12.0f, slCols);
     [_ui slider:"Omega (rad/s)" id:"mot_om" rect:mf_r4(slCols[0]) value:&_springOmega min:8.0f max:48.0f format:"%.0f"];
     [_ui slider:"Damping Zeta"  id:"mot_zt" rect:mf_r4(slCols[1]) value:&_springZeta  min:0.20f max:1.60f format:"%.2f"];
 
     /* 1D Spring Rail + Bezier tether */
-    MfRect railBox = mf_rect_split_top(&c0, 38.0f, 10.0f);
-    simd_float4 railR = simd_make_float4(railBox.x, railBox.y + 18.0f, railBox.w, 8.0f);
+    MfRect railBox = mf_rect_split_top(&c0, 34.0f, 8.0f);
+    simd_float4 railR = simd_make_float4(railBox.x, railBox.y + 16.0f, railBox.w, 8.0f);
     [ctx drawRoundedRect:railR fill:_ui.theme.pill border:_ui.theme.border radius:4.0f borderWidth:0.5f clip:mf_no_clip() overlay:NO];
     float s1c = fmaxf(0.0f, fminf(1.0f, _spring1D.x));
     float puckX = railR.x + s1c * (railR.z - 20.0f);
     float tgtX = railR.x + _spring1DTarget * (railR.z - 20.0f) + 10.0f;
-    [ctx drawQuadBezierP0:simd_make_float2(puckX + 10.0f, railBox.y + 22.0f)
+    [ctx drawQuadBezierP0:simd_make_float2(puckX + 10.0f, railBox.y + 20.0f)
                        p1:simd_make_float2((puckX + 10.0f + tgtX) * 0.5f, railBox.y - 4.0f)
-                       p2:simd_make_float2(tgtX, railBox.y + 22.0f)
+                       p2:simd_make_float2(tgtX, railBox.y + 20.0f)
                     color:_ui.theme.accent thickness:2.0f segments:16 dashed:6.0f flowSpeed:28.0f overlay:NO];
-    [ctx drawRoundedRect:simd_make_float4(tgtX - 3.0f, railBox.y + 14.0f, 6.0f, 16.0f)
+    [ctx drawRoundedRect:simd_make_float4(tgtX - 3.0f, railBox.y + 12.0f, 6.0f, 16.0f)
                     fill:_ui.theme.warning border:simd_make_float4(0) radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawElevatedCard:simd_make_float4(puckX, railBox.y + 12.0f, 20.0f, 20.0f) fill:_ui.theme.accent
+    [ctx drawElevatedCard:simd_make_float4(puckX, railBox.y + 10.0f, 20.0f, 20.0f) fill:_ui.theme.accent
                    border:mf_rgba(0xFFFFFF, 1.0f) radius:10.0f elevation:5.0f dark:_dark clip:mf_no_clip() overlay:NO];
 
     /* Bottom split: 2D Spring Arena (left) + 4-Wide NEON Batch (right) */
@@ -1132,13 +1205,13 @@ static const MfCommandItem kStudioCommands[25] = {
              font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
     const uint32_t laneCols[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
     for (int i = 0; i < 4; i++) {
-        float by = neonR.y + 26.0f + (float)i * 25.0f;
+        float by = neonR.y + 24.0f + (float)i * 23.0f;
         float bx = neonR.x + 10.0f, bw = neonR.w - 20.0f;
-        [ctx drawRoundedRect:simd_make_float4(bx, by, bw, 12.0f) fill:_ui.theme.surface border:_ui.theme.border
-                      radius:6.0f borderWidth:0.5f clip:mf_no_clip() overlay:NO];
+        [ctx drawRoundedRect:simd_make_float4(bx, by, bw, 11.0f) fill:_ui.theme.surface border:_ui.theme.border
+                      radius:5.5f borderWidth:0.5f clip:mf_no_clip() overlay:NO];
         float v = fmaxf(0.06f, fminf(1.0f, _batchX[i]));
-        [ctx drawRoundedRect:simd_make_float4(bx, by, bw * v, 12.0f) fill:mf_rgba(laneCols[i], 0.92f)
-                      border:simd_make_float4(0) radius:6.0f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+        [ctx drawRoundedRect:simd_make_float4(bx, by, bw * v, 11.0f) fill:mf_rgba(laneCols[i], 0.92f)
+                      border:simd_make_float4(0) radius:5.5f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
     }
     if ([_ui button:"Flip NEON Batch" rect:mf_r4(neonBtn) variant:MF_BTN_SECONDARY]) {
         for (int i = 0; i < 4; i++) _batchTargets[i] = 1.0f - _batchTargets[i];
@@ -1147,9 +1220,9 @@ static const MfCommandItem kStudioCommands[25] = {
 
     /* --- Card 0B: 12 Comptime LUT Easings, Splines & 64-Slot Timeline --- */
     [_ui card:mf_r4(topCols[1]) title:"12 Comptime LUT Easings, Splines & 64-Slot Timeline" elevation:9.0f];
-    MfRect c1 = mf_rect_pad(topCols[1], (MfEdgeInsets){ 42.0f, 16.0f, 14.0f, 16.0f });
+    MfRect c1 = mf_rect_pad(topCols[1], (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
 
-    MfRect easeBar = mf_rect_split_top(&c1, 28.0f, 10.0f);
+    MfRect easeBar = mf_rect_split_top(&c1, 26.0f, 8.0f);
     MfRect replayBtn = mf_rect_split_right(&easeBar, 122.0f, 8.0f);
     NSMutableArray<NSString *> *easeItems = [NSMutableArray arrayWithCapacity:12];
     for (int i = 0; i < 12; i++) [easeItems addObject:[NSString stringWithUTF8String:kEaseNames[i]]];
@@ -1164,7 +1237,7 @@ static const MfCommandItem kStudioCommands[25] = {
         anim = YES;
     }
 
-    MfRect plotsRow = mf_rect_split_top(&c1, 134.0f, 12.0f);
+    MfRect plotsRow = mf_rect_split_top(&c1, 118.0f, 10.0f);
     float thirdW[3] = { 1, 1, 1 };
     MfRect plotCols[3];
     mf_layout_hstack(plotsRow, thirdW, 3, 10.0f, plotCols);
@@ -1178,7 +1251,7 @@ static const MfCommandItem kStudioCommands[25] = {
         [ctx drawText:plotTitles[p] x:(pr.x + 8.0f) y:(pr.y + 12.0f) align:MF_ALIGN_LEFT
                  font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
         float gx = pr.x + 12.0f, gw = pr.w - 24.0f;
-        float gy = pr.y + 30.0f, gh = pr.h - 44.0f;
+        float gy = pr.y + 28.0f, gh = pr.h - 40.0f;
         simd_float2 prevPt = simd_make_float2(0, 0);
         for (int s = 0; s <= 24; s++) {
             float t = (float)s / 24.0f;
@@ -1205,28 +1278,161 @@ static const MfCommandItem kStudioCommands[25] = {
     char tlHdr[64];
     snprintf(tlHdr, sizeof(tlHdr), "64-Slot Keyframe Timeline · Active: %d/64 · Staggered", activeTweens);
     [ctx drawText:tlHdr x:c1.x y:(c1.y + 8.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+             font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
     for (int i = 0; i < 6; i++) {
-        float y = c1.y + 22.0f + (float)i * 17.5f;
+        float y = c1.y + 21.0f + (float)i * 17.0f;
         float tv = mf_timeline_value(&_timeline, _staggerIds[i], mf_stagger_progress(loopT, i, 6, 0.45f));
         float clamped = fmaxf(0.0f, fminf(1.0f, tv));
         char lb[16];
         snprintf(lb, sizeof(lb), "K%d", i + 1);
-        [ctx drawText:lb x:c1.x y:(y + 5.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO
+        [ctx drawText:lb x:c1.x y:(y + 5.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:9.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-        [_ui progressBar:simd_make_float4(c1.x + 26.0f, y, c1.w - 26.0f, 10.0f)
+        [_ui progressBar:simd_make_float4(c1.x + 24.0f, y, c1.w - 24.0f, 9.5f)
                 progress:clamped shimmer:(i == 0) color:_ui.theme.accent];
     }
 
-    /* --- Card 0C: Momentum + Rubber-Band Scroll & Trauma Shake --- */
-    simd_float4 shakeCard = simd_make_float4(botCols[0].x + _motionShake.offset_x,
-                                             botCols[0].y + _motionShake.offset_y,
-                                             botCols[0].w, botCols[0].h);
-    [_ui card:shakeCard title:"Momentum + Rubber-Band Scroll & Trauma Shake" elevation:9.0f];
-    MfRect c2 = mf_rect_pad((MfRect){ shakeCard.x, shakeCard.y, shakeCard.z, shakeCard.w },
-                            (MfEdgeInsets){ 42.0f, 16.0f, 14.0f, 16.0f });
+    /* --- Card 0C (v5.0 Hero): XPBD 12-Link Elastic Chain · 2D BVH Raycast · Convex Hull --- */
+    [_ui card:mf_r4(botCols[0]) title:"v5.0 XPBD 12-Link Chain · 2D BVH Raycast · Convex Hull" elevation:9.0f];
+    MfRect xArea = mf_rect_pad(botCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
+    MfRect xBtnRow = mf_rect_split_bottom(&xArea, 28.0f, 8.0f);
+    MfRect xStage = xArea;
+    _xpbdStageRect = xStage;
 
-    MfRect scrView = mf_rect_split_top(&c2, 92.0f, 10.0f);
+    /* Check pointer hover inside XPBD stage to aim live 2D BVH ray */
+    BOOL xHover = NO;
+    float aimLocalX = 0.0f, aimLocalY = 0.0f;
+    if (!_drawerOpen && !_modalOpen && !_paletteOpen && xStage.w > 10.0f && xStage.h > 10.0f) {
+        NSPoint mp = ctx.mousePos;
+        if (mp.x >= xStage.x && mp.x <= xStage.x + xStage.w &&
+            mp.y >= xStage.y && mp.y <= xStage.y + xStage.h) {
+            xHover = YES;
+            aimLocalX = ((float)mp.x - xStage.x) / xStage.w * STUDIO_XPBD_STAGE_W;
+            aimLocalY = ((float)mp.y - xStage.y) / xStage.h * STUDIO_XPBD_STAGE_H;
+        }
+    }
+    studio_xpbd_step(&_xpbdLab, dt, xHover ? true : false, aimLocalX, aimLocalY);
+
+    simd_float4 xBg = _dark ? mf_rgba(0x091020, 1.0f) : mf_rgba(0x0F172A, 0.96f);
+    [ctx drawRoundedRect:mf_r4(xStage) fill:xBg border:_ui.theme.accent radius:10.0f borderWidth:1.1f clip:mf_no_clip() overlay:NO];
+
+    /* Subtle Blueprint Grid inside XPBD/BVH stage */
+    MfRectStyle xGrid = {
+        .fill = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .secondary = mf_rgba(0x38BDF8, 0.16f),
+        .border = simd_make_float4(0),
+        .radius = 10.0f, .border_width = 0.0f, .softness = 0.9f,
+        .mode = MF_SDF_BLUEPRINT_GRID,
+        .extra = simd_make_float4(22.0f, 0.0f, 0.0f, 0.0f)
+    };
+    [ctx drawRect:mf_r4(xStage) style:xGrid clip:mf_no_clip() overlay:NO];
+
+    float sx = xStage.w / STUDIO_XPBD_STAGE_W;
+    float sy = xStage.h / STUDIO_XPBD_STAGE_H;
+
+    [ctx pushRoundedClipRect:mf_r4(xStage) radius:10.0f];
+
+    /* 1. Andrew's Monotone Chain Convex Hull (filled translucent polygon + crisp polyline) */
+    if (_xpbdLab.hull_count >= 3u && _xpbdLab.hull_count <= 32u) {
+        simd_float2 hPts[32];
+        for (uint32_t i = 0; i < _xpbdLab.hull_count; i++) {
+            hPts[i] = simd_make_float2(xStage.x + _xpbdLab.hull[i].x * sx,
+                                       xStage.y + _xpbdLab.hull[i].y * sy);
+        }
+        simd_float4 hFill = simd_make_float4(_ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 0.16f);
+        simd_float4 hEdge = simd_make_float4(_ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 0.85f);
+        [ctx drawConvexPolygon:hPts count:_xpbdLab.hull_count color:hFill];
+        [ctx drawSmoothPolyline:hPts count:_xpbdLab.hull_count thickness:1.5f color:hEdge closed:YES];
+    }
+
+    /* 2. 2D BVH Leaf Bounding Boxes (highlights the hit link's AABB in vivid amber) */
+    if (_xpbdLab.show_bvh) {
+        for (uint32_t i = 0; i < _xpbdLab.world.particle_count && i < STUDIO_XPBD_LINKS; i++) {
+            MfRect lb = _xpbdLab.link_bounds[i];
+            simd_float4 br = simd_make_float4(xStage.x + lb.x * sx, xStage.y + lb.y * sy, lb.w * sx, lb.h * sy);
+            BOOL isHit = (_xpbdLab.ray_hit && _xpbdLab.hit_id == i);
+            simd_float4 bf = isHit ? mf_rgba(0xF59E0B, 0.24f) : simd_make_float4(0);
+            simd_float4 bb = isHit ? mf_rgba(0xFBBF24, 0.96f) : mf_rgba(0x64748B, 0.42f);
+            [ctx drawRoundedRect:br fill:bf border:bb radius:3.0f borderWidth:(isHit ? 1.5f : 0.8f) clip:mf_r4(xStage) overlay:NO];
+        }
+    }
+
+    /* 3. Live 2D BVH Raycast Line + Emitter + Intersection Marker */
+    simd_float2 rayStart = simd_make_float2(xStage.x + _xpbdLab.ray_ox * sx, xStage.y + _xpbdLab.ray_oy * sy);
+    float rayLen = _xpbdLab.ray_hit ? _xpbdLab.hit_t : 340.0f;
+    simd_float2 rayEnd = simd_make_float2(xStage.x + (_xpbdLab.ray_ox + _xpbdLab.ray_dx * rayLen) * sx,
+                                          xStage.y + (_xpbdLab.ray_oy + _xpbdLab.ray_dy * rayLen) * sy);
+    simd_float4 rayCol = _xpbdLab.ray_hit ? mf_rgba(0xFBBF24, 0.96f) : mf_rgba(0x38BDF8, 0.72f);
+    [ctx drawLineFrom:rayStart to:rayEnd color:rayCol thickness:2.0f dashed:6.0f flowSpeed:38.0f overlay:NO];
+    [ctx drawRoundedRect:simd_make_float4(rayStart.x - 4.5f, rayStart.y - 4.5f, 9.0f, 9.0f)
+                    fill:mf_rgba(0x38BDF8, 1.0f) border:mf_rgba(0xFFFFFF, 0.95f) radius:4.5f borderWidth:1.2f clip:mf_r4(xStage) overlay:NO];
+    if (_xpbdLab.ray_hit) {
+        [ctx drawRoundedRect:simd_make_float4(rayEnd.x - 5.5f, rayEnd.y - 5.5f, 11.0f, 11.0f)
+                        fill:mf_rgba(0xF59E0B, 1.0f) border:mf_rgba(0xFFFFFF, 1.0f) radius:5.5f borderWidth:1.6f clip:mf_r4(xStage) overlay:NO];
+    }
+
+    /* 4. XPBD 12-Link Elastic Chain Segments & Particle Nodes */
+    for (uint32_t i = 0; i + 1u < _xpbdLab.world.particle_count && i + 1u < STUDIO_XPBD_LINKS; i++) {
+        MfXpbdParticle pa = _xpbdLab.world.particles[i];
+        MfXpbdParticle pb = _xpbdLab.world.particles[i + 1u];
+        simd_float2 p0 = simd_make_float2(xStage.x + pa.x * sx, xStage.y + pa.y * sy);
+        simd_float2 p1 = simd_make_float2(xStage.x + pb.x * sx, xStage.y + pb.y * sy);
+        simd_float4 segCol = mf_ui_color_mix(mf_rgba(0x38BDF8, 1.0f), mf_rgba(0x10B981, 1.0f), (float)i / 11.0f);
+        [ctx drawLineFrom:p0 to:p1 color:segCol thickness:2.8f dashed:0.0f flowSpeed:0.0f overlay:NO];
+    }
+    for (uint32_t i = 0; i < _xpbdLab.world.particle_count && i < STUDIO_XPBD_LINKS; i++) {
+        MfXpbdParticle p = _xpbdLab.world.particles[i];
+        float px = xStage.x + p.x * sx;
+        float py = xStage.y + p.y * sy;
+        BOOL isPin = (i == 0u);
+        BOOL isHit = (_xpbdLab.ray_hit && _xpbdLab.hit_id == i);
+        float pr = isPin ? 6.0f : (isHit ? 6.0f : 4.6f);
+        simd_float4 fill = isPin ? mf_rgba(0xF43F5E, 1.0f)
+                         : (isHit ? mf_rgba(0xFBBF24, 1.0f) : mf_rgba(0x34D399, 1.0f));
+        [ctx drawRoundedRect:simd_make_float4(px - pr, py - pr, pr * 2.0f, pr * 2.0f)
+                        fill:fill border:mf_rgba(0xFFFFFF, 0.95f) radius:pr borderWidth:1.2f clip:mf_r4(xStage) overlay:NO];
+    }
+
+    /* Stage Top & Bottom Telemetry HUD */
+    char xHud[112];
+    if (_xpbdLab.ray_hit) {
+        snprintf(xHud, sizeof(xHud), "XPBD %.1fµs · BVH %.1fµs · Hull %u · Ray HIT #%u (t=%.0f)",
+                 _xpbdLab.solve_us, _xpbdLab.bvh_us, _xpbdLab.hull_count, _xpbdLab.hit_id, _xpbdLab.hit_t);
+    } else {
+        snprintf(xHud, sizeof(xHud), "XPBD %.1fµs · BVH %.1fµs · Hull %u · Ray MISS",
+                 _xpbdLab.solve_us, _xpbdLab.bvh_us, _xpbdLab.hull_count);
+    }
+    [ctx drawTextClipped:xHud x:(xStage.x + 10.0f) y:(xStage.y + 14.0f) maxWidth:(xStage.w - 20.0f)
+                    font:MF_FONT_MONO size:9.5f bold:YES color:mf_rgba(0xE2E8F0, 1.0f) alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:"Hover to aim BVH ray · Click stage to impulse XPBD chain"
+                       x:(xStage.x + 10.0f) y:(xStage.y + xStage.h - 11.0f) maxWidth:(xStage.w - 20.0f)
+                    font:MF_FONT_MONO size:8.8f bold:NO color:mf_rgba(0x94A3B8, 0.92f) alpha:1.0f overlay:NO];
+
+    [ctx popRoundedClipRect];
+
+    MfRect xBtns[3];
+    mf_layout_hstack(xBtnRow, thirdW, 3, 8.0f, xBtns);
+    if ([_ui button:"Impulse Chain" rect:mf_r4(xBtns[0]) variant:MF_BTN_PRIMARY]) {
+        studio_xpbd_impulse_chain(&_xpbdLab, -260.0f, -75.0f);
+        anim = YES;
+    }
+    if ([_ui button:(_xpbdLab.show_bvh ? "BVH Boxes: ON" : "BVH Boxes: OFF") rect:mf_r4(xBtns[1]) variant:MF_BTN_SECONDARY]) {
+        _xpbdLab.show_bvh = !_xpbdLab.show_bvh;
+    }
+    if ([_ui button:(_xpbdLab.soft_elastic ? "Mode: Elastic" : "Mode: Stiff") rect:mf_r4(xBtns[2]) variant:MF_BTN_PILL]) {
+        studio_xpbd_set_elasticity(&_xpbdLab, !_xpbdLab.soft_elastic);
+        studio_xpbd_impulse_chain(&_xpbdLab, 180.0f, -45.0f);
+        anim = YES;
+    }
+
+    /* --- Card 0D: Momentum + Rubber-Band Scroll & Trauma Shake --- */
+    simd_float4 shakeCard = simd_make_float4(botCols[1].x + _motionShake.offset_x,
+                                             botCols[1].y + _motionShake.offset_y,
+                                             botCols[1].w, botCols[1].h);
+    [_ui card:shakeCard title:"Scroll & Trauma Shake" elevation:9.0f];
+    MfRect c2 = mf_rect_pad((MfRect){ shakeCard.x, shakeCard.y, shakeCard.z, shakeCard.w },
+                            (MfEdgeInsets){ 38.0f, 12.0f, 12.0f, 12.0f });
+
+    MfRect scrView = mf_rect_split_top(&c2, 82.0f, 8.0f);
     [ctx drawRoundedRect:mf_r4(scrView) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
     float overscroll = 0.0f;
     if (_scrollPhys.pos < _scrollPhys.min_pos) overscroll = _scrollPhys.pos - _scrollPhys.min_pos;
@@ -1235,56 +1441,56 @@ static const MfCommandItem kStudioCommands[25] = {
     float dispPos = fmaxf(_scrollPhys.min_pos, fminf(_scrollPhys.max_pos, _scrollPhys.pos)) + rb;
 
     for (int i = 0; i < 8; i++) {
-        float bx = scrView.x + 12.0f + (float)i * 102.0f - dispPos;
-        simd_float4 br = simd_make_float4(bx, scrView.y + 14.0f, 88.0f, 64.0f);
+        float bx = scrView.x + 10.0f + (float)i * 80.0f - dispPos;
+        simd_float4 br = simd_make_float4(bx, scrView.y + 12.0f, 70.0f, 58.0f);
         [ctx drawRoundedRect:br fill:_ui.theme.surface border:_ui.theme.accent radius:7.0f borderWidth:1.0f
                         clip:mf_r4(scrView) overlay:NO];
         char itLbl[16];
         snprintf(itLbl, sizeof(itLbl), "Tile %d", i + 1);
-        [ctx drawText:itLbl x:(bx + 44.0f) y:(scrView.y + 46.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_SANS size:11.5f bold:YES color:_ui.theme.text_primary alpha:1.0f
+        [ctx drawText:itLbl x:(bx + 35.0f) y:(scrView.y + 41.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_SANS size:11.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
                  clip:mf_r4(scrView) overlay:NO];
     }
 
-    MfRect scrBtns = mf_rect_split_top(&c2, 28.0f, 10.0f);
+    MfRect scrBtns = mf_rect_split_top(&c2, 26.0f, 8.0f);
     MfRect s3[3];
-    mf_layout_hstack(scrBtns, thirdW, 3, 8.0f, s3);
-    if ([_ui button:"◀ Flick Left"  rect:mf_r4(s3[0]) variant:MF_BTN_SECONDARY]) { mf_scroll_impulse(&_scrollPhys, 0.0f, -680.0f); anim = YES; }
-    if ([_ui button:"Flick Right ▶" rect:mf_r4(s3[1]) variant:MF_BTN_SECONDARY]) { mf_scroll_impulse(&_scrollPhys, 0.0f, 680.0f); anim = YES; }
-    if ([_ui button:"Overscroll"    rect:mf_r4(s3[2]) variant:MF_BTN_PILL])      { mf_scroll_impulse(&_scrollPhys, 90.0f, 420.0f); anim = YES; }
+    mf_layout_hstack(scrBtns, thirdW, 3, 6.0f, s3);
+    if ([_ui button:"◀ Left"  rect:mf_r4(s3[0]) variant:MF_BTN_SECONDARY]) { mf_scroll_impulse(&_scrollPhys, 0.0f, -680.0f); anim = YES; }
+    if ([_ui button:"Right ▶" rect:mf_r4(s3[1]) variant:MF_BTN_SECONDARY]) { mf_scroll_impulse(&_scrollPhys, 0.0f, 680.0f); anim = YES; }
+    if ([_ui button:"Bounce"  rect:mf_r4(s3[2]) variant:MF_BTN_PILL])      { mf_scroll_impulse(&_scrollPhys, 90.0f, 420.0f); anim = YES; }
 
+    MfRect scrStatR = mf_rect_split_top(&c2, 18.0f, 10.0f);
     char scrStat[80];
-    snprintf(scrStat, sizeof(scrStat), "pos: %.1f · vel: %.1f px/s · rubber-band: %.1f px",
-             _scrollPhys.pos, _scrollPhys.vel, rb);
-    [ctx drawText:scrStat x:c2.x y:(c2.y + 8.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
-            color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    snprintf(scrStat, sizeof(scrStat), "pos %.0f · vel %.0f · rb %.1f", _scrollPhys.pos, _scrollPhys.vel, rb);
+    [ctx drawTextClipped:scrStat x:scrStatR.x y:(scrStatR.y + 9.0f) maxWidth:scrStatR.w font:MF_FONT_MONO size:9.5f bold:NO
+                   color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
-    MfRect shArea = { c2.x, c2.y + 28.0f, c2.w, c2.h - 28.0f };
+    MfRect shLblR = mf_rect_split_top(&c2, 16.0f, 6.0f);
     char shLbl[80];
-    snprintf(shLbl, sizeof(shLbl), "Trauma: %.2f · Offset: (%.1f, %.1f)",
+    snprintf(shLbl, sizeof(shLbl), "Trauma %.2f · (%.1f, %.1f)",
              _motionShake.trauma, _motionShake.offset_x, _motionShake.offset_y);
-    [ctx drawText:shLbl x:shArea.x y:(shArea.y + 10.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:YES
-            color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [_ui progressBar:simd_make_float4(shArea.x, shArea.y + 24.0f, shArea.w, 12.0f)
-            progress:fminf(1.0f, _motionShake.trauma) shimmer:NO color:_ui.theme.danger];
+    [ctx drawTextClipped:shLbl x:shLblR.x y:(shLblR.y + 8.0f) maxWidth:shLblR.w font:MF_FONT_MONO size:9.5f bold:YES
+                   color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    MfRect shBarR = mf_rect_split_top(&c2, 12.0f, 12.0f);
+    [_ui progressBar:mf_r4(shBarR) progress:fminf(1.0f, _motionShake.trauma) shimmer:NO color:_ui.theme.danger];
 
-    MfRect shBtnRow = { shArea.x, shArea.y + 48.0f, shArea.w, 30.0f };
+    MfRect shBtnRow = mf_rect_split_bottom(&c2, 28.0f, 0.0f);
     MfRect shBtns[2];
-    mf_layout_hstack(shBtnRow, halfW, 2, 10.0f, shBtns);
-    if ([_ui button:"Trigger Micro-Shake" rect:mf_r4(shBtns[0]) variant:MF_BTN_DANGER]) {
+    mf_layout_hstack(shBtnRow, halfW, 2, 6.0f, shBtns);
+    if ([_ui button:"Micro-Shake" rect:mf_r4(shBtns[0]) variant:MF_BTN_DANGER]) {
         mf_shake_trigger(&_motionShake, 0.90f, 28.0f, 3.6f);
         if (_soundEnabled) mf_audio_play(MF_SFX_ERROR_THUD, 1.0f, 0.0f);
         anim = YES;
     }
-    if ([_ui button:"Gentle Nudge" rect:mf_r4(shBtns[1]) variant:MF_BTN_SECONDARY]) {
+    if ([_ui button:"Nudge" rect:mf_r4(shBtns[1]) variant:MF_BTN_SECONDARY]) {
         mf_shake_trigger(&_motionShake, 0.40f, 22.0f, 4.5f);
         anim = YES;
     }
 
-    /* --- Card 0D: 16-Slot Ripples & 256-Slot GPU Particles --- */
-    [_ui card:mf_r4(botCols[1]) title:"16-Slot Ripples & 256-Slot GPU Particles" elevation:9.0f];
-    MfRect c3 = mf_rect_pad(botCols[1], (MfEdgeInsets){ 42.0f, 16.0f, 14.0f, 16.0f });
-    MfRect pBtnRow = mf_rect_split_bottom(&c3, 30.0f, 10.0f);
+    /* --- Card 0E: 16-Slot Ripples & 256-Slot GPU Particles --- */
+    [_ui card:mf_r4(botCols[2]) title:"Ripples & 256-Slot Particles" elevation:9.0f];
+    MfRect c3 = mf_rect_pad(botCols[2], (MfEdgeInsets){ 38.0f, 12.0f, 12.0f, 12.0f });
+    MfRect pBtnRow = mf_rect_split_bottom(&c3, 28.0f, 8.0f);
     MfRect stageR = c3;
 
     simd_float4 stageBg = _dark ? mf_rgba(0x0B1224, 1.0f) : mf_rgba(0x0F172A, 0.94f);
@@ -1294,29 +1500,31 @@ static const MfCommandItem kStudioCommands[25] = {
     for (int i = 0; i < MF_MAX_RIPPLES; i++) if (_ripples.items[i].active) activeRip++;
     for (int i = 0; i < MF_MAX_PARTICLES; i++) if (_particles.items[i].active) activePart++;
     char poolHud[64];
-    snprintf(poolHud, sizeof(poolHud), "Ripples: %d/16 · Particles: %d/256", activeRip, activePart);
-    [ctx drawText:poolHud x:(stageR.x + 12.0f) y:(stageR.y + 14.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:10.5f bold:YES color:mf_rgba(0x94A3B8, 1.0f) alpha:1.0f clip:mf_no_clip() overlay:NO];
+    snprintf(poolHud, sizeof(poolHud), "Rip %d/16 · Part %d/256", activeRip, activePart);
+    [ctx drawTextClipped:poolHud x:(stageR.x + 10.0f) y:(stageR.y + 14.0f) maxWidth:(stageR.w - 20.0f)
+                    font:MF_FONT_MONO size:9.5f bold:YES color:mf_rgba(0x94A3B8, 1.0f) alpha:1.0f overlay:NO];
 
+    [ctx pushRoundedClipRect:mf_r4(stageR) radius:10.0f];
     [ctx drawRipplePool:&_ripples overlay:NO];
     [ctx drawParticlePool:&_particles overlay:NO];
+    [ctx popRoundedClipRect];
 
     MfRect partBtns[3];
-    mf_layout_hstack(pBtnRow, thirdW, 3, 8.0f, partBtns);
+    mf_layout_hstack(pBtnRow, thirdW, 3, 5.0f, partBtns);
     float cx = stageR.x + stageR.w * 0.5f;
-    float cy = stageR.y + stageR.h * 0.55f;
-    if ([_ui button:"Confetti Burst" rect:mf_r4(partBtns[0]) variant:MF_BTN_PRIMARY]) {
+    float cy = stageR.y + stageR.h * 0.54f;
+    if ([_ui button:"Confetti" rect:mf_r4(partBtns[0]) variant:MF_BTN_PRIMARY]) {
         mf_particles_confetti(&_particles, cx, cy, 56);
-        mf_ripples_spawn(&_ripples, cx, cy, 96.0f, 0.65f, 0.12f, 0.72f, 1.0f, 0.9f);
+        mf_ripples_spawn(&_ripples, cx, cy, 78.0f, 0.65f, 0.12f, 0.72f, 1.0f, 0.9f);
         if (_soundEnabled) mf_audio_play(MF_SFX_SUCCESS_CHIME, 1.0f, 0.0f);
         anim = YES;
     }
-    if ([_ui button:"Sparkle Burst" rect:mf_r4(partBtns[1]) variant:MF_BTN_SECONDARY]) {
-        mf_particles_burst(&_particles, cx, cy, 40, 80.0f, 240.0f, 5.0f, 1.1f, 220.0f, 0.98f, 0.75f, 0.14f);
+    if ([_ui button:"Sparkle" rect:mf_r4(partBtns[1]) variant:MF_BTN_SECONDARY]) {
+        mf_particles_burst(&_particles, cx, cy, 40, 60.0f, 190.0f, 4.5f, 1.1f, 220.0f, 0.98f, 0.75f, 0.14f);
         anim = YES;
     }
-    if ([_ui button:"Spawn Ripple" rect:mf_r4(partBtns[2]) variant:MF_BTN_PILL]) {
-        mf_ripples_spawn(&_ripples, cx, cy, 105.0f, 0.75f, _ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 0.95f);
+    if ([_ui button:"Ripple" rect:mf_r4(partBtns[2]) variant:MF_BTN_PILL]) {
+        mf_ripples_spawn(&_ripples, cx, cy, 85.0f, 0.75f, _ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 0.95f);
         anim = YES;
     }
 
@@ -1324,7 +1532,7 @@ static const MfCommandItem kStudioCommands[25] = {
 }
 
 /* =========================================================================
- * Tab 1: GPU Materials & Shaders (13 SDF Modes + Live MFMetalStats)
+ * Tab 1: GPU Materials & Shaders (13 SDF Modes + v5.0 OKLCH Wheel/Ramp + Stats)
  * ========================================================================= */
 - (BOOL)drawGpuTab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt {
     BOOL anim = _force120Hz || !_ui.reducedMotion;
@@ -1343,16 +1551,16 @@ static const MfCommandItem kStudioCommands[25] = {
         _frameHistory[31] = ms;
     }
 
-    MfRect topCard = mf_rect_split_top(&area, 440.0f, 14.0f);
+    MfRect topCard = mf_rect_split_top(&area, 368.0f, 12.0f);
     MfRect botCols[2];
-    float halfW[2] = { 1, 1 };
-    mf_layout_hstack(area, halfW, 2, 16.0f, botCols);
+    float botW[2] = { 1.24f, 0.76f };
+    mf_layout_hstack(area, botW, 2, 14.0f, botCols);
 
-    /* --- Top Card: All 13 GPU SDF Material Modes --- */
-    [_ui card:mf_r4(topCard) title:"All 13 GPU SDF Material Modes (Analytic AA · Zero Textures · v2.0)" elevation:9.0f];
-    MfRect tc = mf_rect_pad(topCard, (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    /* --- Top Card: All 13 GPU SDF Material Modes (0..12) --- */
+    [_ui card:mf_r4(topCard) title:"GPU SDF Material Modes (0..12 · Oklab Gradients · Aurora · Sonar · CAD)" elevation:9.0f];
+    MfRect tc = mf_rect_pad(topCard, (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
 
-    MfRect slRow = mf_rect_split_top(&tc, 36.0f, 10.0f);
+    MfRect slRow = mf_rect_split_top(&tc, 34.0f, 8.0f);
     float fourW[4] = { 1, 1, 1, 1 };
     MfRect slCols[4];
     mf_layout_hstack(slRow, fourW, 4, 12.0f, slCols);
@@ -1364,18 +1572,18 @@ static const MfCommandItem kStudioCommands[25] = {
     [_ui slider:"Shadow Elevation" id:"gpu_elev" rect:mf_r4(slCols[2]) value:&_matElev     min:2.0f  max:20.0f  format:"%.0f px"];
     [_ui slider:"Blueprint Grid"   id:"gpu_grid" rect:mf_r4(slCols[3]) value:&_gridSpacing min:10.0f max:32.0f  format:"%.0f px"];
 
-    /* Rows 1 & 2: Classic Modes 0..9 (2x5 grid, each row 104px tall) */
-    MfRect classicArea = mf_rect_split_top(&tc, 218.0f, 10.0f);
+    /* Rows 1 & 2: Classic Modes 0..9 (2x5 grid, each row 76px tall) */
+    MfRect classicArea = mf_rect_split_top(&tc, 160.0f, 8.0f);
     for (int i = 0; i < 10; i++) {
-        MfRect cell = mf_layout_grid_cell(classicArea, 5, i, 104.0f, 10.0f, 10.0f);
-        [ctx drawRoundedRect:mf_r4(cell) fill:_ui.theme.pill border:_ui.theme.border radius:9.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+        MfRect cell = mf_layout_grid_cell(classicArea, 5, i, 76.0f, 8.0f, 8.0f);
+        [ctx drawRoundedRect:mf_r4(cell) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
 
-        MfRect sw = mf_rect_inset((MfRect){ cell.x, cell.y + 6.0f, cell.w, 68.0f }, 12.0f, 3.0f);
+        MfRect sw = mf_rect_inset((MfRect){ cell.x, cell.y + 4.0f, cell.w, 50.0f }, 10.0f, 2.0f);
         MfRectStyle st = {
             .fill = _ui.theme.accent,
             .secondary = _ui.theme.success,
             .border = _ui.theme.border,
-            .radius = _matRadius,
+            .radius = fminf(_matRadius, 14.0f),
             .border_width = 1.2f,
             .softness = 0.9f,
             .mode = (MfMaterialMode)i,
@@ -1401,11 +1609,11 @@ static const MfCommandItem kStudioCommands[25] = {
             st.extra = simd_make_float4(1.0f, 0.0f, 0.0f, 0.0f);
         } else if (i == MF_MAT_SHADOW) {
             [ctx drawElevatedCard:mf_r4(sw) fill:_ui.theme.surface border:_ui.theme.border
-                           radius:_matRadius elevation:_matElev dark:_dark clip:mf_no_clip() overlay:NO];
+                           radius:fminf(_matRadius, 12.0f) elevation:_matElev dark:_dark clip:mf_no_clip() overlay:NO];
         } else if (i == MF_MAT_RADIAL_RING) {
             float d = fminf(sw.w, sw.h);
             MfRect ringR = mf_rect_center(sw, d, d);
-            [ctx drawRadialRing:mf_r4(ringR) progress:_matRingProg ringWidth:6.5f
+            [ctx drawRadialRing:mf_r4(ringR) progress:_matRingProg ringWidth:5.5f
                      trackColor:_ui.theme.border fillColor:_ui.theme.accent clip:mf_no_clip() overlay:NO];
         } else if (i == MF_MAT_SHIMMER) {
             st.fill = _ui.theme.accent;
@@ -1415,22 +1623,22 @@ static const MfCommandItem kStudioCommands[25] = {
         if (i != MF_MAT_SHADOW && i != MF_MAT_RADIAL_RING) {
             [ctx drawRect:mf_r4(sw) style:st clip:mf_no_clip() overlay:NO];
         }
-        [ctx drawText:kMaterialNames[i] x:(cell.x + cell.w * 0.5f) y:(cell.y + cell.h - 14.0f)
-                align:MF_ALIGN_CENTER font:MF_FONT_SANS size:11.0f bold:YES
+        [ctx drawText:kMaterialNames[i] x:(cell.x + cell.w * 0.5f) y:(cell.y + cell.h - 11.0f)
+                align:MF_ALIGN_CENTER font:MF_FONT_SANS size:10.0f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
     }
 
-    /* Row 3: Featured v2.0 GPU Shaders (Modes 10, 11, 12 — 3 wide showcase cells) */
+    /* Row 3: Featured GPU Shaders (Modes 10, 11, 12 — 3 wide showcase cells) */
     float thirdW[3] = { 1, 1, 1 };
     MfRect v2Cells[3];
-    mf_layout_hstack(tc, thirdW, 3, 12.0f, v2Cells);
+    mf_layout_hstack(tc, thirdW, 3, 10.0f, v2Cells);
 
     for (int k = 0; k < 3; k++) {
         int modeIdx = 10 + k;
         MfRect cell = v2Cells[k];
         [ctx drawRoundedRect:mf_r4(cell) fill:_ui.theme.pill border:_ui.theme.accent
-                      radius:10.0f borderWidth:1.1f clip:mf_no_clip() overlay:NO];
-        MfRect sw = { cell.x + 10.0f, cell.y + 8.0f, cell.w - 20.0f, cell.h - 36.0f };
+                      radius:9.0f borderWidth:1.1f clip:mf_no_clip() overlay:NO];
+        MfRect sw = { cell.x + 8.0f, cell.y + 6.0f, cell.w - 16.0f, cell.h - 30.0f };
 
         if (modeIdx == MF_SDF_AURORA) {
             MfRectStyle st = {
@@ -1447,7 +1655,7 @@ static const MfCommandItem kStudioCommands[25] = {
         } else if (modeIdx == MF_SDF_SPECTRUM_RING) {
             [ctx drawRoundedRect:mf_r4(sw) fill:mf_rgba(0x091020, 1.0f) border:_ui.theme.border
                           radius:_matRadius borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-            float d = fminf(sw.w, sw.h) - 4.0f;
+            float d = fminf(sw.w, sw.h) - 2.0f;
             MfRect ringBox = mf_rect_center(sw, d, d);
             MfRectStyle st = {
                 .fill = _ui.theme.accent,
@@ -1457,7 +1665,7 @@ static const MfCommandItem kStudioCommands[25] = {
                 .border_width = 0.0f,
                 .softness = 0.9f,
                 .mode = MF_SDF_SPECTRUM_RING,
-                .extra = simd_make_float4(0.55f + _matRingProg * 0.90f, _shaderPhase * 1.4f, 3.0f, 7.0f)
+                .extra = simd_make_float4(0.55f + _matRingProg * 0.90f, _shaderPhase * 1.4f, 2.8f, 7.0f)
             };
             [ctx drawRect:mf_r4(ringBox) style:st clip:mf_r4(sw) overlay:NO];
         } else {
@@ -1472,108 +1680,211 @@ static const MfCommandItem kStudioCommands[25] = {
                 .extra = simd_make_float4(_gridSpacing, _shaderPhase * 8.0f, _shaderPhase * 4.0f, (float)_gridStyle)
             };
             [ctx drawRect:mf_r4(sw) style:st clip:mf_no_clip() overlay:NO];
-            /* Style toggle button tucked in top-right of Blueprint swatch */
             const char *gLbl[3] = { "Dots", "Cross", "Lines" };
-            if ([_ui button:gLbl[_gridStyle % 3] rect:simd_make_float4(sw.x + sw.w - 60.0f, sw.y + 6.0f, 54.0f, 22.0f)
+            if ([_ui button:gLbl[_gridStyle % 3] rect:simd_make_float4(sw.x + sw.w - 58.0f, sw.y + 5.0f, 52.0f, 20.0f)
                     variant:MF_BTN_PILL]) {
                 _gridStyle = (_gridStyle + 1) % 3;
             }
         }
 
-        [ctx drawText:kMaterialNames[modeIdx] x:(cell.x + 12.0f) y:(cell.y + cell.h - 14.0f)
-                align:MF_ALIGN_LEFT font:MF_FONT_SANS size:11.0f bold:YES
+        [ctx drawText:kMaterialNames[modeIdx] x:(cell.x + 10.0f) y:(cell.y + cell.h - 12.0f)
+                align:MF_ALIGN_LEFT font:MF_FONT_SANS size:10.5f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
-        [_ui badge:"v2.0" x:(cell.x + cell.w - 48.0f) y:(cell.y + cell.h - 24.0f) colorHex:kAccentPalette[_accentIdx]];
+        [_ui badge:"OKLCH/IGN" x:(cell.x + cell.w - 84.0f) y:(cell.y + cell.h - 22.0f) colorHex:mf_simd_to_hex(_ui.theme.accent)];
     }
 
-    /* --- Bottom-Left: Antialiased Flowing Lines, Quadratic Bezier Arcs & Luminous Particles --- */
-    [_ui card:mf_r4(botCols[0]) title:"Flowing Bezier Arcs, Marched Dashes & Luminous Particles" elevation:9.0f];
-    MfRect bl = mf_rect_pad(botCols[0], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
-    MfRect ctrlRow = mf_rect_split_top(&bl, 34.0f, 8.0f);
-    MfRect emitBtn = mf_rect_split_right(&ctrlRow, 94.0f, 10.0f);
-    MfRect bSl[2];
-    mf_layout_hstack(ctrlRow, halfW, 2, 10.0f, bSl);
-    [_ui slider:"Dash Flow" id:"gpu_flow" rect:mf_r4(bSl[0]) value:&_flowSpeed min:0.0f max:80.0f format:"%.0f"];
-    [_ui slider:"Thickness" id:"gpu_thk"  rect:mf_r4(bSl[1]) value:&_lineThick min:1.0f max:4.5f  format:"%.1f"];
+    /* --- Bottom-Left (v5.0 Hero): GPU Mode 15 OKLCH Wheel, Seed Theme, 11-Step Ramp & APCA/WCAG --- */
+    [_ui card:mf_r4(botCols[0]) title:"v5.0 OKLCH Color Engine · GPU Wheel (Mode 15) · 11-Step Ramp · APCA" elevation:9.0f];
+    MfRect okA = mf_rect_pad(botCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
 
-    simd_float4 vecBg = _dark ? mf_rgba(0x0B1224, 1.0f) : mf_rgba(0x0F172A, 0.94f);
-    [ctx drawRoundedRect:mf_r4(bl) fill:vecBg border:_ui.theme.border radius:10.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-
-    simd_float2 n0 = simd_make_float2(bl.x + 54.0f, bl.y + bl.h * 0.52f);
-    simd_float2 n1 = simd_make_float2(bl.x + bl.w * 0.50f, bl.y + 34.0f);
-    simd_float2 n2 = simd_make_float2(bl.x + bl.w - 54.0f, bl.y + bl.h * 0.52f);
-    simd_float2 n3 = simd_make_float2(bl.x + bl.w * 0.50f, bl.y + bl.h - 28.0f);
-
-    if ([_ui button:"Emit Glow" rect:mf_r4(emitBtn) variant:MF_BTN_PRIMARY]) {
-        mf_particles_burst(&_gpuParticles, n1.x, n1.y, 36, 40.0f, 180.0f, 4.5f, 1.0f, 60.0f, 0.22f, 0.74f, 0.97f);
-        anim = YES;
+    /* Control Strip: OKLCH Seed Theme Toggle + Wheel Style + Cycle Hue */
+    MfRect okBar = mf_rect_split_top(&okA, 26.0f, 8.0f);
+    MfRect okSeedBtn = mf_rect_split_left(&okBar, 148.0f, 8.0f);
+    MfRect okCycBtn  = mf_rect_split_right(&okBar, 108.0f, 8.0f);
+    if ([_ui button:(_useOklchSeed ? "OKLCH Seed: ON" : "Apply OKLCH Seed")
+               rect:mf_r4(okSeedBtn)
+            variant:(_useOklchSeed ? MF_BTN_PRIMARY : MF_BTN_SECONDARY)]) {
+        _useOklchSeed = !_useOklchSeed;
+        [self syncActiveTheme];
+        [_ui pushToast:(_useOklchSeed ? "OKLCH Live Seed Theme active" : "Restored standard preset theme")
+             accentHex:0x10B981 duration:1.8f];
+    }
+    const char *wStyleLabels[3] = { "Disc", "Swatch", "Ring" };
+    [_ui segmentedControl:"oklch_wstyle" rect:mf_r4(okBar) labels:wStyleLabels count:3 selected:&_oklchWheelStyle];
+    if ([_ui button:"Hue +30°" rect:mf_r4(okCycBtn) variant:MF_BTN_PILL]) {
+        _oklchHue = fmodf(_oklchHue + 30.0f, 360.0f);
+        _useOklchSeed = YES;
+        [self syncActiveTheme];
     }
 
-    [ctx drawQuadBezierP0:n0 p1:simd_make_float2(bl.x + bl.w * 0.24f, bl.y + 14.0f) p2:n1
-                    color:_ui.theme.accent thickness:_lineThick segments:22 dashed:10.0f flowSpeed:_flowSpeed overlay:NO];
-    [ctx drawQuadBezierP0:n1 p1:simd_make_float2(bl.x + bl.w * 0.76f, bl.y + 14.0f) p2:n2
-                    color:_ui.theme.success thickness:_lineThick segments:22 dashed:10.0f flowSpeed:_flowSpeed overlay:NO];
-    [ctx drawQuadBezierP0:n0 p1:simd_make_float2(bl.x + bl.w * 0.28f, bl.y + bl.h - 10.0f) p2:n3
-                    color:_ui.theme.warning thickness:_lineThick segments:20 dashed:7.0f flowSpeed:(_flowSpeed * 0.75f) overlay:NO];
-    [ctx drawLineFrom:n3 to:n2 color:mf_rgba(0xA78BFA, 0.95f) thickness:_lineThick dashed:0.0f flowSpeed:0.0f overlay:NO];
-    [ctx drawParticlePool:&_gpuParticles overlay:NO];
+    /* Bottom Strip (reserve 70px): 11-Step Perceptual OKLCH Tonal Ramp (50..950) */
+    MfRect rampArea = mf_rect_split_bottom(&okA, 68.0f, 8.0f);
 
-    const char *nodeNames[4] = { "Zig", "SDF", "Metal", "120Hz" };
-    simd_float2 nodes[4] = { n0, n1, n2, n3 };
-    for (int i = 0; i < 4; i++) {
-        [ctx drawElevatedCard:simd_make_float4(nodes[i].x - 28.0f, nodes[i].y - 13.0f, 56.0f, 26.0f)
-                         fill:mf_rgba(0x1E293B, 1.0f) border:_ui.theme.accent radius:13.0f elevation:6.0f
-                         dark:YES clip:mf_no_clip() overlay:NO];
-        [ctx drawText:nodeNames[i] x:nodes[i].x y:nodes[i].y align:MF_ALIGN_CENTER
-                 font:MF_FONT_MONO size:10.5f bold:YES color:mf_rgba(0xF8FAFC, 1.0f) alpha:1.0f clip:mf_no_clip() overlay:NO];
+    /* Middle Split: Interactive GPU OKLCH Wheel (left) + Sliders & Live WCAG/APCA Readouts (right) */
+    float wheelBoxW = fminf(164.0f, okA.h);
+    MfRect wheelCol = mf_rect_split_left(&okA, wheelBoxW + 8.0f, 12.0f);
+    MfRect wheelWell = mf_rect_center(wheelCol, wheelBoxW, wheelBoxW);
+    [ctx drawRoundedRect:mf_r4(wheelWell) fill:_ui.theme.pill border:_ui.theme.border radius:12.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    MfRect wheelInner = mf_rect_inset(wheelWell, 7.0f, 7.0f);
+    _oklchWheelRect = wheelInner;
+
+    float wheelL = _dark ? 0.72f : 0.64f;
+    [ctx drawOklchWheel:mf_r4(wheelInner)
+              lightness:wheelL
+              maxChroma:_oklchChroma
+            selectedHue:_oklchHue
+                  style:(float)_oklchWheelStyle
+                   clip:mf_no_clip()
+                overlay:NO];
+
+    /* Right of Wheel: Hue/Chroma sliders + Live WCAG & APCA Contrast Cards */
+    MfRect okSl1 = mf_rect_split_top(&okA, 34.0f, 6.0f);
+    if ([_ui slider:"OKLCH Seed Hue (0..360°)" id:"ok_hue" rect:mf_r4(okSl1)
+              value:&_oklchHue min:0.0f max:360.0f format:"%.0f°"]) {
+        _useOklchSeed = YES;
+        [self syncActiveTheme];
+    }
+    MfRect okSl2 = mf_rect_split_top(&okA, 34.0f, 8.0f);
+    if ([_ui slider:"OKLCH Chroma (0.04..0.24)" id:"ok_chr" rect:mf_r4(okSl2)
+              value:&_oklchChroma min:0.04f max:0.24f format:"%.2f"]) {
+        _useOklchSeed = YES;
+        [self syncActiveTheme];
     }
 
-    /* --- Bottom-Right: Live ProMotion & MFMetalStats Pipeline Telemetry --- */
-    [_ui card:mf_r4(botCols[1]) title:"ProMotion 120Hz & Live MFMetalStats Pipeline Telemetry" elevation:9.0f];
-    MfRect br = mf_rect_pad(botCols[1], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    MfColor4 surfC = { _ui.theme.surface.x, _ui.theme.surface.y, _ui.theme.surface.z, 1.0f };
+    MfColor4 txtC  = { _ui.theme.text_primary.x, _ui.theme.text_primary.y, _ui.theme.text_primary.z, 1.0f };
+    MfColor4 accC  = { _ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 1.0f };
+    float wcagText = mf_oklch_contrast_wcag(txtC, surfC);
+    float apcaText = mf_oklch_contrast_apca(txtC, surfC);
+    float wcagAcc  = mf_oklch_contrast_wcag(accC, surfC);
+    float apcaAcc  = mf_oklch_contrast_apca(accC, surfC);
+
+    float halfW[2] = { 1.0f, 1.0f };
+    MfRect cCards[2];
+    mf_layout_hstack(okA, halfW, 2, 8.0f, cCards);
+
+    /* Contrast Card 1: Text vs Surface */
+    [ctx drawRoundedRect:mf_r4(cCards[0]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"TEXT / SURFACE" x:(cCards[0].x + 10.0f) y:(cCards[0].y + 13.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    char wtLine[40], atLine[40];
+    snprintf(wtLine, sizeof(wtLine), "WCAG %.1f:1 (%s)", wcagText, wcagText >= 7.0f ? "AAA" : (wcagText >= 4.5f ? "AA" : "LG"));
+    snprintf(atLine, sizeof(atLine), "APCA Lc %+.1f", apcaText);
+    [ctx drawTextClipped:wtLine x:(cCards[0].x + 10.0f) y:(cCards[0].y + 34.0f) maxWidth:(cCards[0].w - 16.0f)
+                    font:MF_FONT_MONO size:11.0f bold:YES color:_ui.theme.success alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:atLine x:(cCards[0].x + 10.0f) y:(cCards[0].y + 55.0f) maxWidth:(cCards[0].w - 16.0f)
+                    font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+
+    /* Contrast Card 2: Accent vs Surface */
+    [ctx drawRoundedRect:mf_r4(cCards[1]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"ACCENT / SURFACE" x:(cCards[1].x + 10.0f) y:(cCards[1].y + 13.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    char waLine[40], aaLine[40];
+    snprintf(waLine, sizeof(waLine), "WCAG %.1f:1 (%s)", wcagAcc, wcagAcc >= 7.0f ? "AAA" : (wcagAcc >= 4.5f ? "AA" : "UI"));
+    snprintf(aaLine, sizeof(aaLine), "APCA Lc %+.1f", apcaAcc);
+    [ctx drawTextClipped:waLine x:(cCards[1].x + 10.0f) y:(cCards[1].y + 34.0f) maxWidth:(cCards[1].w - 16.0f)
+                    font:MF_FONT_MONO size:11.0f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:aaLine x:(cCards[1].x + 10.0f) y:(cCards[1].y + 55.0f) maxWidth:(cCards[1].w - 16.0f)
+                    font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+
+    /* 11-Step Perceptual OKLCH Tonal Ramp (50..950) */
+    MfColor4 ramp[11];
+    mf_oklch_tonal_ramp(_oklchHue, _oklchChroma, ramp);
+    static const char *kRampSteps[11] = { "50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950" };
+    char rampHdr[112];
+    snprintf(rampHdr, sizeof(rampHdr), "11-Step OKLCH Tonal Ramp (H %.0f° · C %.2f · Halley-Newton sRGB Gamut Clip)", _oklchHue, _oklchChroma);
+    MfRect rHdr = mf_rect_split_top(&rampArea, 15.0f, 4.0f);
+    [ctx drawTextClipped:rampHdr x:rHdr.x y:(rHdr.y + 7.0f) maxWidth:rHdr.w
+                    font:MF_FONT_MONO size:9.0f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+
+    float swGap = 4.0f;
+    float swW = (rampArea.w - swGap * 10.0f) / 11.0f;
+    float swH = fmaxf(20.0f, rampArea.h - 15.0f);
+    for (int i = 0; i < 11; i++) {
+        float sx = rampArea.x + (float)i * (swW + swGap);
+        simd_float4 sr = simd_make_float4(sx, rampArea.y, swW, swH);
+        [ctx drawRoundedRect:sr fill:mf_c4_to_simd(ramp[i]) border:_ui.theme.border
+                      radius:5.0f borderWidth:0.8f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:kRampSteps[i] x:(sx + swW * 0.5f) y:(rampArea.y + swH + 9.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:0.95f clip:mf_no_clip() overlay:NO];
+    }
+
+    /* --- Bottom-Right: Live ProMotion, MFMetalStats & Glowing Bezier Particles --- */
+    [_ui card:mf_r4(botCols[1]) title:"ProMotion 120Hz · MFMetalStats & Particles" elevation:9.0f];
+    MfRect br = mf_rect_pad(botCols[1], (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
     MFMetalStats msStats = ctx.stats;
     uint64_t lookups = msStats.textCacheHits + msStats.textCacheMisses;
     float cacheHitPct = (lookups > 0) ? (100.0f * (float)msStats.textCacheHits / (float)lookups) : 100.0f;
 
-    MfRect topStats = mf_rect_split_top(&br, 80.0f, 8.0f);
+    MfRect topStats = mf_rect_split_top(&br, 74.0f, 8.0f);
     float fpsNorm = fminf(1.0f, fmaxf(0.1f, ctx.smoothedFps / 120.0f));
-    [_ui radialProgress:simd_make_float4(topStats.x, topStats.y + 2.0f, 76.0f, 76.0f)
+    [_ui radialProgress:simd_make_float4(topStats.x, topStats.y + 1.0f, 70.0f, 70.0f)
                progress:fpsNorm label:"120Hz" color:_ui.theme.success];
 
-    float infoX = topStats.x + 90.0f;
-    float infoW = topStats.w - 92.0f;
+    float infoX = topStats.x + 82.0f;
+    float infoW = topStats.w - 84.0f;
     const char *devName = ctx.device.name ? [ctx.device.name UTF8String] : "Apple GPU";
     char l1[96], l2[96];
-    snprintf(l1, sizeof(l1), "GPU: %s (%.0fx Retina)", devName, ctx.backingScale);
-    snprintf(l2, sizeof(l2), "Draws: %u · SDF: %u · Text Cache: %u/%u",
+    snprintf(l1, sizeof(l1), "%s (%.0fx Retina)", devName, ctx.backingScale);
+    snprintf(l2, sizeof(l2), "Draws:%u · SDF:%u · Cache:%u/%u",
              msStats.drawCalls, msStats.sdfCount + msStats.overlaySdfCount,
              msStats.textCacheUsed, msStats.textCacheCap);
-    [ctx drawTextClipped:l1 x:infoX y:(topStats.y + 12.0f) maxWidth:infoW
-                    font:MF_FONT_SANS size:12.0f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:l2 x:infoX y:(topStats.y + 34.0f) maxWidth:infoW
-                    font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-    [_ui toggle:"Keep 120Hz Pulse" id:"gpu_pulse" rect:simd_make_float4(infoX, topStats.y + 50.0f, infoW, 24.0f) value:&_force120Hz];
+    [ctx drawTextClipped:l1 x:infoX y:(topStats.y + 11.0f) maxWidth:infoW
+                    font:MF_FONT_SANS size:11.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:l2 x:infoX y:(topStats.y + 31.0f) maxWidth:infoW
+                    font:MF_FONT_MONO size:9.5f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [_ui toggle:"120Hz Pulse" id:"gpu_pulse" rect:simd_make_float4(infoX, topStats.y + 46.0f, infoW, 24.0f) value:&_force120Hz];
 
     /* 4 Live MFMetalStats Pills */
     MfRect pillRow = mf_rect_split_top(&br, 44.0f, 8.0f);
     MfRect mp[4];
-    mf_layout_hstack(pillRow, fourW, 4, 8.0f, mp);
+    mf_layout_hstack(pillRow, fourW, 4, 6.0f, mp);
     char mv0[24], mv1[24], mv2[24], mv3[24];
-    snprintf(mv0, sizeof(mv0), "%.2f ms", msStats.lastGpuMs);
-    snprintf(mv1, sizeof(mv1), "%.2f ms", msStats.lastCpuEncodeMs);
-    snprintf(mv2, sizeof(mv2), "%.1f%%",  cacheHitPct);
+    snprintf(mv0, sizeof(mv0), "%.2fms", msStats.lastGpuMs);
+    snprintf(mv1, sizeof(mv1), "%.2fms", msStats.lastCpuEncodeMs);
+    snprintf(mv2, sizeof(mv2), "%.0f%%",  cacheHitPct);
     snprintf(mv3, sizeof(mv3), "%u",      msStats.culledCount);
-    const char *mHdr[4] = { "GPU TIME", "CPU ENCODE", "TEXT CACHE", "CULLED" };
+    const char *mHdr[4] = { "GPU", "ENCODE", "CACHE", "CULLED" };
     const char *mVal[4] = { mv0, mv1, mv2, mv3 };
     for (int i = 0; i < 4; i++) {
         [ctx drawRoundedRect:mf_r4(mp[i]) fill:_ui.theme.pill border:_ui.theme.border radius:7.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
         [ctx drawText:mHdr[i] x:(mp[i].x + mp[i].w * 0.5f) y:(mp[i].y + 12.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+                 font:MF_FONT_MONO size:8.2f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
         [ctx drawText:mVal[i] x:(mp[i].x + mp[i].w * 0.5f) y:(mp[i].y + 30.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_MONO size:11.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
+                 font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
     }
 
-    [_ui sparkline:mf_r4(br) values:_frameHistory count:_frameHistCount color:_ui.theme.accent fillArea:YES];
+    MfRect spkR = mf_rect_split_top(&br, 64.0f, 8.0f);
+    [_ui sparkline:mf_r4(spkR) values:_frameHistory count:_frameHistCount color:_ui.theme.accent fillArea:YES];
+
+    /* Compact Flowing Bezier & Luminous Particles Stage */
+    simd_float4 vecBg = _dark ? mf_rgba(0x0B1224, 1.0f) : mf_rgba(0x0F172A, 0.94f);
+    [ctx drawRoundedRect:mf_r4(br) fill:vecBg border:_ui.theme.border radius:9.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    simd_float2 n0 = simd_make_float2(br.x + 34.0f, br.y + br.h * 0.56f);
+    simd_float2 n1 = simd_make_float2(br.x + br.w * 0.44f, br.y + 20.0f);
+    simd_float2 n2 = simd_make_float2(br.x + br.w - 34.0f, br.y + br.h * 0.56f);
+    [ctx pushRoundedClipRect:mf_r4(br) radius:9.0f];
+    [ctx drawQuadBezierP0:n0 p1:simd_make_float2(br.x + br.w * 0.20f, br.y + 6.0f) p2:n1
+                    color:_ui.theme.accent thickness:_lineThick segments:18 dashed:8.0f flowSpeed:_flowSpeed overlay:NO];
+    [ctx drawQuadBezierP0:n1 p1:simd_make_float2(br.x + br.w * 0.72f, br.y + 6.0f) p2:n2
+                    color:_ui.theme.success thickness:_lineThick segments:18 dashed:8.0f flowSpeed:_flowSpeed overlay:NO];
+    const char *nodeNames[3] = { "OKLCH", "SDF", "Metal" };
+    simd_float2 nodes[3] = { n0, n1, n2 };
+    [ctx drawParticlePool:&_gpuParticles overlay:NO];
+    for (int i = 0; i < 3; i++) {
+        [ctx drawElevatedCard:simd_make_float4(nodes[i].x - 24.0f, nodes[i].y - 10.0f, 48.0f, 20.0f)
+                         fill:mf_rgba(0x1E293B, 1.0f) border:_ui.theme.accent radius:10.0f elevation:4.0f
+                         dark:YES clip:mf_r4(br) overlay:NO];
+        [ctx drawText:nodeNames[i] x:nodes[i].x y:nodes[i].y align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:9.0f bold:YES color:mf_rgba(0xF8FAFC, 1.0f) alpha:1.0f clip:mf_r4(br) overlay:NO];
+    }
+    [ctx popRoundedClipRect];
+    if ([_ui button:"Emit" rect:simd_make_float4(br.x + br.w - 54.0f, br.y + 6.0f, 48.0f, 20.0f) variant:MF_BTN_PILL]) {
+        mf_particles_burst(&_gpuParticles, br.x + br.w * 0.44f, br.y + br.h * 0.62f, 32, 35.0f, 150.0f, 4.0f, 1.0f, 40.0f,
+                           _ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z);
+        anim = YES;
+    }
+
     return anim;
 }
 
@@ -1900,16 +2211,16 @@ static const MfCommandItem kStudioCommands[25] = {
     mf_layout_hstack(topRow, halfW, 2, 16.0f, topCols);
     mf_layout_hstack(botRow, halfW, 2, 16.0f, botCols);
 
-    /* --- Card 3A: ARM64 NEON SIMD (Oklab · CullRects · MinMax · IsASCII) --- */
-    [_ui card:mf_r4(topCols[0]) title:"ARM64 NEON SIMD · Oklab · CullRects · MinMax · ASCII" elevation:9.0f];
-    MfRect sArea = mf_rect_pad(topCols[0], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    /* --- Card 3A: ARM64 NEON & Hand-Tuned ASM (Oklab · Cull · MinMax · Dot · ASCII) --- */
+    [_ui card:mf_r4(topCols[0]) title:"ARM64 NEON & ASM (v5.0) · Oklab · MinMax · Dot · ASCII" elevation:9.0f];
+    MfRect sArea = mf_rect_pad(topCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
 
-    MfRect sBtnRow = mf_rect_split_top(&sArea, 26.0f, 8.0f);
+    MfRect sBtnRow = mf_rect_split_top(&sArea, 26.0f, 7.0f);
     MfRect sb[3];
     mf_layout_hstack(sBtnRow, thirdW, 3, 8.0f, sb);
-    if ([_ui button:"Run NEON Batch" rect:mf_r4(sb[0]) variant:MF_BTN_PRIMARY]) {
+    if ([_ui button:"Run ASM+NEON" rect:mf_r4(sb[0]) variant:MF_BTN_PRIMARY]) {
         studio_simd_run(&_simd);
-        [_ui pushToast:"NEON SIMD batch verified" accentHex:0x10B981 duration:1.8f];
+        [_ui pushToast:"ARM64 ASM + NEON + Radix Sort verified" accentHex:0x10B981 duration:1.8f];
     }
     if ([_ui button:"Shift Cull Box" rect:mf_r4(sb[1]) variant:MF_BTN_SECONDARY]) {
         _simd.clip_phase = (_simd.clip_phase + 1) % 4;
@@ -1927,39 +2238,39 @@ static const MfCommandItem kStudioCommands[25] = {
     }
 
     /* Oklab Perceptual vs Naive sRGB Gradient Comparison */
-    MfRect okBox = mf_rect_split_top(&sArea, 62.0f, 8.0f);
+    MfRect okBox = mf_rect_split_top(&sArea, 58.0f, 7.0f);
     [ctx drawRoundedRect:mf_r4(okBox) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
     MfColor4 cA = mf_hex_to_color4(kOklabPairs[_simd.oklab_pair_idx][0], 1.0f);
     MfColor4 cB = mf_hex_to_color4(kOklabPairs[_simd.oklab_pair_idx][1], 1.0f);
-    float swX = okBox.x + 114.0f;
-    float swW = (okBox.w - 124.0f) / 16.0f;
-    [ctx drawText:"Oklab Lerp:" x:(okBox.x + 10.0f) y:(okBox.y + 18.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"sRGB Lerp:"  x:(okBox.x + 10.0f) y:(okBox.y + 44.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.5f bold:NO  color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    float swX = okBox.x + 106.0f;
+    float swW = (okBox.w - 116.0f) / 16.0f;
+    [ctx drawText:"Oklab Lerp:" x:(okBox.x + 10.0f) y:(okBox.y + 17.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"sRGB Lerp:"  x:(okBox.x + 10.0f) y:(okBox.y + 41.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.2f bold:NO  color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
     for (int i = 0; i < 16; i++) {
         float t = (float)i / 15.0f;
         MfColor4 okC = mf_color_oklab_lerp(cA, cB, t);
         simd_float4 srgbC = simd_make_float4(cA.r + (cB.r - cA.r) * t,
                                              cA.g + (cB.g - cA.g) * t,
                                              cA.b + (cB.b - cA.b) * t, 1.0f);
-        [ctx drawRoundedRect:simd_make_float4(swX + (float)i * swW, okBox.y + 8.0f, swW - 1.5f, 20.0f)
+        [ctx drawRoundedRect:simd_make_float4(swX + (float)i * swW, okBox.y + 7.0f, swW - 1.5f, 18.0f)
                         fill:mf_c4_to_simd(okC) border:simd_make_float4(0) radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
-        [ctx drawRoundedRect:simd_make_float4(swX + (float)i * swW, okBox.y + 34.0f, swW - 1.5f, 20.0f)
+        [ctx drawRoundedRect:simd_make_float4(swX + (float)i * swW, okBox.y + 32.0f, swW - 1.5f, 18.0f)
                         fill:srgbC border:simd_make_float4(0) radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
     }
 
     /* Spatial Cull Field (mf_simd_cull_rects) */
-    MfRect cullBox = mf_rect_split_top(&sArea, 128.0f, 8.0f);
+    MfRect cullBox = mf_rect_split_top(&sArea, 114.0f, 7.0f);
     simd_float4 fieldBg = _dark ? mf_rgba(0x091020, 1.0f) : mf_rgba(0x0F172A, 0.94f);
     [ctx drawRoundedRect:mf_r4(cullBox) fill:fieldBg border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    MfRect cf = mf_rect_pad(cullBox, (MfEdgeInsets){ 22.0f, 10.0f, 8.0f, 10.0f });
+    MfRect cf = mf_rect_pad(cullBox, (MfEdgeInsets){ 21.0f, 10.0f, 7.0f, 10.0f });
 
-    char cullHdr[80];
-    snprintf(cullHdr, sizeof(cullHdr), "mf_simd_cull_rects · Visible %zu/48 · 2048-rect batch: %.1f µs",
-             _simd.demo_vis_count, _simd.cull_us);
-    [ctx drawTextClipped:cullHdr x:(cullBox.x + 10.0f) y:(cullBox.y + 12.0f) maxWidth:(cullBox.w - 20.0f)
-                    font:MF_FONT_MONO size:9.5f bold:YES color:mf_rgba(0x94A3B8, 1.0f) alpha:1.0f overlay:NO];
+    char cullHdr[88];
+    snprintf(cullHdr, sizeof(cullHdr), "mf_simd_cull_rects · Vis %zu/48 · 2048-rect: %.1f µs · %s",
+             _simd.demo_vis_count, _simd.cull_us, _simd.used_arm64_asm ? "ARM64 ASM" : "SIMD");
+    [ctx drawTextClipped:cullHdr x:(cullBox.x + 10.0f) y:(cullBox.y + 11.0f) maxWidth:(cullBox.w - 20.0f)
+                    font:MF_FONT_MONO size:9.2f bold:YES color:mf_rgba(0x94A3B8, 1.0f) alpha:1.0f overlay:NO];
 
     for (int i = 0; i < STUDIO_SIMD_DEMO_RECTS; i++) {
         MfRect nr = _simd.demo_rects[i];
@@ -1976,26 +2287,46 @@ static const MfCommandItem kStudioCommands[25] = {
     [ctx drawRoundedRect:clipPx fill:simd_make_float4(_ui.theme.accent.x, _ui.theme.accent.y, _ui.theme.accent.z, 0.12f)
                   border:_ui.theme.accent radius:5.0f borderWidth:1.6f clip:mf_no_clip() overlay:NO];
 
-    /* Bottom Metrics: mf_simd_minmax_f32 + mf_simd_is_ascii */
-    MfRect sBot[2];
-    mf_layout_hstack(sArea, halfW, 2, 10.0f, sBot);
+    /* Bottom 3 Live ARM64 ASM Telemetry Pills: _mf_asm_minmax_f32 · _mf_asm_dot_f32 · _mf_asm_is_ascii */
+    MfRect sBot[3];
+    mf_layout_hstack(sArea, thirdW, 3, 7.0f, sBot);
+
     [ctx drawRoundedRect:mf_r4(sBot[0]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"NEON MINMAX (4096 f32)" x:(sBot[0].x + 10.0f) y:(sBot[0].y + 14.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    char mmStr[64];
-    snprintf(mmStr, sizeof(mmStr), "[%.1f, %.1f] · %.1f µs", _simd.sig_min, _simd.sig_max, _simd.minmax_us);
-    [ctx drawTextClipped:mmStr x:(sBot[0].x + 10.0f) y:(sBot[0].y + 34.0f) maxWidth:(sBot[0].w - 16.0f)
-                    font:MF_FONT_MONO size:11.0f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawText:"ASM MINMAX 4K" x:(sBot[0].x + 8.0f) y:(sBot[0].y + 13.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    char mm1[40], mm2[40];
+    snprintf(mm1, sizeof(mm1), "[%.0f, %.0f]", _simd.sig_min, _simd.sig_max);
+    snprintf(mm2, sizeof(mm2), "%.2f µs · 16f/it", _simd.asm_minmax_us);
+    [ctx drawTextClipped:mm1 x:(sBot[0].x + 8.0f) y:(sBot[0].y + 33.0f) maxWidth:(sBot[0].w - 14.0f)
+                    font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:mm2 x:(sBot[0].x + 8.0f) y:(sBot[0].y + 52.0f) maxWidth:(sBot[0].w - 14.0f)
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
 
     [ctx drawRoundedRect:mf_r4(sBot[1]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"NEON 16B IS_ASCII" x:(sBot[1].x + 10.0f) y:(sBot[1].y + 14.0f) align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    char ascStr[64];
-    snprintf(ascStr, sizeof(ascStr), "ASCII:%s · UTF8:%s",
-             _simd.ascii_pure_ok ? "true" : "false",
-             _simd.ascii_utf8_ok ? "true" : "false");
-    [ctx drawTextClipped:ascStr x:(sBot[1].x + 10.0f) y:(sBot[1].y + 34.0f) maxWidth:(sBot[1].w - 16.0f)
-                    font:MF_FONT_MONO size:11.0f bold:YES color:_ui.theme.success alpha:1.0f overlay:NO];
+    [ctx drawText:"ASM FMA DOT 4K" x:(sBot[1].x + 8.0f) y:(sBot[1].y + 13.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    char dt1[40], dt2[40];
+    snprintf(dt1, sizeof(dt1), "dot = %.2f", _simd.asm_dot_val);
+    snprintf(dt2, sizeof(dt2), "%.2f µs · 4xFMA", _simd.asm_dot_us);
+    [ctx drawTextClipped:dt1 x:(sBot[1].x + 8.0f) y:(sBot[1].y + 33.0f) maxWidth:(sBot[1].w - 14.0f)
+                    font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:dt2 x:(sBot[1].x + 8.0f) y:(sBot[1].y + 52.0f) maxWidth:(sBot[1].w - 14.0f)
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
+
+    [ctx drawRoundedRect:mf_r4(sBot[2]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"ASM 64B ASCII" x:(sBot[2].x + 8.0f) y:(sBot[2].y + 13.0f) align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    char asc1[40], asc2[40];
+    snprintf(asc1, sizeof(asc1), "ASC:%s UTF:%s", _simd.asm_ascii_pure_ok ? "T" : "F", _simd.asm_ascii_utf8_ok ? "T" : "F");
+    if (_simd.asm_ascii_us < 0.1f) {
+        snprintf(asc2, sizeof(asc2), "%.1f ns · 64B/it", fmaxf(1.0f, _simd.asm_ascii_us * 1000.0f));
+    } else {
+        snprintf(asc2, sizeof(asc2), "%.2f µs · 64B/it", _simd.asm_ascii_us);
+    }
+    [ctx drawTextClipped:asc1 x:(sBot[2].x + 8.0f) y:(sBot[2].y + 33.0f) maxWidth:(sBot[2].w - 14.0f)
+                    font:MF_FONT_MONO size:10.5f bold:YES color:_ui.theme.success alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:asc2 x:(sBot[2].x + 8.0f) y:(sBot[2].y + 52.0f) maxWidth:(sBot[2].w - 14.0f)
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
     /* --- Card 3B: Kalman1D (3σ Gate) · Bayesian EIG · WLS Regression --- */
     [_ui card:mf_r4(topCols[1]) title:"Kalman1D (3σ Gate) · Bayesian EIG · WLS Regression" elevation:9.0f];
@@ -2094,12 +2425,12 @@ static const MfCommandItem kStudioCommands[25] = {
     [ctx drawTextClipped:wlsStat x:(wlsBox.x + 8.0f) y:(wlsBox.y + wlsBox.h - 10.0f) maxWidth:(wlsBox.w - 16.0f)
                     font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
-    /* --- Card 3C: Guard-Canaried MfSlabPool · MfStringInterner · FrameArena --- */
-    [_ui card:mf_r4(botCols[0]) title:"Guard-Canaried MfSlabPool · MfStringInterner · FrameArena" elevation:9.0f];
-    MfRect mArea = mf_rect_pad(botCols[0], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
+    /* --- Card 3C: SlabPool · SmallBlockPool (v5.0) · Interner · FrameArena --- */
+    [_ui card:mf_r4(botCols[0]) title:"SlabPool · SmallBlockPool (v5.0) · Interner · Arena" elevation:9.0f];
+    MfRect mArea = mf_rect_pad(botCols[0], (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
 
     /* Section 1: Guard-Canaried MfSlabPool */
-    MfRect slBtnsR = mf_rect_split_top(&mArea, 26.0f, 6.0f);
+    MfRect slBtnsR = mf_rect_split_top(&mArea, 24.0f, 5.0f);
     MfRect slb[4];
     mf_layout_hstack(slBtnsR, fourW, 4, 6.0f, slb);
     if ([_ui button:"Alloc Slab" rect:mf_r4(slb[0]) variant:MF_BTN_PRIMARY]) {
@@ -2132,9 +2463,9 @@ static const MfCommandItem kStudioCommands[25] = {
         [_ui pushToast:(ok ? "All SlabPool guard canaries intact" : "Canary mismatch!") accentHex:(ok ? 0x10B981 : 0xEF4444) duration:2.0f];
     }
 
-    MfRect slabGrid = mf_rect_split_top(&mArea, 82.0f, 6.0f);
+    MfRect slabGrid = mf_rect_split_top(&mArea, 68.0f, 5.0f);
     for (int i = 0; i < 8; i++) {
-        MfRect sc = mf_layout_grid_cell(slabGrid, 4, i, 37.0f, 6.0f, 6.0f);
+        MfRect sc = mf_layout_grid_cell(slabGrid, 4, i, 31.0f, 5.0f, 5.0f);
         bool occ = _slab.occupied[i];
         simd_float4 fill = occ ? mf_rgba(_slab.colors[i], _dark ? 0.30f : 0.16f) : _ui.theme.pill;
         simd_float4 bord = occ ? mf_rgba(_slab.colors[i], 0.90f) : _ui.theme.border;
@@ -2142,20 +2473,40 @@ static const MfCommandItem kStudioCommands[25] = {
         char s1[24], s2[24];
         snprintf(s1, sizeof(s1), "#%d·g%u", i, _slab.last_gen[i]);
         snprintf(s2, sizeof(s2), "%s", occ ? _slab.labels[i] : "FREE");
-        [ctx drawText:s1 x:(sc.x + sc.w * 0.5f) y:(sc.y + 12.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
-        [ctx drawText:s2 x:(sc.x + sc.w * 0.5f) y:(sc.y + 26.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_SANS size:9.5f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:s1 x:(sc.x + sc.w * 0.5f) y:(sc.y + 10.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:9.0f bold:YES color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:s2 x:(sc.x + sc.w * 0.5f) y:(sc.y + 22.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_SANS size:9.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
     }
-    MfRect slabStR = mf_rect_split_top(&mArea, 16.0f, 8.0f);
-    [ctx drawTextClipped:_slabStatus x:slabStR.x y:(slabStR.y + 8.0f) maxWidth:slabStR.w
-                    font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.success alpha:1.0f overlay:NO];
+    MfRect slabStR = mf_rect_split_top(&mArea, 15.0f, 6.0f);
+    [ctx drawTextClipped:_slabStatus x:slabStR.x y:(slabStR.y + 7.0f) maxWidth:slabStR.w
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.success alpha:1.0f overlay:NO];
 
-    /* Section 2: MfStringInterner */
-    MfRect intBox = mf_rect_split_top(&mArea, 68.0f, 8.0f);
+    /* Section 2 (v5.0): Segregated Size-Class MfSmallBlockPool (32..1024B) */
+    MfRect sbBox = mf_rect_split_top(&mArea, 52.0f, 6.0f);
+    [ctx drawRoundedRect:mf_r4(sbBox) fill:_ui.theme.pill border:_ui.theme.accent radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    MfRect sbIn = mf_rect_inset(sbBox, 8.0f, 5.0f);
+    MfRect sbTop = mf_rect_split_top(&sbIn, 22.0f, 4.0f);
+    MfRect sbFreeBtn = mf_rect_split_right(&sbTop, 68.0f, 5.0f);
+    MfRect sbAllocBtn = mf_rect_split_right(&sbTop, 74.0f, 6.0f);
+    if ([_ui button:"+SB Alloc" rect:mf_r4(sbAllocBtn) variant:MF_BTN_PRIMARY])  (void)studio_sb_alloc_next(&_sbPool);
+    if ([_ui button:"Free SB"   rect:mf_r4(sbFreeBtn)  variant:MF_BTN_SECONDARY]) (void)studio_sb_free_one(&_sbPool);
+    MfSmallBlockStats sbSt = _sbPool.pool ? mf_sballoc_stats(_sbPool.pool) : (MfSmallBlockStats){0};
+    bool sbOk = _sbPool.pool ? mf_sballoc_verify(_sbPool.pool) : false;
+    [ctx drawTextClipped:"MfSmallBlockPool (6 Classes: 32..1024B)" x:sbTop.x y:(sbTop.y + 11.0f) maxWidth:sbTop.w
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
+    char sbLine[112];
+    snprintf(sbLine, sizeof(sbLine), "Live %u/%u blks · %zuB req (%zuB cls) · Peak %u · Canaries %s",
+             sbSt.live_blocks, sbSt.total_capacity_blocks, sbSt.live_bytes, sbSt.live_class_bytes,
+             sbSt.peak_blocks, sbOk ? "OK" : "FAIL");
+    [ctx drawTextClipped:sbLine x:sbIn.x y:(sbIn.y + 9.0f) maxWidth:sbIn.w
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+
+    /* Section 3: MfStringInterner */
+    MfRect intBox = mf_rect_split_top(&mArea, 52.0f, 6.0f);
     [ctx drawRoundedRect:mf_r4(intBox) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    MfRect intIn = mf_rect_inset(intBox, 8.0f, 6.0f);
-    MfRect intBtnsR = mf_rect_split_top(&intIn, 24.0f, 6.0f);
+    MfRect intIn = mf_rect_inset(intBox, 8.0f, 5.0f);
+    MfRect intBtnsR = mf_rect_split_top(&intIn, 22.0f, 4.0f);
     MfRect ib[3];
     mf_layout_hstack(intBtnsR, thirdW, 3, 6.0f, ib);
     if ([_ui button:"Intern New" rect:mf_r4(ib[0]) variant:MF_BTN_PRIMARY])   [self internSampleToken:NO];
@@ -2166,38 +2517,38 @@ static const MfCommandItem kStudioCommands[25] = {
         [self internSampleToken:NO];
     }
     char intStat[112];
-    snprintf(intStat, sizeof(intStat), "StringInterner · Unique: %u/64 · Dedup Hits: %u · Last #%u \"%s\"",
+    snprintf(intStat, sizeof(intStat), "Interner · Unique %u/64 · Dedup %u · Last #%u \"%s\"",
              mf_intern_count(_interner), _internDedupHits, _internLastId, _internLastStr);
-    [ctx drawTextClipped:intStat x:intIn.x y:(intIn.y + 12.0f) maxWidth:intIn.w
-                    font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:intStat x:intIn.x y:(intIn.y + 9.0f) maxWidth:intIn.w
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
 
-    /* Section 3: Ping-Pong FrameArena */
-    MfRect faTop = mf_rect_split_top(&mArea, 24.0f, 6.0f);
-    MfRect faB2 = mf_rect_split_right(&faTop, 76.0f, 6.0f);
-    MfRect faB1 = mf_rect_split_right(&faTop, 82.0f, 6.0f);
+    /* Section 4: Ping-Pong FrameArena */
+    MfRect faTop = mf_rect_split_top(&mArea, 22.0f, 5.0f);
+    MfRect faB2 = mf_rect_split_right(&faTop, 72.0f, 5.0f);
+    MfRect faB1 = mf_rect_split_right(&faTop, 78.0f, 5.0f);
     if ([_ui button:"+6KB Bump" rect:mf_r4(faB1) variant:MF_BTN_SECONDARY]) mf_frame_arena_alloc(&_frameArena, 6144, 64);
     if ([_ui button:"Swap Buf"  rect:mf_r4(faB2) variant:MF_BTN_PILL])      mf_frame_arena_swap(&_frameArena);
     char faInfo[80];
     snprintf(faInfo, sizeof(faInfo), "FrameArena #%u · Peak %.1f/64KB · Swaps %llu",
              _frameArena.active_idx, (float)mf_frame_arena_peak(&_frameArena) / 1024.0f,
              (unsigned long long)_frameArena.total_swaps);
-    [ctx drawTextClipped:faInfo x:faTop.x y:(faTop.y + 12.0f) maxWidth:faTop.w
-                    font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:faInfo x:faTop.x y:(faTop.y + 11.0f) maxWidth:faTop.w
+                    font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
     float b0 = (float)_frameArena.offset[0] / (float)_frameArena.capacity_per_frame;
     float b1 = (float)_frameArena.offset[1] / (float)_frameArena.capacity_per_frame;
-    [_ui progressBar:simd_make_float4(mArea.x, mArea.y + 2.0f, mArea.w, 10.0f)  progress:b0 shimmer:(_frameArena.active_idx == 0) color:_ui.theme.accent];
-    [_ui progressBar:simd_make_float4(mArea.x, mArea.y + 16.0f, mArea.w, 10.0f) progress:b1 shimmer:(_frameArena.active_idx == 1) color:_ui.theme.success];
+    [_ui progressBar:simd_make_float4(mArea.x, mArea.y + 1.0f, mArea.w, 9.0f)  progress:b0 shimmer:(_frameArena.active_idx == 0) color:_ui.theme.accent];
+    [_ui progressBar:simd_make_float4(mArea.x, mArea.y + 13.0f, mArea.w, 9.0f) progress:b1 shimmer:(_frameArena.active_idx == 1) color:_ui.theme.success];
 
-    /* --- Card 3D: MfMpscQueue · JobPool parallel_for · SpscRing Benchmark --- */
-    [_ui card:mf_r4(botCols[1]) title:"MfMpscQueue · JobPool parallel_for · SpscRing Suite" elevation:9.0f];
-    MfRect cArea = mf_rect_pad(botCols[1], (MfEdgeInsets){ 40.0f, 16.0f, 12.0f, 16.0f });
-    MfRect bTop = mf_rect_split_top(&cArea, 28.0f, 8.0f);
-    MfRect runBtn = mf_rect_split_left(&bTop, 148.0f, 8.0f);
+    /* --- Card 3D: MfMpscQueue · JobPool parallel_for · O(N) Radix Sort (v5.0) --- */
+    [_ui card:mf_r4(botCols[1]) title:"MPSC · ParFor · O(N) Radix Sort (v5.0) · SpscRing" elevation:9.0f];
+    MfRect cArea = mf_rect_pad(botCols[1], (MfEdgeInsets){ 38.0f, 14.0f, 10.0f, 14.0f });
+    MfRect bTop = mf_rect_split_top(&cArea, 26.0f, 8.0f);
+    MfRect runBtn = mf_rect_split_left(&bTop, 138.0f, 8.0f);
     MfRect mpscBtn = mf_rect_split_left(&bTop, 118.0f, 8.0f);
-    if ([_ui button:"Run v2.0 Suite" rect:mf_r4(runBtn) variant:MF_BTN_PRIMARY]) {
+    if ([_ui button:"Run v5.0 Suite" rect:mf_r4(runBtn) variant:MF_BTN_PRIMARY]) {
         [self runV2BenchmarkSuite];
-        [_ui pushToast:"v2.0 SIMD + MPSC + ParFor suite done" accentHex:kAccentPalette[_accentIdx] duration:2.0f];
+        [_ui pushToast:"v5.0 ASM + Radix Sort + MPSC + ParFor done" accentHex:kAccentPalette[_accentIdx] duration:2.0f];
     }
     if ([_ui button:"Burst MPSC" rect:mf_r4(mpscBtn) variant:MF_BTN_SECONDARY]) {
         for (uint32_t k = 0; k < 64; k++) {
@@ -2209,37 +2560,39 @@ static const MfCommandItem kStudioCommands[25] = {
     }
     char wBadge[48];
     snprintf(wBadge, sizeof(wBadge), "%u Workers", mf_jobpool_worker_count(_jobPool));
-    [_ui badge:wBadge x:bTop.x y:(bTop.y + 4.0f) colorHex:0x10B981];
+    [_ui badge:wBadge x:bTop.x y:(bTop.y + 3.0f) colorHex:0x10B981];
 
-    MfRect pillsRow = mf_rect_split_top(&cArea, 50.0f, 10.0f);
+    MfRect pillsRow = mf_rect_split_top(&cArea, 50.0f, 8.0f);
     MfRect mp[4];
     mf_layout_hstack(pillsRow, fourW, 4, 8.0f, mp);
     char m0[28], m1[28], m2[28], m3[28];
     snprintf(m0, sizeof(m0), "%.1f M/s", _benchSpscMops);
     snprintf(m1, sizeof(m1), "%.1f M/s", _benchMpscMops);
     snprintf(m2, sizeof(m2), "%.2f ms",  _benchParForMs);
-    snprintf(m3, sizeof(m3), "%llu",     (unsigned long long)_benchMpscTotal);
-    const char *mTitles[4] = { "SPSC RING", "MPSC QUEUE", "PAR_FOR 64K", "MPSC MSGS" };
+    snprintf(m3, sizeof(m3), "%.1f µs",  _simd.radix_us);
+    const char *mTitles[4] = { "SPSC RING", "MPSC QUEUE", "PAR_FOR 64K", "RADIX 4K O(N)" };
     const char *mVals[4]   = { m0, m1, m2, m3 };
     for (int i = 0; i < 4; i++) {
         [ctx drawRoundedRect:mf_r4(mp[i]) fill:_ui.theme.pill border:_ui.theme.border radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
         [ctx drawText:mTitles[i] x:(mp[i].x + mp[i].w * 0.5f) y:(mp[i].y + 14.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_MONO size:8.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+                 font:MF_FONT_MONO size:8.2f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
         [ctx drawText:mVals[i] x:(mp[i].x + mp[i].w * 0.5f) y:(mp[i].y + 34.0f) align:MF_ALIGN_CENTER
-                 font:MF_FONT_ROUNDED size:12.5f bold:YES color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
+                 font:MF_FONT_ROUNDED size:12.0f bold:YES
+                color:(i == 3 ? _ui.theme.success : _ui.theme.text_primary) alpha:1.0f clip:mf_no_clip() overlay:NO];
     }
 
     MfRect footR = mf_rect_split_bottom(&cArea, 18.0f, 6.0f);
-    const char *bLabels[5] = { "SPSC", "MPSC", "ParFor", "Slab", "NEON" };
+    const char *bLabels[5] = { "SPSC", "MPSC", "ParFor", "Radix", "ASM" };
     [_ui barChart:mf_r4(cArea) values:_benchBars labels:bLabels count:5 color:_ui.theme.accent];
 
-    char cFoot[112];
-    snprintf(cFoot, sizeof(cFoot), "MPSC Cap: %zu · ParFor Hash: 0x%llX · TripleBuf Swaps: %llu",
-             mf_mpsc_capacity(_mpscQueue),
-             (unsigned long long)(_benchParChecksum & 0xFFFFFu),
+    char cFoot[128];
+    snprintf(cFoot, sizeof(cFoot), "Radix %u: %s · MPSC %llu msgs · Hash 0x%llX · TB %llu",
+             _simd.radix_count, _simd.radix_sorted_ok ? "SORTED ✓" : "ERR",
+             (unsigned long long)_benchMpscTotal,
+             (unsigned long long)(_benchParChecksum & 0xFFFFu),
              (unsigned long long)_tripleBuf.consume_count);
     [ctx drawTextClipped:cFoot x:footR.x y:(footR.y + 9.0f) maxWidth:footR.w
-                    font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+                    font:MF_FONT_MONO size:9.4f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
     return NO;
 }
 
@@ -3495,10 +3848,12 @@ static const MfCommandItem kStudioCommands[25] = {
     [ctx drawText:"MetalForge Studio" x:104.0f y:27.0f align:MF_ALIGN_LEFT
              font:MF_FONT_ROUNDED size:15.5f bold:YES color:_ui.theme.text_primary alpha:1.0f
              clip:mf_no_clip() overlay:NO];
-    [_ui badge:"v4.0 · Any-Style" x:250.0f y:17.0f colorHex:kAccentPalette[_accentIdx]];
+    char verBadge[40];
+    snprintf(verBadge, sizeof(verBadge), "v%s · %s", mf_version_string(), _useOklchSeed ? "Seed" : "OKLCH");
+    [_ui badge:verBadge x:250.0f y:17.0f colorHex:mf_simd_to_hex(_ui.theme.accent)];
 
     /* Top-Bar ⌘K ⌘P Spotlight Command Palette Pill */
-    simd_float4 cmdBtnR = simd_make_float4(372.0f, 13.0f, 122.0f, 28.0f);
+    simd_float4 cmdBtnR = simd_make_float4(382.0f, 13.0f, 122.0f, 28.0f);
     if ([_ui button:"⌘K ⌘P Palette" rect:cmdBtnR variant:(_paletteOpen ? MF_BTN_PRIMARY : MF_BTN_PILL)]) {
         _paletteOpen = !_paletteOpen;
     }
@@ -3580,24 +3935,24 @@ static const MfCommandItem kStudioCommands[25] = {
     [ctx drawRoundedRect:simd_make_float4(0, 54.0f, sideW, h - 54.0f) fill:_ui.theme.surface
                   border:_ui.theme.border radius:0.0f borderWidth:chromeBorderW clip:mf_no_clip() overlay:NO];
 
-    [ctx drawText:"STUDIO MODULES (v4.0)" x:14.0f y:69.0f align:MF_ALIGN_LEFT
+    [ctx drawText:"STUDIO MODULES (v5.0)" x:14.0f y:69.0f align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
 
     const char *navLabels[8] = {
         "1 · Motion & Physics",
         "2 · GPU & Shaders",
         "3 · UTF-8 & Virtual",
-        "4 · SIMD & Memory",
+        "4 · SIMD, ASM & Mem",
         "5 · Pro Audio & UI",
         "6 · IDE & v3",
         "7 · SVGs & Graphs",
         "8 · Canvas"
     };
     const char *navSubs[8] = {
-        "Springs · Splines · Particles",
-        "13 SDF · Aurora · MetalStats",
+        "Springs · XPBD · BVH · Hull",
+        "13 SDF · OKLCH Wheel · Ramp",
         "BiDi · SplitPane · 100k List",
-        "NEON · Slab · Intern · MPSC",
+        "ARM64 ASM · Radix · SB Pool",
         "FFT · Pluck · FM · WAV · Mixer",
         "Editor · Flex · Blur · Chords",
         "LTTB · OHLC · Donut · Nodes",
@@ -3613,43 +3968,51 @@ static const MfCommandItem kStudioCommands[25] = {
                  font:MF_FONT_MONO size:8.8f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
     }
 
-    /* Sidebar Any-Style Quick Preset & WCAG Contrast Card */
+    /* Sidebar Any-Style + OKLCH Live Seed & WCAG/APCA Contrast Card */
     MfThemeSpec curSpec = [_ui currentStyle];
-    float sideCardRad = (_stylePresetIdx > 0) ? curSpec.radius_md : 10.0f;
-    float sideCardBw  = (_stylePresetIdx > 0) ? fminf(2.2f, curSpec.border_width) : 1.0f;
+    float sideCardRad = (_stylePresetIdx > 0 || _useOklchSeed) ? curSpec.radius_md : 10.0f;
+    float sideCardBw  = (_stylePresetIdx > 0 || _useOklchSeed) ? fminf(2.2f, curSpec.border_width) : 1.0f;
     simd_float4 stCardR = simd_make_float4(12.0f, h - 296.0f, sideW - 24.0f, 106.0f);
     [ctx drawRoundedRect:stCardR fill:_ui.theme.pill border:_ui.theme.border
                   radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ANY-STYLE ENGINE (⌘K ⌘S)" x:(stCardR.x + 10.0f) y:(stCardR.y + 15.0f) align:MF_ALIGN_LEFT
+    [ctx drawText:(_useOklchSeed ? "OKLCH SEED ENGINE (⌘K ⌘O)" : "ANY-STYLE ENGINE (⌘K ⌘S)")
+                x:(stCardR.x + 10.0f) y:(stCardR.y + 15.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
-    if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"side_style_dd"
+    char sideDdLbl[40];
+    if (_useOklchSeed) {
+        snprintf(sideDdLbl, sizeof(sideDdLbl), "OKLCH H%.0f° · C%.2f", _oklchHue, _oklchChroma);
+    } else {
+        snprintf(sideDdLbl, sizeof(sideDdLbl), "%s", kStylePresetLabels[_stylePresetIdx]);
+    }
+    if ([_ui dropdownButton:sideDdLbl id:"side_style_dd"
                        rect:simd_make_float4(stCardR.x + 10.0f, stCardR.y + 27.0f, stCardR.z - 20.0f, 26.0f)
                       items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
         [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
     }
     char stMeta1[64], stMeta2[64];
-    float contrast = (_stylePresetIdx > 0)
-        ? curSpec.contrast_ratio
-        : mf_style_contrast_ratio(
-              (MfColor4){ _ui.theme.text_primary.x, _ui.theme.text_primary.y, _ui.theme.text_primary.z, 1.0f },
-              (MfColor4){ _ui.theme.surface.x, _ui.theme.surface.y, _ui.theme.surface.z, 1.0f });
-    const char *matName = (_stylePresetIdx > 0 && curSpec.material_style < 5u) ? kStyleMaterialNames[curSpec.material_style] : "Adaptive";
-    snprintf(stMeta1, sizeof(stMeta1), "Mat: %s · WCAG %.1f:1", matName, contrast);
-    snprintf(stMeta2, sizeof(stMeta2), "Rad %.0fpx · Border %.1fpx · %s",
-             (_stylePresetIdx > 0 ? curSpec.radius_md : 12.0f),
-             (_stylePresetIdx > 0 ? curSpec.border_width : 1.0f),
-             (_stylePresetIdx > 0 && curSpec.hard_shadow) ? "HardSh" : "SoftSh");
+    MfColor4 sideFg = { _ui.theme.text_primary.x, _ui.theme.text_primary.y, _ui.theme.text_primary.z, 1.0f };
+    MfColor4 sideBg = { _ui.theme.surface.x, _ui.theme.surface.y, _ui.theme.surface.z, 1.0f };
+    float contrast = mf_oklch_contrast_wcag(sideFg, sideBg);
+    float apcaLc   = mf_oklch_contrast_apca(sideFg, sideBg);
+    const char *matName = ((_stylePresetIdx > 0 || _useOklchSeed) && curSpec.material_style < 5u) ? kStyleMaterialNames[curSpec.material_style] : "Adaptive";
+    snprintf(stMeta1, sizeof(stMeta1), "WCAG %.1f:1 · APCA Lc %+.0f", contrast, apcaLc);
+    snprintf(stMeta2, sizeof(stMeta2), "Mat:%s · Rad %.0f · %s",
+             matName,
+             ((_stylePresetIdx > 0 || _useOklchSeed) ? curSpec.radius_md : 12.0f),
+             ((_stylePresetIdx > 0 || _useOklchSeed) && curSpec.hard_shadow) ? "HardSh" : "SoftSh");
     [ctx drawTextClipped:stMeta1 x:(stCardR.x + 10.0f) y:(stCardR.y + 69.0f) maxWidth:(stCardR.z - 20.0f)
                     font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
     [ctx drawTextClipped:stMeta2 x:(stCardR.x + 10.0f) y:(stCardR.y + 89.0f) maxWidth:(stCardR.z - 20.0f)
                     font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
-    /* Sidebar Bottom Live Engine Telemetry Card (v4.0 Atlas + Reactive Signals + Chords) */
+    /* Sidebar Bottom Live Engine Telemetry Card */
     MFMetalStats mStats = ctx.stats;
     simd_float4 telR = simd_make_float4(12.0f, h - 182.0f, sideW - 24.0f, 138.0f);
     [ctx drawRoundedRect:telR fill:_ui.theme.pill border:_ui.theme.border
                   radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ENGINE TELEMETRY v4.0" x:(telR.x + 10.0f) y:(telR.y + 15.0f) align:MF_ALIGN_LEFT
+    char telHdr[48];
+    snprintf(telHdr, sizeof(telHdr), "ENGINE TELEMETRY v%s", mf_version_string());
+    [ctx drawText:telHdr x:(telR.x + 10.0f) y:(telR.y + 15.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
     char t1[56], t2[56], t3[56], t4[56], t5[56];
     snprintf(t1, sizeof(t1), "View: %.0f×%.0f @%.0fx Retina", w, h, ctx.backingScale);
@@ -3658,7 +4021,7 @@ static const MfCommandItem kStudioCommands[25] = {
     snprintf(t4, sizeof(t4), "SigGen: #%llu · A11y: %u",
              (unsigned long long)mf_signal_dirty_generation(&_reactive.store),
              _ui.a11yTree->count);
-    snprintf(t5, sizeof(t5), "⌘K ⌘S Style · ⌘K ⌘C Canvas");
+    snprintf(t5, sizeof(t5), "⌘K ⌘O OKLCH · ⌘K ⌘S Style");
     [ctx drawTextClipped:t1 x:(telR.x + 10.0f) y:(telR.y + 36.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_primary alpha:1.0f overlay:NO];
     [ctx drawTextClipped:t2 x:(telR.x + 10.0f) y:(telR.y + 55.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
     [ctx drawTextClipped:t3 x:(telR.x + 10.0f) y:(telR.y + 74.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
@@ -3686,41 +4049,76 @@ static const MfCommandItem kStudioCommands[25] = {
     /* 4. Global Overlays (Drawer, Modal, ⌘K Command Palette, Frosted PerfHUD) */
     int32_t spOv = mf_profiler_begin_span(&_profiler, "overlays");
 
-    /* Slide-Over Drawer */
+    /* Slide-Over Drawer (with v5.0 OKLCH Live Seed Controls) */
     float dx = [_ui beginDrawer:"studio_drawer" open:&_drawerOpen width:290.0f fromRight:NO];
     if (dx > -290.0f) {
-        [ctx drawText:"Studio Settings (v4.0)" x:(dx + 20.0f) y:30.0f align:MF_ALIGN_LEFT
+        char drwHdr[48];
+        snprintf(drwHdr, sizeof(drwHdr), "Studio Settings (v%s)", mf_version_string());
+        [ctx drawText:drwHdr x:(dx + 20.0f) y:30.0f align:MF_ALIGN_LEFT
                  font:MF_FONT_ROUNDED size:16.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
                  clip:mf_no_clip() overlay:YES];
-        if ([_ui toggle:"Dark Appearance" id:"drw_dark" rect:simd_make_float4(dx + 20.0f, 62.0f, 250.0f, 28.0f) value:&_dark]) {
-            _stylePresetIdx = 0;
+        if ([_ui toggle:"Dark Appearance" id:"drw_dark" rect:simd_make_float4(dx + 20.0f, 60.0f, 250.0f, 26.0f) value:&_dark]) {
+            if (!_useOklchSeed) _stylePresetIdx = 0;
             [self syncActiveTheme];
         }
         BOOL rm = _ui.reducedMotion;
-        if ([_ui toggle:"Reduced Motion" id:"drw_rm" rect:simd_make_float4(dx + 20.0f, 98.0f, 250.0f, 28.0f) value:&rm]) {
+        if ([_ui toggle:"Reduced Motion" id:"drw_rm" rect:simd_make_float4(dx + 20.0f, 94.0f, 250.0f, 26.0f) value:&rm]) {
             _ui.reducedMotion = rm;
         }
         BOOL hc = _ui.highContrast;
-        if ([_ui toggle:"High Contrast" id:"drw_hc" rect:simd_make_float4(dx + 20.0f, 134.0f, 250.0f, 28.0f) value:&hc]) {
+        if ([_ui toggle:"High Contrast" id:"drw_hc" rect:simd_make_float4(dx + 20.0f, 128.0f, 250.0f, 26.0f) value:&hc]) {
             _ui.highContrast = hc;
         }
-        [_ui toggle:"PerfHUD Profiler" id:"drw_hud" rect:simd_make_float4(dx + 20.0f, 170.0f, 250.0f, 28.0f) value:&_perfHudOpen];
-        if ([_ui toggle:"CoreAudio SFX" id:"drw_sfx" rect:simd_make_float4(dx + 20.0f, 206.0f, 250.0f, 28.0f) value:&_soundEnabled]) {
+        [_ui toggle:"PerfHUD Profiler" id:"drw_hud" rect:simd_make_float4(dx + 20.0f, 162.0f, 250.0f, 26.0f) value:&_perfHudOpen];
+        if ([_ui toggle:"CoreAudio SFX" id:"drw_sfx" rect:simd_make_float4(dx + 20.0f, 196.0f, 250.0f, 26.0f) value:&_soundEnabled]) {
             mf_audio_set_muted(!_soundEnabled);
         }
         BOOL hap = _ui.hapticsEnabled;
-        if ([_ui toggle:"Force Touch Haptics" id:"drw_hap" rect:simd_make_float4(dx + 20.0f, 242.0f, 250.0f, 28.0f) value:&hap]) {
+        if ([_ui toggle:"Force Touch Haptics" id:"drw_hap" rect:simd_make_float4(dx + 20.0f, 230.0f, 250.0f, 26.0f) value:&hap]) {
             _ui.hapticsEnabled = hap;
         }
         if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"drw_style_dd"
-                           rect:simd_make_float4(dx + 20.0f, 282.0f, 250.0f, 28.0f)
+                           rect:simd_make_float4(dx + 20.0f, 268.0f, 250.0f, 28.0f)
                           items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
             [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
         }
-        if ([_ui button:"Trigger Studio Toast" rect:simd_make_float4(dx + 20.0f, 322.0f, 250.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
-            [_ui pushToast:"MetalForge Studio v4.0 120Hz Active" accentHex:0x10B981 duration:2.4f];
+
+        /* v5.0 OKLCH Live Seed Theme Section inside Drawer */
+        [ctx drawText:"v5.0 OKLCH LIVE SEED THEME" x:(dx + 20.0f) y:314.0f align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:YES];
+        if ([_ui toggle:"OKLCH Live Seed" id:"drw_oklch" rect:simd_make_float4(dx + 20.0f, 328.0f, 250.0f, 26.0f) value:&_useOklchSeed]) {
+            [self syncActiveTheme];
         }
-        if ([_ui button:"Close Settings Drawer" rect:simd_make_float4(dx + 20.0f, 364.0f, 250.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
+        if ([_ui slider:"OKLCH Hue" id:"drw_ok_hue" rect:simd_make_float4(dx + 20.0f, 362.0f, 250.0f, 34.0f)
+                  value:&_oklchHue min:0.0f max:360.0f format:"%.0f°"]) {
+            _useOklchSeed = YES;
+            [self syncActiveTheme];
+        }
+        if ([_ui slider:"OKLCH Chroma" id:"drw_ok_chr" rect:simd_make_float4(dx + 20.0f, 404.0f, 250.0f, 34.0f)
+                  value:&_oklchChroma min:0.04f max:0.24f format:"%.2f"]) {
+            _useOklchSeed = YES;
+            [self syncActiveTheme];
+        }
+        /* Mini 11-step OKLCH Tonal Ramp Bar */
+        MfColor4 drwRamp[11];
+        mf_oklch_tonal_ramp(_oklchHue, _oklchChroma, drwRamp);
+        float dSwW = 250.0f / 11.0f;
+        for (int i = 0; i < 11; i++) {
+            [ctx drawRoundedRect:simd_make_float4(dx + 20.0f + (float)i * dSwW, 446.0f, dSwW - 2.0f, 16.0f)
+                            fill:mf_c4_to_simd(drwRamp[i]) border:_ui.theme.border
+                          radius:3.0f borderWidth:0.6f clip:mf_no_clip() overlay:YES];
+        }
+        char drwCon[64];
+        snprintf(drwCon, sizeof(drwCon), "WCAG %.1f:1 · APCA Lc %+.1f", contrast, apcaLc);
+        [ctx drawText:drwCon x:(dx + 20.0f) y:476.0f align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
+
+        if ([_ui button:"Trigger Studio Toast" rect:simd_make_float4(dx + 20.0f, 498.0f, 250.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
+            char toastMsg[64];
+            snprintf(toastMsg, sizeof(toastMsg), "MetalForge Studio v%s 120Hz Active", mf_version_string());
+            [_ui pushToast:toastMsg accentHex:0x10B981 duration:2.4f];
+        }
+        if ([_ui button:"Close Settings Drawer" rect:simd_make_float4(dx + 20.0f, 540.0f, 250.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
             _drawerOpen = NO;
         }
         [_ui endDrawer];
@@ -3728,27 +4126,31 @@ static const MfCommandItem kStudioCommands[25] = {
 
     /* Spring Modal Dialog */
     simd_float4 mr;
-    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(556.0f, 252.0f)
-                  title:"About MetalForge Studio v4.0" outRect:&mr]) {
-        [ctx drawText:"Any-Style, SVGs, Graphs, Pro Audio & Zero-Leak Safety"
+    char modalTitle[64];
+    snprintf(modalTitle, sizeof(modalTitle), "About MetalForge Studio v%s", mf_version_string());
+    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(576.0f, 272.0f)
+                  title:modalTitle outRect:&mr]) {
+        [ctx drawText:"OKLCH Color System, XPBD/BVH Physics, ARM64 ASM & Zero-Leak Safety"
                     x:(mr.x + 20.0f) y:(mr.y + 62.0f) align:MF_ALIGN_LEFT font:MF_FONT_SANS size:12.5f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 6-Preset Any-Style Engine + Live Zero-Leak Safety Auditor"
-                    x:(mr.x + 20.0f) y:(mr.y + 88.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• v5.0 OKLCH Engine: GPU Wheel (Mode 15) · 11-Step Ramp · WCAG/APCA"
+                    x:(mr.x + 20.0f) y:(mr.y + 88.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 100k LTTB Charts · OHLC · Donut · Draggable Node-Graph · SVGs"
-                    x:(mr.x + 20.0f) y:(mr.y + 110.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• v5.0 Geometry/Physics: XPBD Elastic Chain · 2D BVH · Convex Hull"
+                    x:(mr.x + 20.0f) y:(mr.y + 110.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 64-Band FFT · Karplus/FM/Supersaw/WAV · 4-Bus Mixer & FX"
-                    x:(mr.x + 20.0f) y:(mr.y + 132.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• v5.0 Performance: ARM64 NEON ASM · O(N) Radix Sort · SmallBlockPool"
+                    x:(mr.x + 20.0f) y:(mr.y + 132.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 120Hz GPU CodeEditor · Dual-Kawase Blur · 2048px Glyph Atlas"
-                    x:(mr.x + 20.0f) y:(mr.y + 154.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
+        [ctx drawText:"• Any-Style · 100k LTTB · OHLC · Node-Graph · Pro Audio · GPU Canvas"
+                    x:(mr.x + 20.0f) y:(mr.y + 154.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        char gpuLine[96];
-        snprintf(gpuLine, sizeof(gpuLine), "• Active GPU: %s", ctx.device.name ? [ctx.device.name UTF8String] : "Apple GPU");
-        [ctx drawTextClipped:gpuLine x:(mr.x + 20.0f) y:(mr.y + 178.0f) maxWidth:(mr.z - 40.0f)
-                        font:MF_FONT_MONO size:10.5f bold:NO color:_ui.theme.accent alpha:1.0f overlay:YES];
+        char verLine[112];
+        snprintf(verLine, sizeof(verLine), "• Library: v%s (ABI %u) · GPU: %s",
+                 mf_version_string(), mf_abi_version(),
+                 ctx.device.name ? [ctx.device.name UTF8String] : "Apple GPU");
+        [ctx drawTextClipped:verLine x:(mr.x + 20.0f) y:(mr.y + 182.0f) maxWidth:(mr.z - 40.0f)
+                        font:MF_FONT_MONO size:10.2f bold:YES color:_ui.theme.accent alpha:1.0f overlay:YES];
         if ([_ui button:"Close Modal" rect:simd_make_float4(mr.x + mr.z - 124.0f, mr.y + mr.w - 46.0f, 104.0f, 30.0f)
                 variant:MF_BTN_PRIMARY]) {
             _modalOpen = NO;
@@ -3762,7 +4164,7 @@ static const MfCommandItem kStudioCommands[25] = {
                             open:&_paletteOpen
                            state:&_paletteState
                            items:kStudioCommands
-                           count:25
+                           count:27
                 outExecutedIndex:&execCmd]) {
         [_ui endCommandPalette];
     }
@@ -3791,23 +4193,60 @@ static const MfCommandItem kStudioCommands[25] = {
 /* =========================================================================
  * Input & AppKit Delegate Routing (Coalesced Force Touch Pressure + Scroll)
  * ========================================================================= */
+- (void)handleInteractiveDownAt:(NSPoint)pt {
+    if (_drawerOpen || _modalOpen || _paletteOpen) return;
+    if (_tab == 1 && _oklchWheelRect.w > 8.0f && _oklchWheelRect.h > 8.0f) {
+        float cx = _oklchWheelRect.x + _oklchWheelRect.w * 0.5f;
+        float cy = _oklchWheelRect.y + _oklchWheelRect.h * 0.5f;
+        float r = fminf(_oklchWheelRect.w, _oklchWheelRect.h) * 0.5f;
+        float dx = (float)pt.x - cx, dy = (float)pt.y - cy;
+        if (dx * dx + dy * dy <= r * r) {
+            _draggingOklchWheel = YES;
+            [self updateOklchWheelFromPoint:pt];
+            [self.gfx wake];
+        }
+    } else if (_tab == 0 && _xpbdStageRect.w > 10.0f && _xpbdStageRect.h > 10.0f) {
+        if (pt.x >= _xpbdStageRect.x && pt.x <= _xpbdStageRect.x + _xpbdStageRect.w &&
+            pt.y >= _xpbdStageRect.y && pt.y <= _xpbdStageRect.y + _xpbdStageRect.h) {
+            float lx = ((float)pt.x - _xpbdStageRect.x) / _xpbdStageRect.w * STUDIO_XPBD_STAGE_W;
+            float ly = ((float)pt.y - _xpbdStageRect.y) / _xpbdStageRect.h * STUDIO_XPBD_STAGE_H;
+            studio_xpbd_impulse_at(&_xpbdLab, lx, ly);
+            [self.gfx wake];
+        }
+    }
+}
+
 - (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt {
     float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
     [_ui onMouseDownAt:pt pressure:p];
+    [self handleInteractiveDownAt:pt];
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt pressure:(float)pressure {
     (void)ctx;
     [_ui onMouseDownAt:pt pressure:pressure];
+    [self handleInteractiveDownAt:pt];
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt {
     float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
     [_ui onMouseDraggedAt:pt pressure:p];
+    if (_draggingOklchWheel) {
+        [self updateOklchWheelFromPoint:pt];
+        [self.gfx wake];
+    }
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt pressure:(float)pressure {
     (void)ctx;
     [_ui onMouseDraggedAt:pt pressure:pressure];
+    if (_draggingOklchWheel) {
+        [self updateOklchWheelFromPoint:pt];
+        [self.gfx wake];
+    }
 }
-- (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt      { (void)ctx; [_ui onMouseUpAt:pt]; }
+- (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt {
+    (void)ctx;
+    _draggingOklchWheel = NO;
+    [_ui onMouseUpAt:pt];
+}
 - (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt   { (void)ctx; [_ui onMouseMovedAt:pt]; }
 
 - (void)metalContext:(MFMetalContext *)ctx scrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt {
@@ -3864,7 +4303,7 @@ static const MfCommandItem kStudioCommands[25] = {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"MetalForge Studio v4.0 — Any-Style, SVGs, Graphs & Pro Audio";
+    self.window.title = [NSString stringWithFormat:@"MetalForge Studio v%s — OKLCH, XPBD/BVH, ARM64 ASM & Any-Style", mf_version_string()];
     self.window.minSize = NSMakeSize(1160, 720);
     [self.window center];
 
@@ -3907,11 +4346,13 @@ static const MfCommandItem kStudioCommands[25] = {
     self.ui = [[MFUICtx alloc] initWithMetalContext:self.gfx];
     self.view.uiCtx = self.ui;
 
-    /* 1. Motion & Physics (Light) with active particles, ripples, springs & toast */
-    _tab = 0; _dark = NO; _accentIdx = 0; _stylePresetIdx = 0; _perfHudOpen = NO; _paletteOpen = NO;
-    mf_particles_confetti(&_particles, 1020.0f, 610.0f, 56);
-    mf_ripples_spawn(&_ripples, 1020.0f, 610.0f, 82.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
-    [_ui pushToast:"MetalForge Studio v4.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
+    /* 1. Motion & Physics (Light) with XPBD/BVH/Hull, active particles, ripples, springs & toast */
+    _tab = 0; _dark = NO; _accentIdx = 0; _stylePresetIdx = 0; _useOklchSeed = NO; _perfHudOpen = NO; _paletteOpen = NO;
+    studio_xpbd_reset(&_xpbdLab, true);
+    studio_xpbd_impulse_chain(&_xpbdLab, -260.0f, -55.0f);
+    mf_particles_confetti(&_particles, 1135.0f, 595.0f, 56);
+    mf_ripples_spawn(&_ripples, 1135.0f, 595.0f, 76.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
+    [_ui pushToast:"MetalForge Studio v5.0.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
     for (int i = 0; i < 16; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:(double)i * 0.016];
     BOOL ok1 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"01_motion_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:0.35];
@@ -3919,9 +4360,10 @@ static const MfCommandItem kStudioCommands[25] = {
     /* Let shot 1 toast auto-dismiss cleanly before shot 2 */
     for (int i = 0; i < 32; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:0.4 + (double)i * 0.016];
 
-    /* 2. GPU Materials & Shaders (Dark) — 13 SDF Modes + Live MFMetalStats */
-    _tab = 1; _dark = YES; _accentIdx = 2; _stylePresetIdx = 0;
-    mf_particles_burst(&_gpuParticles, 510.0f, 650.0f, 40, 35.0f, 130.0f, 4.5f, 1.0f, 30.0f, 0.54f, 0.36f, 0.96f);
+    /* 2. GPU Materials & Shaders (Dark) — 13 SDF Modes + OKLCH Wheel/Ramp + Live MFMetalStats */
+    _tab = 1; _dark = YES; _accentIdx = 2; _stylePresetIdx = 0; _useOklchSeed = NO;
+    _oklchHue = 278.0f; _oklchChroma = 0.19f; _oklchWheelStyle = 0;
+    mf_particles_burst(&_gpuParticles, 1068.0f, 742.0f, 36, 26.0f, 95.0f, 3.8f, 1.0f, 24.0f, 0.54f, 0.36f, 0.96f);
     for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:1.0 + (double)i * 0.016];
     BOOL ok2 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"02_gpu_dark.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:1.25];
@@ -4006,7 +4448,7 @@ static const MfCommandItem kStudioCommands[25] = {
 
     /* 12. v4.0 Native GPU Drawing Canvas Studio in Tactile Hardware Preset — 9 Tools, 8 Layers, 1-Draw-Call Mesh */
     _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
-    _tab = 7; _stylePresetIdx = (int)MF_STYLE_TACTILE_HARDWARE + 1;
+    _tab = 7; _stylePresetIdx = (int)MF_STYLE_TACTILE_HARDWARE + 1; _useOklchSeed = NO;
     _canvasShowGrid = YES;
     _canvasBrush.tool = MF_CANVAS_TOOL_PEN;
     [self applyCanvasColorIndex:0];
@@ -4021,10 +4463,20 @@ static const MfCommandItem kStudioCommands[25] = {
     BOOL ok12 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"12_v4_canvas_studio.png"]
                                         width:W height:H dt:(1.0f / 60.0f) time:7.55];
 
+    /* 13. v5.0 Live OKLCH Seed Theme Showcase — GPU Mode 15 Wheel, 11-Step Ramp, WCAG/APCA, Aurora & Safety Badge */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 1; _dark = YES; _stylePresetIdx = 0;
+    _useOklchSeed = YES; _oklchHue = 166.0f; _oklchChroma = 0.18f; _oklchWheelStyle = 0;
+    _shaderPhase = 1.28f;
+    mf_particles_burst(&_gpuParticles, 1068.0f, 742.0f, 34, 26.0f, 95.0f, 3.8f, 1.0f, 24.0f, 0.14f, 0.88f, 0.72f);
+    for (int i = 0; i < 14; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:7.8 + (double)i * 0.016];
+    BOOL ok13 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"13_v5_oklch_xpbd.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:8.15];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d oklch_v5=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13) ? 0 : 1;
 }
 
 @end
