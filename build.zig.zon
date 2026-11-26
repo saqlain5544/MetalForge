@@ -1,0 +1,16 @@
+.{
+    .name = .metalforge,
+    .version = "1.0.0",
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "examples",
+        "docs",
+        "README.md",
+        "LICENSE",
+    },
+    .fingerprint = 0x9eac8576074b9968,
+}

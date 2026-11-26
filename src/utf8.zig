@@ -1,0 +1,288 @@
+const std = @import("std");
+
+pub const ScriptInfo = extern struct {
+    has_arabic: bool = false,
+    has_rtl: bool = false,
+    rtl_dominant: bool = false,
+    has_combining_marks: bool = false,
+    has_emoji: bool = false,
+    codepoint_count: u32 = 0,
+    cluster_count: u32 = 0,
+};
+
+pub fn isArabic(cp: u32) bool {
+    return (cp >= 0x0600 and cp <= 0x06FF) or
+        (cp >= 0x0750 and cp <= 0x077F) or
+        (cp >= 0x08A0 and cp <= 0x08FF) or
+        (cp >= 0xFB50 and cp <= 0xFDFF) or
+        (cp >= 0xFE70 and cp <= 0xFEFF);
+}
+
+pub fn isArabicMark(cp: u32) bool {
+    return (cp >= 0x0610 and cp <= 0x061A) or
+        (cp >= 0x064B and cp <= 0x065F) or
+        cp == 0x0670 or
+        (cp >= 0x06D6 and cp <= 0x06ED);
+}
+
+pub fn isRtl(cp: u32) bool {
+    return isArabic(cp) or
+        (cp >= 0x0590 and cp <= 0x05FF) or // Hebrew
+        (cp >= 0x0700 and cp <= 0x074F) or // Syriac
+        (cp >= 0x0780 and cp <= 0x07BF); // Thaana
+}
+
+pub fn isCombining(cp: u32) bool {
+    return isArabicMark(cp) or
+        (cp >= 0x0300 and cp <= 0x036F) or // Combining Diacritical Marks
+        (cp >= 0x0591 and cp <= 0x05BD) or // Hebrew points
+        (cp >= 0xFE00 and cp <= 0xFE0F) or // Variation Selectors
+        (cp >= 0x1F3FB and cp <= 0x1F3FF) or // Emoji skin tone modifiers
+        cp == 0x200D; // Zero-Width Joiner
+}
+
+pub fn isEmoji(cp: u32) bool {
+    return (cp >= 0x1F300 and cp <= 0x1FAFF) or
+        (cp >= 0x2600 and cp <= 0x27BF);
+}
+
+fn isLtrStrong(cp: u32) bool {
+    return (cp >= 'A' and cp <= 'Z') or
+        (cp >= 'a' and cp <= 'z') or
+        (cp >= 0x00C0 and cp <= 0x024F) or
+        (cp >= 0x0370 and cp <= 0x052F);
+}
+
+/// Resilient single-codepoint UTF-8 decoder (never panics on invalid bytes).
+pub const Decoded = struct { cp: u32, len: usize };
+
+pub fn decodeOne(bytes: []const u8) Decoded {
+    if (bytes.len == 0) return .{ .cp = 0, .len = 0 };
+    const seq_len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return .{ .cp = 0xFFFD, .len = 1 };
+    if (seq_len > bytes.len) return .{ .cp = 0xFFFD, .len = 1 };
+    const cp = std.unicode.utf8Decode(bytes[0..seq_len]) catch return .{ .cp = 0xFFFD, .len = 1 };
+    return .{ .cp = @as(u32, cp), .len = seq_len };
+}
+
+pub fn analyze(bytes: []const u8) ScriptInfo {
+    var info = ScriptInfo{};
+    var rtl_strong: u32 = 0;
+    var ltr_strong: u32 = 0;
+    var i: usize = 0;
+    var prev_zwj = false;
+
+    while (i < bytes.len) {
+        const d = decodeOne(bytes[i..]);
+        if (d.len == 0) break;
+        i += d.len;
+        info.codepoint_count += 1;
+
+        if (isArabic(d.cp)) info.has_arabic = true;
+        if (isRtl(d.cp)) {
+            info.has_rtl = true;
+            if (!isArabicMark(d.cp)) rtl_strong += 1;
+        } else if (isLtrStrong(d.cp)) {
+            ltr_strong += 1;
+        }
+        if (isCombining(d.cp)) info.has_combining_marks = true;
+        if (isEmoji(d.cp)) info.has_emoji = true;
+
+        const is_ext = isCombining(d.cp) or prev_zwj;
+        if (!is_ext or info.cluster_count == 0) {
+            info.cluster_count += 1;
+        }
+        prev_zwj = (d.cp == 0x200D);
+    }
+    info.rtl_dominant = rtl_strong > 0 and rtl_strong >= ltr_strong;
+    return info;
+}
+
+/// Returns start byte index of the grapheme/Harakat cluster immediately before `byte_index`.
+pub fn prevCluster(bytes: []const u8, byte_index: usize) usize {
+    const limit = @min(byte_index, bytes.len);
+    if (limit == 0) return 0;
+
+    var last_start: usize = 0;
+    var cur_start: usize = 0;
+    var i: usize = 0;
+    var prev_zwj = false;
+
+    while (i < limit) {
+        const d = decodeOne(bytes[i..limit]);
+        if (d.len == 0) break;
+        const is_ext = (i > 0) and (isCombining(d.cp) or prev_zwj);
+        if (!is_ext) {
+            last_start = cur_start;
+            cur_start = i;
+        }
+        prev_zwj = (d.cp == 0x200D);
+        i += d.len;
+    }
+    return if (cur_start < limit) cur_start else last_start;
+}
+
+/// Returns end byte index of the grapheme/Harakat cluster starting at `byte_index`.
+pub fn nextCluster(bytes: []const u8, byte_index: usize) usize {
+    if (byte_index >= bytes.len) return bytes.len;
+    var i = byte_index;
+    const first = decodeOne(bytes[i..]);
+    if (first.len == 0) return bytes.len;
+    i += first.len;
+    var prev_zwj = (first.cp == 0x200D);
+
+    while (i < bytes.len) {
+        const d = decodeOne(bytes[i..]);
+        if (d.len == 0) break;
+        if (!isCombining(d.cp) and !prev_zwj) break;
+        prev_zwj = (d.cp == 0x200D);
+        i += d.len;
+    }
+    return i;
+}
+
+pub fn truncateClusters(bytes: []const u8, max_clusters: usize, out: []u8) usize {
+    if (out.len == 0) return 0;
+    const ellipsis = "\xE2\x80\xA6"; // U+2026 '…'
+    var i: usize = 0;
+    var clusters: usize = 0;
+
+    while (i < bytes.len and clusters < max_clusters) {
+        const next = nextCluster(bytes, i);
+        if (next == i) break;
+        clusters += 1;
+        i = next;
+    }
+
+    if (i >= bytes.len) {
+        const n = @min(bytes.len, out.len - 1);
+        @memcpy(out[0..n], bytes[0..n]);
+        out[n] = 0;
+        return n;
+    }
+
+    const avail = if (out.len > ellipsis.len + 1) out.len - ellipsis.len - 1 else 0;
+    var cut = @min(i, avail);
+    // Ensure cut lies on a cluster boundary
+    if (cut < i) {
+        var walk: usize = 0;
+        while (walk < cut) {
+            const nxt = nextCluster(bytes, walk);
+            if (nxt > cut) break;
+            walk = nxt;
+        }
+        cut = walk;
+    }
+    @memcpy(out[0..cut], bytes[0..cut]);
+    if (cut + ellipsis.len < out.len) {
+        @memcpy(out[cut .. cut + ellipsis.len], ellipsis);
+        out[cut + ellipsis.len] = 0;
+        return cut + ellipsis.len;
+    }
+    out[cut] = 0;
+    return cut;
+}
+
+pub fn bidiIsolate(bytes: []const u8, out: []u8) usize {
+    if (out.len == 0) return 0;
+    const fsi = "\xE2\x81\xA8"; // U+2068 First-Strong Isolate
+    const pdi = "\xE2\x81\xA9"; // U+2069 Pop Directional Isolate
+    if (out.len < fsi.len + pdi.len + 1) {
+        out[0] = 0;
+        return 0;
+    }
+    const max_body = out.len - fsi.len - pdi.len - 1;
+    const body_len = @min(bytes.len, max_body);
+    @memcpy(out[0..fsi.len], fsi);
+    @memcpy(out[fsi.len .. fsi.len + body_len], bytes[0..body_len]);
+    @memcpy(out[fsi.len + body_len .. fsi.len + body_len + pdi.len], pdi);
+    const total = fsi.len + body_len + pdi.len;
+    out[total] = 0;
+    return total;
+}
+
+// =========================================================================
+// C-ABI Exports (mf_utf8.h)
+// =========================================================================
+export fn mf_cp_is_arabic(cp: u32) bool {
+    return isArabic(cp);
+}
+export fn mf_cp_is_arabic_mark(cp: u32) bool {
+    return isArabicMark(cp);
+}
+export fn mf_cp_is_rtl(cp: u32) bool {
+    return isRtl(cp);
+}
+export fn mf_cp_is_combining(cp: u32) bool {
+    return isCombining(cp);
+}
+export fn mf_cp_is_emoji(cp: u32) bool {
+    return isEmoji(cp);
+}
+
+export fn mf_utf8_analyze(utf8: ?[*:0]const u8, byte_len: usize) ScriptInfo {
+    const ptr = utf8 orelse return .{};
+    const len = if (byte_len > 0) byte_len else std.mem.len(ptr);
+    return analyze(ptr[0..len]);
+}
+
+export fn mf_utf8_prev_cluster(utf8: ?[*]const u8, byte_len: usize, byte_index: usize) usize {
+    const ptr = utf8 orelse return 0;
+    return prevCluster(ptr[0..byte_len], byte_index);
+}
+
+export fn mf_utf8_next_cluster(utf8: ?[*]const u8, byte_len: usize, byte_index: usize) usize {
+    const ptr = utf8 orelse return 0;
+    return nextCluster(ptr[0..byte_len], byte_index);
+}
+
+export fn mf_utf8_truncate_clusters(utf8: ?[*:0]const u8, max_clusters: usize, out: ?[*]u8, out_cap: usize) usize {
+    const src = utf8 orelse return 0;
+    const dst = out orelse return 0;
+    if (out_cap == 0) return 0;
+    return truncateClusters(std.mem.span(src), max_clusters, dst[0..out_cap]);
+}
+
+export fn mf_utf8_bidi_isolate(utf8: ?[*:0]const u8, out: ?[*]u8, out_cap: usize) usize {
+    const src = utf8 orelse return 0;
+    const dst = out orelse return 0;
+    if (out_cap == 0) return 0;
+    return bidiIsolate(std.mem.span(src), dst[0..out_cap]);
+}
+
+// =========================================================================
+// Zig Native Tests
+// =========================================================================
+test "Arabic Harakat script detection and cluster boundaries" {
+    // "بِالْعَمَلِ" (ba+kasra, alif, lam+sukun, ayn+fatha, mim+fatha, lam+kasra) = 10 codepoints, 6 clusters
+    const vocalized = "بِالْعَمَلِ";
+    const info = analyze(vocalized);
+    try std.testing.expect(info.has_arabic);
+    try std.testing.expect(info.has_rtl);
+    try std.testing.expect(info.rtl_dominant);
+    try std.testing.expect(info.has_combining_marks);
+    try std.testing.expectEqual(@as(u32, 11), info.codepoint_count);
+    try std.testing.expectEqual(@as(u32, 6), info.cluster_count);
+
+    // Stepping back one cluster from end removes lam+kasra together (4 bytes), never leaving orphaned kasra
+    const prev = prevCluster(vocalized, vocalized.len);
+    try std.testing.expectEqualStrings("بِالْعَمَ", vocalized[0..prev]);
+
+    // Cluster-safe truncation keeps whole Arabic letter+diacritic clusters
+    var buf: [64]u8 = undefined;
+    const n = truncateClusters(vocalized, 3, &buf);
+    try std.testing.expectEqualStrings("بِالْ…", buf[0..n]);
+}
+
+test "Mixed Latin + Arabic + Emoji + BiDi isolation" {
+    const mixed = "19. إتقان النصوص المشكّلة 🚀";
+    const info = analyze(mixed);
+    try std.testing.expect(info.has_arabic);
+    try std.testing.expect(info.has_emoji);
+    try std.testing.expect(info.has_combining_marks);
+    try std.testing.expect(info.rtl_dominant);
+
+    var iso: [128]u8 = undefined;
+    const n = bidiIsolate("صف الارتكاز", &iso);
+    try std.testing.expect(std.mem.startsWith(u8, iso[0..n], "\xE2\x81\xA8"));
+    try std.testing.expect(std.mem.endsWith(u8, iso[0..n], "\xE2\x81\xA9"));
+}
