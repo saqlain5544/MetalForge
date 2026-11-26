@@ -51,7 +51,7 @@ typedef struct {
 
 typedef struct {
     MfQuadUniforms q;
-    __unsafe_unretained id<MTLTexture> tex;
+    __strong id<MTLTexture> tex;
 } MfQueuedQuad;
 
 typedef struct {
@@ -69,6 +69,15 @@ typedef struct {
 #define MF_MAX_OV_QUADS   512
 #define MF_MAX_PART_GPU   512
 #define MF_TEXT_CACHE_CAP 384
+#define MF_MAX_INFLIGHT     3
+
+static inline NSUInteger mf_align256(NSUInteger n) {
+    return (n + 255u) & ~(NSUInteger)255u;
+}
+
+static inline float mf_clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
 
 @interface MFMetalContext ()
 - (void)_handleMouseDown:(NSEvent *)e;
@@ -130,6 +139,10 @@ typedef struct {
     id<MTLRenderPipelineState> _quadPipe;
     id<MTLRenderPipelineState> _linePipe;
     id<MTLRenderPipelineState> _particlePipe;
+    id<MTLBuffer>              _instBuf[MF_MAX_INFLIGHT];
+    dispatch_semaphore_t       _inFlightSem;
+    NSUInteger                 _bufSlot;
+    NSUInteger                 _instBufSize;
 
     MfSdfInstance      _sdf[MF_MAX_SDF];         int _sdfN;
     MfSdfInstance      _ovSdf[MF_MAX_OV_SDF];    int _ovSdfN;
@@ -184,12 +197,32 @@ typedef struct {
         _needsDraw = YES;
         mf_frame_arena_init(&_frameArena, 2 * 1024 * 1024); /* 2MB double-buffered ping-pong GPU/text scratch */
 
+        _inFlightSem = dispatch_semaphore_create(MF_MAX_INFLIGHT);
+        _bufSlot = 0;
+        _instBufSize = mf_align256((NSUInteger)MF_MAX_SDF * sizeof(MfSdfInstance)) +
+                       mf_align256((NSUInteger)MF_MAX_OV_SDF * sizeof(MfSdfInstance)) +
+                       mf_align256((NSUInteger)MF_MAX_LINES * sizeof(MfLineInstance)) +
+                       mf_align256((NSUInteger)MF_MAX_OV_LINES * sizeof(MfLineInstance)) +
+                       mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance)) +
+                       mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance));
+        for (int i = 0; i < MF_MAX_INFLIGHT; i++) {
+            _instBuf[i] = [_device newBufferWithLength:_instBufSize options:MTLResourceStorageModeShared];
+        }
+
         [self buildPipelines];
     }
     return self;
 }
 
 - (void)dealloc {
+    if (_inFlightSem) {
+        for (int i = 0; i < MF_MAX_INFLIGHT; i++) {
+            dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+        }
+        for (int i = 0; i < MF_MAX_INFLIGHT; i++) {
+            dispatch_semaphore_signal(_inFlightSem);
+        }
+    }
     mf_frame_arena_destroy(&_frameArena);
 }
 
@@ -352,10 +385,12 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
                                size:(float)sz bold:(BOOL)bold color:(simd_float4)col {
     if (!utf8 || !*utf8) return NULL;
     size_t len = strlen(utf8);
-    uint32_t qsz = (uint32_t)lroundf(sz * 4.0f);
-    uint32_t qc = ((uint32_t)(col.x * 255.0f) << 24) | ((uint32_t)(col.y * 255.0f) << 16) |
-                  ((uint32_t)(col.z * 255.0f) << 8)  | (uint32_t)(col.w * 255.0f);
-    uint32_t qsc = (uint32_t)lroundf(_scale * 2.0f);
+    uint32_t qsz = (uint32_t)lroundf(fmaxf(1.0f, sz) * 4.0f);
+    uint32_t qc = ((uint32_t)lroundf(mf_clamp01(col.x) * 255.0f) << 24) |
+                  ((uint32_t)lroundf(mf_clamp01(col.y) * 255.0f) << 16) |
+                  ((uint32_t)lroundf(mf_clamp01(col.z) * 255.0f) << 8)  |
+                  (uint32_t)lroundf(mf_clamp01(col.w) * 255.0f);
+    uint32_t qsc = (uint32_t)lroundf(fmaxf(1.0f, _scale) * 2.0f);
     uint64_t h = mf_fnv1a(utf8, len, 14695981039346656037ULL);
     h = mf_fnv1a(&fk, sizeof(fk), h);
     h = mf_fnv1a(&qsz, sizeof(qsz), h);
@@ -364,15 +399,21 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     h = mf_fnv1a(&qsc, sizeof(qsc), h);
 
     int lru = 0;
+    int empty = -1;
     uint64_t oldest = UINT64_MAX;
     for (int i = 0; i < MF_TEXT_CACHE_CAP; i++) {
         if (_textCache[i].tex && _textCache[i].key == h) {
             _textCache[i].last_frame = _frameId;
             return &_textCache[i];
         }
-        if (!_textCache[i].tex) { lru = i; oldest = 0; break; }
-        if (_textCache[i].last_frame < oldest) { oldest = _textCache[i].last_frame; lru = i; }
+        if (!_textCache[i].tex) {
+            if (empty < 0) empty = i;
+        } else if (_textCache[i].last_frame < oldest) {
+            oldest = _textCache[i].last_frame;
+            lru = i;
+        }
     }
+    int slot = (empty >= 0) ? empty : lru;
 
     NSString *ns = [NSString stringWithUTF8String:utf8];
     if (!ns) return NULL;
@@ -400,8 +441,8 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     float ptH = fmaxf(4.0f, ceilf((float)(maxAsc + maxDesc + lead)) + padY * 2.0f);
     int pxW = (int)ceilf(ptW * _scale);
     int pxH = (int)ceilf(ptH * _scale);
-    if (pxW > 4096) pxW = 4096;
-    if (pxH > 512)  pxH = 512;
+    if (pxW > 4096) { pxW = 4096; ptW = (float)pxW / _scale; }
+    if (pxH > 512)  { pxH = 512;  ptH = (float)pxH / _scale; }
 
     size_t bpr = (size_t)pxW * 4;
     size_t bytesNeeded = (size_t)pxH * bpr;
@@ -419,6 +460,13 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
                                             (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
+    if (!cg) {
+        CGColorSpaceRelease(cs);
+        CFRelease(line);
+        if (heapFallback) free(buf);
+        else mf_frame_arena_rewind(&_frameArena, arenaMark);
+        return NULL;
+    }
     CGContextScaleCTM(cg, _scale, _scale);
     CGContextSetShouldSmoothFonts(cg, true);
     CGContextSetAllowsFontSmoothing(cg, true);
@@ -434,12 +482,15 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
                                                                               mipmapped:NO];
     td.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> tex = [_device newTextureWithDescriptor:td];
-    [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH)
-           mipmapLevel:0 withBytes:buf bytesPerRow:bpr];
+    if (tex) {
+        [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH)
+               mipmapLevel:0 withBytes:buf bytesPerRow:bpr];
+    }
     if (heapFallback) free(buf);
     else mf_frame_arena_rewind(&_frameArena, arenaMark);
+    if (!tex) return NULL;
 
-    MfTextCacheEntry *e = &_textCache[lru];
+    MfTextCacheEntry *e = &_textCache[slot];
     e->key = h;
     e->last_frame = _frameId;
     e->pt_w = ptW;
@@ -577,12 +628,19 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 - (void)drawTextClipped:(const char *)utf8 x:(float)x y:(float)y maxWidth:(float)maxW
                    font:(MfFontKind)fk size:(float)sz bold:(BOOL)bold color:(simd_float4)color
                   alpha:(float)alpha overlay:(BOOL)ov {
-    if (!utf8 || !*utf8) return;
+    if (!utf8 || !*utf8 || maxW <= 0.0f) return;
     char buf[264];
-    snprintf(buf, sizeof(buf), "%s", utf8);
+    size_t srcLen = strlen(utf8);
+    size_t copyLen = srcLen < (sizeof(buf) - 1) ? srcLen : (sizeof(buf) - 1);
+    if (copyLen < srcLen) {
+        /* Back up to a valid UTF-8 codepoint boundary */
+        while (copyLen > 0 && ((unsigned char)utf8[copyLen] & 0xC0) == 0x80) copyLen--;
+    }
+    memcpy(buf, utf8, copyLen);
+    buf[copyLen] = '\0';
     if ([self measureTextWidth:buf font:fk size:sz bold:bold] > maxW) {
-        size_t len = strlen(buf);
-        while (len > 1) {
+        size_t len = copyLen;
+        while (len > 0) {
             len = mf_utf8_prev_cluster(buf, len, len);
             buf[len] = '\0';
             char tmp[268];
@@ -596,37 +654,66 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     [self drawText:buf x:x y:y align:MF_ALIGN_LEFT font:fk size:sz bold:bold color:color alpha:alpha clip:mf_no_clip() overlay:ov];
 }
 
+- (void)clearQueuedQuads {
+    for (int i = 0; i < _quadN; i++) _quads[i].tex = nil;
+    for (int i = 0; i < _ovQuadN; i++) _ovQuads[i].tex = nil;
+    _quadN = _ovQuadN = 0;
+}
+
 /* =========================================================================
  * Render Pass Encoding (Base Layer -> Overlay Layer)
+ * Uses triple-buffered shared MTLBuffer for instances (avoids Metal's 4KB setVertexBytes limit)
  * ========================================================================= */
 - (void)encodeLayerWithEnc:(id<MTLRenderCommandEncoder>)enc
                   uniforms:(const MfFrameUniforms *)fu
+                   instBuf:(id<MTLBuffer>)instBuf
+                 bufOffset:(NSUInteger *)bufOffset
                        sdf:(const MfSdfInstance *)sdf sdfN:(int)sdfN
                      lines:(const MfLineInstance *)lines lineN:(int)lineN
                      parts:(const MfParticleInstance *)parts partN:(int)partN
                      quads:(const MfQueuedQuad *)quads quadN:(int)quadN {
-    if (sdfN > 0 && _sdfPipe) {
-        [enc setRenderPipelineState:_sdfPipe];
-        [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-        [enc setVertexBytes:sdf length:(NSUInteger)sdfN * sizeof(MfSdfInstance) atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)sdfN];
+    uint8_t *dst = (uint8_t *)instBuf.contents;
+    if (sdfN > 0 && _sdfPipe && dst) {
+        NSUInteger bytes = (NSUInteger)sdfN * sizeof(MfSdfInstance);
+        NSUInteger off = *bufOffset;
+        if (off + bytes <= _instBufSize) {
+            memcpy(dst + off, sdf, bytes);
+            [enc setRenderPipelineState:_sdfPipe];
+            [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+            [enc setVertexBuffer:instBuf offset:off atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)sdfN];
+            *bufOffset = off + mf_align256(bytes);
+        }
     }
-    if (lineN > 0 && _linePipe) {
-        [enc setRenderPipelineState:_linePipe];
-        [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-        [enc setVertexBytes:lines length:(NSUInteger)lineN * sizeof(MfLineInstance) atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)lineN];
+    if (lineN > 0 && _linePipe && dst) {
+        NSUInteger bytes = (NSUInteger)lineN * sizeof(MfLineInstance);
+        NSUInteger off = *bufOffset;
+        if (off + bytes <= _instBufSize) {
+            memcpy(dst + off, lines, bytes);
+            [enc setRenderPipelineState:_linePipe];
+            [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+            [enc setVertexBuffer:instBuf offset:off atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)lineN];
+            *bufOffset = off + mf_align256(bytes);
+        }
     }
-    if (partN > 0 && _particlePipe) {
-        [enc setRenderPipelineState:_particlePipe];
-        [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-        [enc setVertexBytes:parts length:(NSUInteger)partN * sizeof(MfParticleInstance) atIndex:1];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)partN];
+    if (partN > 0 && _particlePipe && dst) {
+        NSUInteger bytes = (NSUInteger)partN * sizeof(MfParticleInstance);
+        NSUInteger off = *bufOffset;
+        if (off + bytes <= _instBufSize) {
+            memcpy(dst + off, parts, bytes);
+            [enc setRenderPipelineState:_particlePipe];
+            [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+            [enc setVertexBuffer:instBuf offset:off atIndex:1];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)partN];
+            *bufOffset = off + mf_align256(bytes);
+        }
     }
     if (quadN > 0 && _quadPipe) {
         [enc setRenderPipelineState:_quadPipe];
         [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
         for (int i = 0; i < quadN; i++) {
+            if (!quads[i].tex) continue;
             [enc setVertexBytes:&quads[i].q length:sizeof(MfQuadUniforms) atIndex:1];
             [enc setFragmentTexture:quads[i].tex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
@@ -654,7 +741,9 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     _frameId++;
     mf_frame_arena_swap(&_frameArena);
 
-    _sdfN = _ovSdfN = _lineN = _ovLineN = _quadN = _ovQuadN = _partN = _ovPartN = 0;
+    [self clearQueuedQuads];
+    _sdfN = _ovSdfN = _lineN = _ovLineN = _partN = _ovPartN = 0;
+    _needsDraw = NO;
 
     double cpuStart = CACurrentMediaTime();
     BOOL keepGoing = NO;
@@ -664,17 +753,32 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
     id<CAMetalDrawable> drawable = view.currentDrawable;
-    if (!rpd || !drawable) return;
+    if (!rpd || !drawable) {
+        [self clearQueuedQuads];
+        return;
+    }
+
+    dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    id<MTLBuffer> instBuf = _instBuf[_bufSlot];
+    _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
+    NSUInteger bufOffset = 0;
 
     rpd.colorAttachments[0].clearColor = MTLClearColorMake(_clearColor.x, _clearColor.y, _clearColor.z, _clearColor.w);
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
 
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(now, 3600.0) };
-    [self encodeLayerWithEnc:enc uniforms:&fu sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
-    [self encodeLayerWithEnc:enc uniforms:&fu sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
 
     [enc endEncoding];
+    [self clearQueuedQuads];
+
+    dispatch_semaphore_t sem = _inFlightSem;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull unused) {
+        (void)unused;
+        dispatch_semaphore_signal(sem);
+    }];
     [cb presentDrawable:drawable];
     [cb commit];
 
@@ -684,18 +788,19 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     if (!keepGoing && !_needsDraw) {
         view.paused = YES; /* 0% GPU/CPU when completely static */
     }
-    _needsDraw = NO;
 }
 
 /* =========================================================================
  * Offscreen Retina PNG Snapshot Helper (Headless Visual Regression Testing)
  * ========================================================================= */
 - (BOOL)renderSnapshotToPng:(NSString *)pngPath width:(int)ptW height:(int)ptH dt:(float)dt time:(double)nowSec {
+    if (!pngPath || ptW <= 0 || ptH <= 0) return NO;
     float savedW = _vpW, savedH = _vpH, savedScale = _scale;
     _vpW = (float)ptW;
     _vpH = (float)ptH;
     _scale = 2.0f;
     _frameId++;
+    mf_frame_arena_swap(&_frameArena);
 
     int pxW = ptW * 2, pxH = ptH * 2;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -707,8 +812,14 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     id<MTLTexture> rt = [_device newTextureWithDescriptor:td];
     if (!rt) { _vpW = savedW; _vpH = savedH; _scale = savedScale; return NO; }
 
-    _sdfN = _ovSdfN = _lineN = _ovLineN = _quadN = _ovQuadN = _partN = _ovPartN = 0;
+    [self clearQueuedQuads];
+    _sdfN = _ovSdfN = _lineN = _ovLineN = _partN = _ovPartN = 0;
     if (_delegate) [_delegate metalContext:self updateAndDrawWithDt:dt time:nowSec];
+
+    dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    id<MTLBuffer> instBuf = _instBuf[_bufSlot];
+    _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
+    NSUInteger bufOffset = 0;
 
     MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
     rpd.colorAttachments[0].texture = rt;
@@ -719,9 +830,16 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(nowSec, 3600.0) };
-    [self encodeLayerWithEnc:enc uniforms:&fu sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
-    [self encodeLayerWithEnc:enc uniforms:&fu sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
     [enc endEncoding];
+    [self clearQueuedQuads];
+
+    dispatch_semaphore_t sem = _inFlightSem;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull unused) {
+        (void)unused;
+        dispatch_semaphore_signal(sem);
+    }];
     [cb commit];
     [cb waitUntilCompleted];
 
@@ -730,15 +848,20 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     if (!raw) { _vpW = savedW; _vpH = savedH; _scale = savedScale; return NO; }
     [rt getBytes:raw bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH) mipmapLevel:0];
 
+    BOOL ok = NO;
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef cg = CGBitmapContextCreate(raw, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
                                             (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
-    CGImageRef img = CGBitmapContextCreateImage(cg);
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
-    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-    BOOL ok = [png writeToFile:pngPath atomically:YES];
-    CGImageRelease(img);
-    CGContextRelease(cg);
+    if (cg) {
+        CGImageRef img = CGBitmapContextCreateImage(cg);
+        if (img) {
+            NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:img];
+            NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (png) ok = [png writeToFile:pngPath atomically:YES];
+            CGImageRelease(img);
+        }
+        CGContextRelease(cg);
+    }
     CGColorSpaceRelease(cs);
     free(raw);
 

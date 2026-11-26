@@ -49,6 +49,7 @@ static const uint32_t kAccents[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
     _springZeta = 0.65f;
     _demoSpring = (MfSpring1D){ 0.2f, 0.0f };
     _demoTarget = 0.8f;
+    memset(&_cardShake, 0, sizeof(_cardShake));
     mf_ripples_init(&_ripples);
     mf_particles_init(&_particles, 2026);
     memset(&_searchInput, 0, sizeof(_searchInput));
@@ -243,7 +244,7 @@ static const uint32_t kAccents[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
 
     /* 5. Slide-Over Drawer (with Live Accessibility Controls!) */
     float dx = [_ui beginDrawer:"main_drawer" open:&_drawerOpen width:280.0f fromRight:NO];
-    if (dx > -280.0f) {
+    if (dx > -9000.0f) {
         [ctx drawText:"MetalForge Drawer" x:(dx + 18.0f) y:28.0f align:MF_ALIGN_LEFT
                  font:MF_FONT_ROUNDED size:15.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
                  clip:mf_no_clip() overlay:YES];
