@@ -219,6 +219,19 @@ void mf_haptic_perform(MfHapticKind kind) {
                                                        performanceTime:NSHapticFeedbackPerformanceTimeNow];
 }
 
+void mf_cursor_set(MfCursorKind kind) {
+    NSCursor *cursor = nil;
+    switch (kind) {
+        case MF_CURSOR_POINTING_HAND: cursor = [NSCursor pointingHandCursor]; break;
+        case MF_CURSOR_IBEAM:         cursor = [NSCursor IBeamCursor]; break;
+        case MF_CURSOR_RESIZE_LR:     cursor = [NSCursor resizeLeftRightCursor]; break;
+        case MF_CURSOR_RESIZE_UD:     cursor = [NSCursor resizeUpDownCursor]; break;
+        case MF_CURSOR_ARROW:
+        default:                      cursor = [NSCursor arrowCursor]; break;
+    }
+    if (cursor) [cursor set];
+}
+
 bool mf_os_is_dark_mode(void) {
     NSAppearance *app = [NSApp effectiveAppearance];
     if (!app) return false;
