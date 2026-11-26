@@ -1,15 +1,20 @@
-# MetalForge v3.0 Architecture
+# MetalForge v4.0 Architecture
 
-MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per-frame-heap Zig 0.17 core** and a **thin, hardware-accelerated macOS Metal / CoreText / CoreAudio / Accessibility presentation layer**.
+MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per-frame-heap Zig 0.17 core** and a **thin, hardware-accelerated macOS Metal / CoreText / CoreAudio / Accessibility presentation layer** designed to be crash-free, leak-proof, and visually style-agnostic.
 
 ```mermaid
 flowchart TD
-    App["macOS App / MetalForge Studio (ObjC / C / Zig)"] --> UI["mf_ui.m (Immediate-Mode UI Kit, CodeEditor, Flexbox, Chord Keymap)"]
+    App["macOS App / MetalForge Studio (ObjC / C / Zig)"] --> UI["mf_ui.m (Any-Style UI Kit, SVG, Charts/FFT/NodeGraph, CodeEditor, Auto-Unwind)"]
     App --> ZigCore["Zig 0.17 Core (src/root.zig)"]
-    UI --> Metal["mf_metal.m (MTKView, Rounded SDF Clip Stack, Dual-Kawase Blur, Triple-Buffered GPU)"]
+    UI --> Metal["mf_metal.m (MTKView, 7 Pipelines, 2D Vector Mesh, Rounded Clip, Dual-Kawase Blur)"]
     UI --> Platform["mf_platform.m (VoiceOver, Clipboard, Haptics, Cursors, Dialogs)"]
     UI --> ZigCore
 
+    ZigCore --> SVG["svg.zig (Zero-Alloc SVG Path/XML, Triangulator, AA Stroke, 32 Icons)"]
+    ZigCore --> Charts["charts.zig (1M-pt LTTB, OHLC, Donut, 1024-pt Real FFT, DAG NodeGraph)"]
+    ZigCore --> Style["style.zig (6 Aesthetic Presets, Oklab Lerp, StyleStack, Atomic SafetyStats)"]
+    ZigCore --> AudioDSP["audio.zig (32-Voice + Pluck/FM/Pad, 4-Bus Mixer, EQ/Reverb/Delay/Comp, SampleBank, Stream)"]
+    ZigCore --> AudioCodec["audio_codec.zig (Zero-Alloc WAV 8/16/24/32/f32 Codec + 4-pt Hermite Resampler)"]
     ZigCore --> Flex["flexbox.zig (Zero-Alloc 2-Pass CSS Flexbox Solver, 2048 Nodes)"]
     ZigCore --> Reactive["reactive.zig (256-Signal DAG + Hierarchical Chord Keymap)"]
     ZigCore --> TextBuf["text_buffer.zig (4 MiB Gap Buffer, NEON Line Index, 5-Lang Syntax Highlighter)"]
@@ -23,17 +28,20 @@ flowchart TD
     ZigCore --> Comp["comptime_kit.zig (Comptime Easing LUT, WCAG, NEON Spring Batch)"]
     ZigCore --> Math["math.zig (Arena, Kalman1D, BetaBinomial, WLS, RingBuf, FNV-1a)"]
     ZigCore --> A11y["a11y.zig (256-Node Accessibility Tree & Focus Nav)"]
-    ZigCore --> AudioDSP["audio.zig (16-Voice MIDI/ADSR/SVF/Delay + Scope Tap)"]
 
     UTF8 --> SIMD
     TextBuf --> UTF8
     TextBuf --> SIMD
+    AudioDSP --> AudioCodec
+    AudioDSP --> AudioMac["mf_audio_mac.c (48kHz CoreAudio AudioUnit, 256f Low-Latency Hint)"]
+    AudioDSP -. "Lock-free 256-sample Scope, VU & Bus Meters" .-> UI
+    AudioDSP -. "1024-pt Live Audio -> FFT Spectrum" .-> Charts
     Reactive -. "wake_cb -> 0% Idle Auto-Wake" .-> Metal
-    AudioDSP --> AudioMac["mf_audio_mac.c (48kHz CoreAudio AudioUnit)"]
-    AudioDSP -. "Lock-free 256-sample Scope & VU" .-> UI
+    Style -. "Atomic MfSafetyStats (Leaks, Faults, Unbalanced)" .-> UI
     Telemetry -. "256-frame stats + spans" .-> UI
-    Metal -. "MFMetalStats (GPU/CPU ms, Atlas, Cache, Culls)" .-> UI
-    Metal --> Shaders["mf_shaders.metal (6 Visual Pipelines, 15 SDF Modes, Zero-Copy .incbin)"]
+    Metal -. "MFMetalStats (GPU/CPU ms, Atlas, VecMesh, Clip Unwinds)" .-> UI
+    Metal --> Shaders["mf_shaders.metal (7 Visual Pipelines, 15 SDF Modes, Zero-Copy .incbin)"]
+    Metal --> VecMesh["Single-Draw-Call 2D Vector Mesh Pipeline (mf_vec_vs / mf_vec_fs)"]
     Metal --> Atlas["2048x2048 R8 Shelf-Packed Glyph Atlas (1-Draw-Call Instanced Text)"]
     Metal --> CoreText["CoreText BGRA8 O(1) Hash + Intrusive LRU Cache (Arabic/CJK/Emoji Fallback)"]
     Metal --> Kawase["Half/Quarter-Res Dual-Kawase Backdrop Blur (0.00ms When Unused)"]
@@ -41,132 +49,189 @@ flowchart TD
 
 ---
 
-## 1. Hybrid 2048×2048 R8 Glyph Atlas + CoreText BGRA8 Text Pipeline
+## 1. Single-Draw-Call 2D Vector Mesh GPU Pipeline (`src/mf_metal.m` + `src/mf_shaders.metal`)
 
-Text rendering in `src/mf_metal.m` + `src/mf_shaders.metal` delivers GPUI-surpassing single-draw-call throughput for UI chrome and dense code editors while preserving full CoreText shaping for complex scripts:
+MetalForge v4.0 expands `MFMetalContext` to **7 visual Metal render pipelines** (`_sdfPipe`, `_backdropPipe`, `_vecPipe`, `_atlasTextPipe`, `_quadPipe`, `_linePipe`, `_particlePipe`, plus 3 full-screen Dual-Kawase/blit helper pipelines) by introducing a dedicated indexed 2D triangle mesh pipeline for arbitrary SVGs, area charts, donuts, smooth polylines, and custom vector geometry:
 
-- **Nanosecond Script Routing**:
-  - Every `drawText:...` call first runs a conservative Y-band pre-cull against the active clip rect, skipping offscreen scroll rows before any shaping or rasterization.
-  - Strings are then classified in nanoseconds via `mf_simd_is_ascii` (59.69 GB/s) and `mf_utf8_analyze` (12.36 GB/s):
-    - **Fast Path (Instanced R8 Glyph Atlas)**: Printable ASCII (no control chars) and single-run BMP glyphs present in the primary `CTFont` (up to `72pt`, excluding `MF_FONT_ARABIC`, RTL, combining marks, and emoji) route to `_tryDrawAtlasText:...`.
-    - **Complex-Script Fallback (CoreText BGRA8 LRU Cache)**: Arabic Harakat/Tashkeel (`U+064B..U+065F`, `U+0670`), Hebrew RTL, CJK font-cascade runs, and Color Emoji + ZWJ sequences route directly to `getOrBakeText:...` (preserving the full font cascade `SF Pro` → `GeezaPro` → `PingFangSC-Regular` → `AppleColorEmoji` → `AppleSymbols` and `kCTLineBoundsUseGlyphPathBounds` so stacked diacritics never clip).
-- **2048×2048 `MTLPixelFormatR8Unorm` Shelf-Packed Atlas**:
-  - Stores up to **`MF_ATLAS_GLYPH_CAP = 8192`** unique rasterized glyphs packed across up to **`MF_ATLAS_MAX_SHELVES = 256`** best-fit horizontal shelves with 1px zeroed gutters (eliminating bilinear bleed).
-  - Lookup uses a **16,384-bucket (`MF_ATLAS_HASH_SIZE`) SplitMix64 open-addressing hash table** keyed on `(fontKind, quantizedSize, bold, CGGlyph, subpixelBucket)`.
-  - **Quarter-Pixel Subpixel X Positioning**: Horizontal pen offsets quantize into 4 subpixel buckets (`floor((penPx - floor(penPx)) * 4)`), preserving crisp macOS kerning without per-string texture baking.
-  - **64-Slot `MfCachedFont` Table**: Pre-caches `CGGlyph` IDs and advances for printable ASCII (`0x20..0x7F`) alongside font ascent/descent/leading so ASCII runs emit GPU glyph instances without calling CoreText layout APIs.
-  - **Single-Draw-Call Instanced Rendering**: Base and overlay queues (`MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`) coalesce contiguous glyphs sharing a scissor rect into a single `MfClipBatch` drawn in **1 `drawPrimitives` call** by `mf_atlas_text_vs` / `mf_atlas_text_fs` (e.g., 10,625 glyphs in 1 draw call).
-  - **Safe Overflow & Reset**: If the atlas fills mid-string, `_tryDrawAtlasText` rolls back the partial glyph queue to its saved watermark and hands that string cleanly to CoreText; at the next frame start, `_maybeResetAtlasAtFrameStart` drains `_inFlightSem` across all 3 in-flight frames before resetting the atlas texture.
-- **O(1) CoreText Hash + Intrusive Doubly-Linked LRU Cache**:
-  - `MF_TEXT_CACHE_CAP = 384` slots indexed by a 1024-bucket SplitMix64 table with **Knuth Algorithm R backward-shift deletion** (tombstone-free) and intrusive `int16_t prev, next` LRU links for $O(1)$ hit promotion and eviction.
-
----
-
-## 2. Real-Time Half-Res Dual-Kawase GPU Backdrop Blur & 15 SDF Material Modes
-
-`src/mf_shaders.metal` is embedded zero-copy into ARM64 `__TEXT,__const` via `src/mf_shaders_inc.S` (`.incbin`) and compiled once at startup (~4 ms on Apple Silicon). It provides **15 GPU SDF Material Modes** (`0..14`):
-
-- **Modes 0–12**: Flat, Vertical/Horizontal Gradients, Sculpted Keycap Bevel, Anodized Aluminum, Frosted Glass, Breathing Halo, Analytic Soft Elevation Shadow, Radial Progress Ring, Animated Diagonal Shimmer, **Aurora** (4-corner phase-warped mesh + Interleaved Gradient Noise micro-dither), **Radial Spectrum Ring** (analytical `dr/dtheta` polar gradient correction + sonar pulse), and **Blueprint Grid** (`fwidth`-antialiased CAD dots/crosshairs/grid).
-- **Mode 13 — Real-Time Half-Res Dual-Kawase GPU Backdrop Blur (`MF_MAT_BACKDROP_BLUR`)**:
-  - **Zero Cost When Unused (0.00 ms)**: Offscreen blur targets (`_sceneTex`, `_blurHalfTex`, `_blurQuarterTex`) are allocated lazily on the first blur draw and resized only on drawable size changes. On any frame without `MF_MAT_BACKDROP_BLUR` instances, `encodeFrameToTarget:` executes the **single-pass direct path** directly into the swapchain drawable.
-  - **5-Pass Dual-Kawase Pipeline** (when `_hasBackdropBlur == YES`):
-    1. **Pass 1 (Base Scene)**: Renders non-backdrop base geometry into full-res `_sceneTex`.
-    2. **Pass 2 (Downsample 1)**: Full-res `_sceneTex` → half-res `_blurHalfTex` via 5-tap `mf_kawase_down_fs` (fullscreen triangle, no vertex buffer).
-    3. **Pass 3 (Downsample 2)**: Half-res `_blurHalfTex` → quarter-res `_blurQuarterTex` via 5-tap `mf_kawase_down_fs`.
-    4. **Pass 4 (Tent Upsample)**: Quarter-res `_blurQuarterTex` → half-res `_blurHalfTex` via 8-tap weighted tent filter `mf_kawase_up_fs` (`1/12` weights).
-    5. **Pass 5 (Composite)**: Nearest-blits `_sceneTex` to the swapchain (`mf_blit_fs`), draws any base-layer backdrop rects, and renders the full overlay layer (Drawers, Modals, Command Palette, Floating Cards) sampling `_blurHalfTex` in `mf_backdrop_blur_fs`.
-  - **macOS Acrylic Shading**: `mf_backdrop_blur_fs` applies Rec.709 luminance vibrancy saturation boost (`extra.y`, default `1.28`), mixes the frosted tint color, adds a top specular rim, inner bevel, IGN micro-dither, optional AA border, and per-instance rounded SDF clipping.
-- **Mode 14 — Analytical Sine-Wave Diagnostic Squiggle (`MF_MAT_SQUIGGLE`)**:
-  - Renders crisp IDE error/warning/info wavy underlines in **1 instanced quad** (`extra = { wavelength, amplitude, thickness, phase }`).
-  - Evaluates $y_{\text{wave}}(x) = A \sin(kx + \phi)$ and divides vertical distance by the analytical gradient magnitude $\sqrt{1 + (dy/dx)^2}$ so stroke thickness stays uniform across peaks and steep zero-crossings, with antialiased horizontal end caps.
+- **32-Byte Aligned `MfVecVertex` Format**:
+  - Each vertex stores `{ simd_float2 pos; float edgeAA; float _pad; simd_float4 color; }` in logical points (top-left origin), straight RGBA color, and an analytical edge-coverage attribute `edgeAA` (`0.0` at outer feather edge, `1.0` in solid interior).
+- **Fixed Triple-Buffered Shared GPU Queues (Zero Per-Frame Heap Churn)**:
+  - Base layer capacities: `MF_MAX_VEC_VERTS = 32,768`, `MF_MAX_VEC_INDICES = 65,536`.
+  - Overlay layer capacities: `MF_MAX_OV_VEC_VERTS = 8,192`, `MF_MAX_OV_VEC_INDICES = 16,384`.
+  - Uploaded into the frame's 256-byte-aligned triple-buffered `MTLStorageModeShared` vertex and index buffers alongside all other primitives.
+- **Analytical Edge Antialiasing & Rounded SDF Clipping (`mf_vec_vs` / `mf_vec_fs`)**:
+  - `mf_vec_vs` transforms logical coordinates to NDC and forwards `screen_px`, `color`, and `edge_aa`.
+  - `mf_vec_fs` applies `mf_rounded_clip_alpha(in.screen_px, vc.rclip_rect, vc.rclip_params.x)` for pixel-crisp rounded-corner clipping with zero stencil attachments, evaluates smooth Hermite coverage `cov = aa * aa * (3.0 - 2.0 * aa)`, and outputs premultiplied alpha (`color.rgb * out_a, out_a`).
+- **`MfClipBatch` Coalescing & High-Level Geometry Helpers**:
+  - Contiguous `drawTriangles:` / `drawOverlayTriangles:` submissions sharing identical hardware scissor and rounded-clip state merge automatically via `mf_vec_batch_append`, issuing a single `drawIndexedPrimitives:` call per clip region.
+  - `drawConvexPolygon:count:color:` emits a triangulated convex fill plus a 1px feathered outer AA fringe ring; `drawSmoothPolyline:count:thickness:color:closed:` emits a 4-vertex-per-joint mitered core + outer AA feather ribbon.
+  - Telemetry is reported live in `MFMetalStats.vecVertices`, `vecTriangles`, and `vecDrawCalls`.
 
 ---
 
-## 3. Per-Instance Rounded-Corner SDF Clipping & Nested Scissor Batching (6 Pipelines)
+## 2. Zero-Alloc SVG Vector Engine & 32 Built-In Icons (`src/svg.zig` / `include/mf_svg.h`)
 
-`MFMetalContext` maintains **6 visual render pipelines** (`_sdfPipe`, `_backdropPipe`, `_atlasTextPipe`, `_quadPipe`, `_linePipe`, `_particlePipe`, plus 3 full-screen Kawase/blit helper pipelines) across base and overlay layers:
+`src/svg.zig` compiles arbitrary vector graphics into flat triangle meshes with **zero heap allocations** and deterministic crash-proof bounds against malformed, truncated, or fuzz-generated input:
 
-1. **Unified 16-Level Hardware Scissor + Rounded SDF Clip Stack (`MF_MAX_CLIP_STACK = 16`)**:
-   - `pushClipRect:` intersects the logical rect with the parent clip (preserving inherited rounded clip metadata if active).
-   - `pushRoundedClipRect:radius:` pushes an intersected hardware scissor rect **and** records `(rect, radius)` in `_clipStack` (`MfClipStackEntry`). `popRoundedClipRect` pops the stack cleanly.
-   - Every queued instance struct (`MfSdfInstance`, `MfGlyphInstance`, `MfQuadUniforms`, `MfLineInstance`, `MfParticleInstance`) carries `rclip_rect` and `rclip_params`. All 6 fragment shaders call `mf_rounded_clip_alpha(screen_px, rclip_rect, rclip_radius)`, computing `1.0 - smoothstep(-0.6, 0.6, mf_sd_rbox(...))` in screen space — enabling rounded scroll areas, code editor cards, and frosted modals with **zero stencil buffer attachments or extra passes**.
-2. **Automatic `MfClipBatch` Coalescing & CPU Frustum Culling**:
-   - Consecutive instances sharing identical hardware scissor state (and backdrop-blur mode) coalesce into contiguous `MfClipBatch` ranges (`MF_MAX_CLIP_BATCHES = 512`), minimizing `[enc setScissorRect:]` and `drawPrimitives` calls.
-   - Offscreen primitives are rejected against `currentClipRect` on the CPU before copying into GPU instance buffers (`MFMetalStats.culledCount`).
-3. **Triple-Buffered Shared `MTLBuffer` (`MF_MAX_INFLIGHT = 3`)**:
-   - Three 256-byte-aligned `MTLStorageModeShared` buffers rotate under `_inFlightSem` signaled in `MTLCommandBuffer.addCompletedHandler:`, preventing CPU/GPU hazards at 120Hz ProMotion.
-4. **0% Idle Sleep**: Returning `NO` from `updateAndDrawWithDt:time:` pauses `MTKView` at **0.0% CPU/GPU** until `[ctx wake]` fires on user input or a reactive signal mutation.
-
----
-
-## 4. Zero-Allocation 2-Pass CSS Flexbox Constraint Layout Solver (`src/flexbox.zig`)
-
-`MfFlexTree` replaces heap-allocated layout trees with a flat, stack/static-embeddable, strictly bounded **2,048-node** (`MF_FLEX_MAX_NODES`) constraint solver:
-
-- **Flat Cache-Friendly Topology**: Parent/child relationships use `u16` intrusive indices (`parent`, `first_child`, `last_child`, `next_sibling`, `child_count`) alongside flat `styles[]`, `rects[]`, `intrinsic_w[]`, `intrinsic_h[]`, and pre-allocated internal scratch arrays (`order`, `scratch_children`, `scratch_line_start/len/cross`, `scratch_basis/main/cross/min/max`, `scratch_frozen`). `mf_flex_reset` is $O(1)$ with zero `malloc`/`free`.
-- **Pass 1 — Bottom-Up Intrinsic Measurement**:
-  - Builds a cycle-safe topological traversal order (`visited_epoch` prevents stale visits without zeroing arrays).
-  - Evaluates leaves bottom-up using explicit styles, `aspect_ratio`, or custom `MfFlexMeasureFn` callbacks (including `mf_ui_flex_measure_text` backed by `MFMetalContext measureTextWidth:`), then aggregates container intrinsic main/cross sizes including `padding`, `margin`, `row_gap`, and `col_gap`.
-- **Pass 2 — Top-Down Multi-Line Constraint Resolution**:
-  - Partitions children into flex lines when `MF_FLEX_WRAP` is enabled, honoring `min_w/max_w/min_h/max_h` and `flex_basis`.
-  - Runs the CSS flexible-length **iterative freeze algorithm** (`scratch_frozen`) so clamped children lock to their min/max bounds and remaining positive/negative free space redistributes accurately across unfrozen `flex_grow` / `flex_shrink` siblings.
-  - Applies `justify_content` (`START`, `CENTER`, `END`, `SPACE_BETWEEN`, `SPACE_AROUND`, `SPACE_EVENLY`), `align_items` / per-child `align_self` (`STRETCH`, `START`, `CENTER`, `END`, `AUTO`), and `ROW_REVERSE` / `COLUMN_REVERSE` mirroring.
-  - Optionally snaps final coordinates to the Retina physical pixel grid (`backing_scale > 0`) and supports deepest-node hit testing (`mf_flex_hit_test`).
-- **UI Kit Integration**: `MFUICtx` embeds an `MfFlexTree` exposed via `flexReset`, `flexAddNode:parent:`, `flexSolveRoot:...`, and `flexRectForNode:`.
+- **Full SVG Path `d` Parser (`mf_svg_parse_path`)**:
+  - Supports every standard absolute and relative SVG path command: `M/m`, `L/l`, `H/h`, `V/v`, `C/c` (cubic Bezier), `S/s` (smooth cubic), `Q/q` (quadratic Bezier), `T/t` (smooth quadratic), `A/a` (SVG elliptical arc with center parameterization), and `Z/z` (closepath).
+  - Adaptive recursive flatness subdivision flattens curves to caller-specified `tolerance` into flat `MfSvgPoint[]` and `MfSvgSubpath[]` buffers, computing exact bounding boxes and setting `truncated` cleanly if caller capacity is reached.
+- **Bounded Mini-SVG XML Document Loader (`mf_svg_parse_doc`, `mf_svg_shape_flatten`)**:
+  - Parses `<svg>` (`viewBox`, `width`, `height`) and `<path>`, `<rect>` (including `rx`/`ry`), `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>` with hex/named colors, `fill`, `stroke`, `stroke-width`, and `opacity` into a fixed `MfSvgDoc` (`MF_SVG_MAX_SHAPES = 64`, `MF_SVG_PATH_BUF_CAP = 8,192`).
+- **Concave Ear-Clipping Triangulator (`mf_svg_triangulate`)**:
+  - Handles arbitrary simple concave polygons in either CW or CCW winding (up to `MAX_TRIANGULATE_VERTS = 1024`), orienting consistently and writing triangle index triples directly to `out_indices`.
+- **Antialiased Stroke Tessellator (`mf_svg_tessellate_stroke`)**:
+  - Generates inner core + feathered AA fringe strips (`MfSvgStrokeVertex { x, y, aa, dist }`) supporting `MF_SVG_JOIN_MITER` (with `miter_limit` bevel fallback), `MF_SVG_JOIN_BEVEL`, `MF_SVG_JOIN_ROUND`, and `MF_SVG_CAP_BUTT`, `MF_SVG_CAP_ROUND`, `MF_SVG_CAP_SQUARE`.
+- **32 Built-In 24×24 Vector Icons & UI Scratch Pipeline**:
+  - `mf_svg_builtin_icon` exposes 32 crisp UI icons (`MF_ICON_PLAY` .. `MF_ICON_SPARKLES`), processing the entire 32-icon pack (parse + triangulate + AA stroke) at **0.80 µs/icon (1,246,551 icons/s)**.
+  - `MFUICtx` owns reusable scratch arrays so `svgIcon:`, `svgPath:`, and `svgDoc:` flatten, triangulate/stroke, and submit directly into `MFMetalContext drawTriangles:` with zero per-frame allocations.
 
 ---
 
-## 5. Gap-Buffer Multi-Line UTF-8 Text Engine, NEON Line Index & Zero-Alloc Syntax Highlighter (`src/text_buffer.zig`)
+## 3. Data Visualization, 1024-pt Real FFT & Interactive DAG Node-Graph (`src/charts.zig` + `src/mf_ui.m`)
 
-Built to power the native 120Hz GPU `codeEditor:` widget with zero per-keystroke allocations:
+`src/charts.zig` provides strictly bounded, NaN/Inf/NULL-guarded numerical kernels powering interactive GPU widgets in `src/mf_ui.m`:
 
-- **Strictly Bounded Gap Buffer**:
-  - Allocates a contiguous backing buffer once (default `MF_TEXTBUF_DEFAULT_CAPACITY = 4 MiB`, or caller-supplied fixed slices via `TextBuffer.initFixed`).
-  - Localized cursor edits shift bytes only when the cursor moves away from the gap; consecutive typing/backspacing at the cursor runs in **$O(1)$ (~44.71 ns/edit on a 10,000-line document)**.
-- **Incremental Line-Start Index + 16-Byte NEON Newline Scanner**:
-  - Single-line edits without `\n` apply an $O(1)$ deferred delta shift rather than rewriting `line_starts[]`.
-  - Multi-line edits trigger a lazy rebuild using `@Vector(16, u8)` ARM64 NEON comparisons (`chunk == @splat('\n')`) with bitmask extraction (`@ctz`) to index newlines at memory-bandwidth speeds.
-  - `mf_textbuf_line_range` is $O(1)$; `mf_textbuf_byte_to_line_col` binary-searches `line_starts` in $O(\log L)$ and counts grapheme columns via the NEON ASCII fast path + `utf8.analyze`.
-- **Cluster-Safe Editing, Coalescing Undo/Redo, Brackets & Diagnostics**:
-  - Cursor movement, `backspace`, and `delete_forward` snap to UTF-8 grapheme cluster boundaries (`utf8.prevCluster` / `utf8.nextCluster`) and preserve `preferred_col` across vertical `UP`/`DOWN` navigation.
-  - **Zero-Churn Undo/Redo Ring**: Bounded **512-op** ring (`UNDO_MAX_OPS`) backed by a **64 KiB circular byte ring** (`UNDO_DATA_CAP`) that coalesces consecutive single-character inserts/deletes automatically (`mf_textbuf_break_undo_group` splits groups explicitly).
-  - Includes gap-aware `()` / `{}` / `[]` bracket matching (`mf_textbuf_match_bracket`), case-sensitive/insensitive substring search (`mf_textbuf_find`), and up to **`MF_TEXTBUF_MAX_DIAGNOSTICS = 128`** attached `MfDiagnostic` spans.
-- **Zero-Alloc Single-Pass 5-Language Syntax Highlighter (`mf_syntax_tokenize_line`)**:
-  - Writes `MfSyntaxToken` spans directly into a caller-supplied stack array with zero heap allocation at **42.06 M tokens/s** (0.363 µs/line on Zig).
-  - Supports `MF_LANG_PLAIN`, `MF_LANG_ZIG` (comments, `\\` multiline strings, `@builtins`, keywords, `uN`/`iN` types, hex/bin/oct/float literals, calls), `MF_LANG_C_OBJC` (cross-line `/* ... */` state, `#directives`, ObjC `@interface`/`@"..."`), `MF_LANG_JSON` (keys vs values, literals), and `MF_LANG_MARKDOWN` (headings, cross-line fenced ```` ``` ```` state, inline code, emphasis, blockquotes).
-- **120Hz GPU `codeEditor:` Widget (`src/mf_ui.m`)**:
-  - Combines `MfTextBuffer`, `MfScrollView`, `mf_layout_virtual_range`, rounded SDF clipping, single-draw-call glyph atlas rendering, line-number gutter, active-line highlight, selection quads, matched-bracket boxes, and `MF_MAT_SQUIGGLE` diagnostic underlines with hover tooltips.
+- **1M-Point LTTB Downsampling (`mf_chart_lttb`) & Axis Ticks (`mf_chart_nice_ticks`)**:
+  - Largest-Triangle-Three-Buckets reduces 1,000,000 data points to 1,000 visual-fidelity buckets in **1.18 ms (844.2 M pts/s)** in $O(N)$ time with zero heap allocation (nullable `in_x` for implicit `0..N-1`).
+  - `mf_chart_nice_ticks` computes Wilkinson/Heckbert human-readable `1/2/5 × 10^k` tick intervals (up to `MF_CHART_MAX_TICKS = 32`); `mf_chart_hit_series` performs nearest-point hover hit testing.
+  - `MFUICtx lineChart:` combines LTTB, nice ticks, triangulated area fill meshes, smooth polylines, and interactive crosshair tooltips.
+- **Financial OHLC Candlesticks (`mf_chart_ohlc_bounds`) & Vector Donut Charts (`mf_chart_donut_slices`)**:
+  - `candlestickChart:` computes finite price/volume bounds and renders crisp wicks, bullish/bearish bodies, and volume histograms.
+  - `donutChart:` computes padded angular slices and label anchor points, emitting smooth triangulated GPU vector arcs.
+- **Zero-Alloc In-Place Radix-2 Real FFT (`mf_fft_real_magnitude`)**:
+  - Supports power-of-2 sizes `64..1024` with optional Hann windowing, outputting `n/2 + 1` linear magnitude and dB bins in **5.36 µs/FFT (186,483 FFTs/s)** using stack-only butterfly buffers.
+  - `MFUICtx spectrumAnalyzer:` taps live audio via `mf_audio_read_scope`, computes the 1024-pt FFT, and renders color-graded logarithmic frequency bars with peak-hold indicators.
+- **Interactive Bounded DAG Node-Graph (`MfNodeGraph` + `MFUICtx nodeGraph:`)**:
+  - Flat fixed arrays for **`MF_GRAPH_MAX_NODES = 128`**, **`MF_GRAPH_MAX_PORTS = 256`**, and **`MF_GRAPH_MAX_EDGES = 256`**.
+  - `mf_graph_connect` enforces `MF_PORT_OUTPUT -> MF_PORT_INPUT` directionality, strict port `type_id` matching (`0` = wildcard), and a **zero-alloc DFS cycle detector** rejecting any cyclic edge cleanly.
+  - `mf_graph_topo_sort` runs zero-alloc Kahn's algorithm for deterministic execution ordering; `mf_graph_sample_wire` evaluates smooth horizontal-tangent cubic Bezier splines; `mf_graph_hit_node` / `mf_graph_hit_port` drive interactive dragging, wiring, and selection in `MFUICtx nodeGraph:`.
 
 ---
 
-## 6. Reactive Signal DAG & Context-Scoped Chord Keymap (`src/reactive.zig`)
+## 4. Production Multi-Bus Pro Audio Engine & SampleBank Dekker Guard (`src/audio_codec.zig`, `src/audio.zig`, `src/mf_audio_mac.c`)
 
-- **Zero-Allocation Reactive Signal DAG (`MfSignalStore`)**:
-  - Fixed **256-slot** (`MF_SIGNAL_MAX`) store with 16-bit generational handles (`MfSignalId { index, gen }`) preventing stale-handle bugs, supporting typed primitives (`i64`, `u64`, `f32`, `f64`, `bool`) and inline 64-byte payloads (`MF_SIGNAL_BYTES_CAP`).
-  - Dependency edges (`source -> derived`) and dirty flags are stored in compact **4×64-bit bitsets** (`MF_SIGNAL_BITSET_WORDS = 4`). `mf_signal_add_dep` runs a DFS cycle check before inserting any edge, guaranteeing a strict DAG.
-  - Typed setters compare values and no-op on equality. On mutation, the store marks the signal dirty, increments `dirty_generation`, and immediately invokes the optional `MfSignalWakeFn` callback — wiring directly to `[MFMetalContext wake]` for **0% CPU/GPU idle wakeups**.
-  - `mf_signal_flush` computes the dirty closure, evaluates derived `MfSignalComputeFn` nodes in **topological order** (preventing diamond glitches on `A → B,C → D`), and dispatches up to **64 observers** (`MF_SIGNAL_MAX_OBSERVERS`) in **51.9 ns/flush** (19.27 M ops/s).
-- **Context-Scoped Hierarchical Chord Keymap (`MfKeymap`)**:
-  - Fixed **256-binding** (`MF_KEYMAP_MAX_BINDINGS`) table supporting single strokes and 2-stroke chords (e.g., `⌘K ⌘S`) with configurable chord timeout (`MF_KEYMAP_DEFAULT_TIMEOUT_MS = 1200 ms`).
-  - Resolves dot-separated context hierarchies by specificity (**exact context > parent prefix > `"global"`**, e.g., `"editor.code"` → `"editor"` → `"global"`), automatically preferring chord continuations when a prefix is pending.
-  - Formats strokes and chords in native macOS HIG symbol order (`⌃ ⌥ ⇧ ⌘`) via `mf_keymap_format_stroke` / `mf_keymap_format_chord`, rendered live by `MFUICtx chordIndicator:`.
+MetalForge v4.0 upgrades the audio subsystem into a full lock-free, real-time 48kHz stereo production DSP engine (**34.15 µs / 256-frame block = 156x real-time @ 48kHz**) with **zero allocations and zero locks on the CoreAudio render thread**:
+
+```mermaid
+flowchart LR
+    subgraph Sources["RT Voices (32 Poly + 4 Plucks + Stream Ring)"]
+        SFX["9 Procedural SFX / Sweeps"]
+        Synth["PolyBLEP MIDI ADSR + SVF"]
+        Inst["Karplus-Strong Pluck / 2-Op FM / 3-Osc Supersaw Pad"]
+        Bank["32-Slot Generational SampleBank (4-pt Hermite)"]
+        Stream["32,768-Frame Lock-Free SPSC PCM Stream Ring"]
+    end
+
+    subgraph Buses["4-Bus Mixing Console (Atomic Gain/Pan/Mute + Peak/RMS)"]
+        B_Mus["MF_AUDIO_BUS_MUSIC"]
+        B_Sfx["MF_AUDIO_BUS_SFX"]
+        B_Vox["MF_AUDIO_BUS_VOICE"]
+        B_Mst["MF_AUDIO_BUS_MASTER"]
+    end
+
+    subgraph FX["Master Studio FX Rack (Zero CPU When Bypassed)"]
+        EQ["3-Band RBJ Stereo EQ (120Hz / 1kHz / 6kHz)"]
+        Delay["500ms Stereo Ping-Pong Delay"]
+        Rev["Freeverb/Schroeder Reverb (4 Combs + 2 Allpass/ch)"]
+        Comp["Soft-Knee Compressor + fastTanh Limiter"]
+    end
+
+    SFX --> B_Sfx
+    Synth --> B_Mus
+    Inst --> B_Mus
+    Bank --> Buses
+    Stream --> B_Mus
+    Stream -. "optional" .-> B_Vox
+    B_Mus --> B_Mst
+    B_Sfx --> B_Mst
+    B_Vox --> B_Mst
+    B_Mst --> EQ --> Delay --> Rev --> Comp --> Out["CoreAudio 48kHz Output + 256-Sample Scope Tap"]
+```
+
+- **Zero-Alloc WAV Codec & 4-Point Hermite Cubic Resampler (`src/audio_codec.zig`)**:
+  - Validates RIFF/WAVE headers, skips arbitrary metadata chunks (`LIST`, `JUNK`, `bext`), and decodes 8-bit unsigned PCM, 16/24/32-bit signed PCM, and 32-bit IEEE float (mono/stereo, 1kHz–384kHz) directly into caller/pool planar buffers.
+  - Resamples non-48kHz audio to 48kHz using a 4-point Catmull-Rom/Hermite cubic interpolator; also includes `mf_audio_generate_demo_wav` (zero-alloc 1.0s 120 BPM stereo drum + Cmaj9 WAV synthesizer).
+- **Leak-Proof Generational `SampleBank` & `seq_cst` Dekker RT Reclamation Guard (`src/audio.zig`)**:
+  - Backed by a fixed static planar pool (`MF_AUDIO_SAMPLE_POOL_FRAMES = 48000 * 16`, 16 seconds stereo @ 48kHz, ~5.86 MiB BSS) managed by a coalescing free-extent list across `MF_AUDIO_MAX_SAMPLES = 32` generational slots (`MfSampleHandle { index, gen }`).
+  - **Wait-Free RT Audio Reads Without Locks**:
+    1. When releasing a sample on the UI/loader thread (`sampleRelease`), step 1 atomically zeroes `g_sample_live_gen[slot]` with `.seq_cst` and enqueues a `.release_sample` command for the RT thread.
+    2. On the RT thread, before touching planar sample memory, a voice increments `g_sample_readers[slot]` (`.seq_cst`) and re-checks `g_sample_live_gen[slot] == voice.sample_gen` (`.seq_cst`). If invalidated, it decrements `g_sample_readers` and stops cleanly without reading freed extents.
+    3. Back in `sampleRelease`, step 2 checks `g_sample_readers[slot] == 0` (`.seq_cst`): if zero, the pool extent is reclaimed immediately; if an RT callback is mid-read, the slot transitions to `.pending_release` and is reclaimed on the next `SampleBank` call once `g_sample_readers == 0`.
+  - Guarantees **zero data races, zero use-after-free, zero heap leaks, and zero RT mutex blocking**.
+- **Expressive Musical Instruments**:
+  - **Karplus-Strong Plucked Strings (`MAX_PLUCKS = 4`, `PLUCK_MAX_LEN = 2048`)**: Filtered noise-burst excitation into a fractional-delay allpass-tuned waveguide with brightness lowpass and damping decay.
+  - **2-Operator FM Synth**: Phase-modulated carrier + modulator with independent exponential modulation-index and amplitude envelopes (Rhodes electric piano, DX7 bells, bass).
+  - **3-Oscillator Detuned Stereo Supersaw Pad**: Center + ±detuned PolyBLEP oscillators spread across L/R feeding a dual-channel 2-pole Cytomic SVF lowpass filter.
+- **Studio Real-Time Effects Rack & Lock-Free Streaming Ring**:
+  - Lock-free parameter atomics update EQ coefficients (version-stamped), delay time/feedback/wet, Freeverb room/damping/wet (prime comb lengths `1217, 1399, 1559, 1759` + `25`-sample stereo spread + 2 series allpass diffusers), and soft-knee compressor/limiter with flush-to-zero denormal guards and **exact bypass** (0 cycles) when wet/gain is neutral.
+  - Lock-free `MF_AUDIO_STREAM_RING_FRAMES = 32768` (~682ms) SPSC stereo PCM ring with 32-sample smooth anti-click underrun fade.
+  - `src/mf_audio_mac.c` requests a 256-frame (~5.33ms) CoreAudio I/O buffer hint and updates `mf_audio_get_latency_ms()` lock-free from `kAudioUnitProperty_Latency` + active slice size.
 
 ---
 
-## 7. Memory-Safety Invariants & Hardened Allocators (`src/memory.zig`)
+## 5. Universal Any-Style Design-Token Engine (`src/style.zig` + `src/mf_ui.m`)
 
-Every hot-path data structure in MetalForge is **strictly bounded** and eliminates per-frame `malloc`/`free` traffic:
+Rather than hardcoding one OS look, MetalForge v4.0 separates **layout & interaction** from **visual tokens (`MfThemeSpec`)**:
 
-- **Double-Buffered `FrameArena`**: Two page-aligned backing slabs swapped in $O(1)$ every frame (`mf_frame_arena_swap`) with 64-byte cache-line alignment, nested `mark`/`rewind`, peak watermark tracking, and Zig `std.mem.Allocator` vtable.
-- **Guard-Canaried Generational `SlabPool`**: 64-byte cache-line stride slots bracketed by `MFSLABHD` / `MFSLABTL` 64-bit guard canaries, 64-bit generational handles rejecting double-free/ABA, XOR-masked freelist (`0xDEDEDEDE`), `0xDE` poison-on-free in Debug/ReleaseSafe, and full-pool `mf_slab_pool_verify`.
-- **Comptime `FixedPool(T, cap)` & O(1) `StringInterner`**: Stack/static-embeddable generational Zig pool and flat-arena FNV-1a open-addressing interner (**92.09 M lookups/s**).
-- **Fixed GPU & UI Queues**: `MFMetalContext` owns fixed-capacity queues (`MF_MAX_SDF = 2048`, `MF_MAX_OV_SDF = 512`, `MF_MAX_LINES = 1024`, `MF_MAX_OV_LINES = 256`, `MF_MAX_QUADS = 1024`, `MF_MAX_OV_QUADS = 512`, `MF_MAX_PART_GPU = 512`, `MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`, `MF_MAX_CLIP_BATCHES = 512`). `MFUICtx` uses an O(1) 512-slot FNV-1a open-addressing widget hash table (`MF_UI_WIDGET_HASH_SIZE = 1024`), 32 scroll states, 4 toasts, 256 a11y nodes, and an embedded 2,048-node `MfFlexTree`.
+- **6 Radically Distinct Built-In Aesthetic Presets**:
+  1. `MF_STYLE_LIQUID_GLASS` — Deep midnight canvas, Dual-Kawase frosted surfaces (`backdrop_blur = 28`), luminous 1px hairlines, `14px`–`22px` radii, soft elevation shadows.
+  2. `MF_STYLE_NEOBRUTALIST` — Warm cream/yellow editorial canvas, stark `2.5px` ink borders, crisp `2px` corners, hard `(4, 4)` offset shadows (`hard_shadow = true`), vermilion & cobalt accents.
+  3. `MF_STYLE_CYBERPUNK_HUD` — Obsidian-indigo deck, electric cyan & neon magenta translucent borders, tight `2px`–`6px` technical corners, subtle glow shadows.
+  4. `MF_STYLE_SWISS_MINIMAL` — Gallery paper surface, `1px` structural hairlines, `0px`–`4px` corners, stark ink typography + international Swiss red (`#E60012`).
+  5. `MF_STYLE_TACTILE_HARDWARE` — Matte anodized aluminum/slate chassis (`MF_MATERIAL_ALUMINUM`), sculpted `1.5px` rims, safety orange (`#FF5500`) & hardware LED green (`#2EE66B`).
+  6. `MF_STYLE_HIGH_CONTRAST_AAA` — Pure `#000000` / `#FFFFFF` (`21:1` primary contrast, $\ge 7:1$ across all semantic tokens), `2px` solid borders, `1.12x` font scale, zero blur/shadow distraction.
+- **Perceptual Oklab Theme Morphing & WCAG Auditing**:
+  - `mf_style_lerp` interpolates every semantic color in Oklab space (`@Vector(4, f32)` NEON) and smoothly blends geometry/radius/spacing/blur scalars for glitch-free 120Hz theme transitions, recomputing `contrast_ratio` via WCAG 2.1 relative luminance (`mf_style_contrast_ratio`).
+- **Scoped Style Stack (`MfStyleStack`, Depth 16) & `MfBoxStyle`**:
+  - `MFUICtx pushStyle:` / `popStyle` pushes/pops nested `MfThemeSpec` overrides on a fixed 16-level stack; `styledBox:spec:` renders any `MfBoxStyle` with automatic dispatch to Dual-Kawase backdrop blur, frosted glass, anodized aluminum, keycap bevel, vertical/horizontal gradients, soft Gaussian shadows, or crisp Neobrutalist hard-offset shadows.
 
 ---
 
-## 8. ARM64 NEON SIMD, 120Hz Physics, Concurrency, CoreAudio DSP & Telemetry
+## 6. Crash-Free & Leak-Proof Safety Invariants (`src/style.zig`, `src/mf_metal.m`, `src/mf_ui.m`)
 
-- **ARM64 NEON SIMD (`src/simd.zig` + `src/utf8.zig`)**: Finite/NaN-guarded `@Vector(4, f32)` and `@Vector(16, u8)` primitives for Oklab perceptual color blending, Porter-Duff `SrcOver`, 4-wide rect culling (**1,238 M rects/s**), `minmax_f32` (**39.56 GB/s**), and 16-byte ASCII scanning (**59.69 GB/s**, accelerating `utf8.analyze` to **12.36 GB/s**).
-- **Analytical 120Hz Physics & O(1) Virtualization (`src/anim.zig`, `src/layout.zig`)**: Exact closed-form harmonic oscillators (critically/under/over-damped, timestep-invariant across 60/120/240Hz), `@Vector(2, f32)` 2D springs, 4-wide NEON batch springs, `MfScrollView` momentum + rubber-band + snap detents, and `f64` overflow-safe `mf_layout_virtual_range` for 1,000,000+ rows in $O(\text{visible\_rows})$.
-- **Lock-Free Concurrency & CoreAudio DSP (`src/concurrent.zig`, `src/audio.zig`, `src/mf_audio_mac.c`)**: Cache-line-padded wait-free `SpscRing` and `TripleBuffer`, Vyukov sequence-stamped `MpscQueue` (**7.25 M msgs/s**), zero-alloc stack-synchronized `JobPool.parallel_for` (**3.69x** speedup), plus a 48kHz lock-free 16-voice PolyBLEP/ADSR/SVF/500ms Stereo Ping-Pong Delay synthesizer with a lock-free 256-sample Oscilloscope + Stereo VU tap.
-- **End-to-End Telemetry (`src/telemetry.zig` + `MFMetalStats`)**: `mach_absolute_time` nanosecond `MfFrameProfiler` (256-frame ring, p50/p95/p99, jitter, 120Hz/60Hz drop counts, 16 phase spans), atomic `MfMemBudget`, and `MFMetalStats` (`GPUEndTime - GPUStartTime`, CPU encode ms, draw calls, `atlasGlyphCount`, `atlasOccupancy`, `atlasHits`/`atlasMisses`, `atlasGlyphInstances`, `atlasDrawCalls`, CoreText LRU stats, and `FrameArena` watermarks) rendered live in `MFUICtx perfHud:profiler:stats:`.
+Every v4.0 subsystem enforces strict runtime invariants so malformed data, unbalanced UI calls, or rapid resource churn never crash, corrupt memory, or leak:
+
+1. **Zero Per-Frame Heap Allocations**: All SVG scratch buffers, LTTB/FFT/NodeGraph working arrays, GPU vertex/index/instance queues, audio voices/FX/SampleBank pools, style stacks, and widget hash tables use fixed bounded storage or ping-pong `FrameArena` memory.
+2. **Generational Handles Everywhere**: `SlabPool` (64-bit canaried handles), `MfSignalStore` (16-bit gen), and `SampleBank` (32-bit gen + Dekker RT guard) deterministically reject stale handles and double-frees (`MF_FAULT_STALE_HANDLE`).
+3. **Automatic End-of-Frame Scope Unwinding**:
+   - `MFUICtx endFrame` automatically unwinds any unclosed `beginScrollArea:` / `beginVirtualList:`, `beginCommandPalette:`, `beginModal:`, `beginDrawer:`, `overlayMode` pushes, and `pushStyle:` scopes back to the frame baseline, recording `MF_FAULT_UNBALANCED_SCOPE`.
+   - `MFMetalContext _unwindUnbalancedClipStack` automatically drains any unpopped `pushClipRect:` / `pushRoundedClipRect:radius:` entries at frame submission and increments `MFMetalStats.unbalancedClipPops`.
+4. **Pervasive NaN / Inf / NULL / Bounds Guards**: Every C-ABI and Objective-C entry point validates finite coordinates/scalars (`!isfinite` → `MF_FAULT_NAN_GUARD`), NULL pointers (`MF_FAULT_NULL_GUARD`), and out-of-range indices/capacities (`MF_FAULT_BOUNDS_GUARD`).
+5. **Live Atomic Safety Auditor (`MfSafetyStats`)**: Lock-free atomic counters (`live_resources`, `peak_resources`, `unbalanced_scopes`, `null_guard_hits`, `bounds_guard_hits`, `nan_guard_hits`, `stale_handle_rejects`, `total_faults`) are queryable via `mf_safety_get_stats()` and displayed live by `MFUICtx safetyBadge:`.
+
+---
+
+## 7. Hybrid 2048×2048 R8 Glyph Atlas + CoreText BGRA8 Text Pipeline
+
+Text rendering in `src/mf_metal.m` + `src/mf_shaders.metal` delivers single-draw-call throughput for UI chrome and dense code editors while preserving full CoreText shaping for complex scripts:
+
+- **Nanosecond Script Routing**: Conservative Y-band clip pre-cull followed by `mf_simd_is_ascii` (**64.33 GB/s**) and `mf_utf8_analyze` (**12.38 GB/s**) routes printable ASCII and single-run BMP glyphs (up to `72pt`) to `_tryDrawAtlasText:...`, while Arabic Harakat/Tashkeel, Hebrew RTL, CJK font-cascade runs, and Color Emoji+ZWJ route to `getOrBakeText:...` (`SF Pro` → `GeezaPro` → `PingFangSC-Regular` → `AppleColorEmoji` → `AppleSymbols` with `kCTLineBoundsUseGlyphPathBounds`).
+- **2048×2048 `R8Unorm` Shelf-Packed Atlas**: Up to `MF_ATLAS_GLYPH_CAP = 8,192` glyphs across 256 best-fit shelves with 1px zeroed gutters, 16,384-bucket SplitMix64 hash, 4-bucket quarter-pixel subpixel X positioning, 64-slot `MfCachedFont` ASCII advance table, and instanced queues (`MF_MAX_ATLAS_GLYPHS = 16,384` base + `4,096` overlay) rendered via `mf_atlas_text_vs` / `mf_atlas_text_fs`. Safe mid-string rollback + `_inFlightSem` drain before atlas reset.
+- **O(1) CoreText Hash + Intrusive Doubly-Linked LRU Cache**: `MF_TEXT_CACHE_CAP = 384` slots, 1024-bucket SplitMix64 table with Knuth Algorithm R backward-shift deletion.
+
+---
+
+## 8. Real-Time Half-Res Dual-Kawase GPU Backdrop Blur, 15 SDF Modes & Rounded Clipping
+
+`src/mf_shaders.metal` is embedded zero-copy into ARM64 `__TEXT,__const` via `src/mf_shaders_inc.S` (`.incbin`) and compiled once at startup (~4 ms on Apple Silicon):
+
+- **15 GPU SDF Material Modes (`0..14`)**: Flat, Gradient V/H, Sculpted Keycap Bevel, Anodized Aluminum, Frosted Glass, Breathing Halo, Analytic Soft Elevation Shadow, Radial Progress Ring, Diagonal Shimmer, **Aurora** (IGN micro-dither), **Radial Spectrum Ring** (polar gradient correction), **Blueprint Grid** (`fwidth`-antialiased CAD grid), **Dual-Kawase Backdrop Blur** (`MF_MAT_BACKDROP_BLUR`, Mode 13), and **Analytical Sine-Wave Squiggle** (`MF_MAT_SQUIGGLE`, Mode 14).
+- **5-Pass Dual-Kawase Backdrop Blur (0.00 ms When Unused)**: Offscreen `_sceneTex`, `_blurHalfTex`, `_blurQuarterTex` allocate lazily. Frames without blur take the single-pass direct swapchain path; blur frames execute Base Scene → 5-tap half-res downsample → 5-tap quarter-res downsample → 8-tap weighted tent upsample → Composite with Rec.709 vibrancy saturation boost, top specular rim, and IGN micro-dither.
+- **Unified 16-Level Hardware Scissor + Rounded SDF Clip Stack (`MF_MAX_CLIP_STACK = 16`)**: All **7 visual pipelines** evaluate `mf_rounded_clip_alpha` in screen space with zero stencil attachments, coalescing contiguous identical clip states into `MfClipBatch` ranges (`MF_MAX_CLIP_BATCHES = 512`) under triple-buffered `MTLStorageModeShared` buffers (`MF_MAX_INFLIGHT = 3`) and **0.0% idle sleep** when `updateAndDrawWithDt:time:` returns `NO`.
+
+---
+
+## 9. Zero-Alloc Flexbox, Gap-Buffer Code Editor, Reactive DAG & Chord Keymaps
+
+- **2-Pass CSS Flexbox Solver (`src/flexbox.zig`)**: Strictly bounded 2,048-node flat `MfFlexTree` with bottom-up intrinsic measurement (`MfFlexMeasureFn` / `mf_ui_flex_measure_text`), top-down multi-line wrap & iterative min/max freeze redistribution, Retina pixel snapping, and deepest-node hit testing (**22.13 µs** for 1,021 nodes).
+- **Gap-Buffer Multi-Line Text Engine & 5-Language Syntax Highlighter (`src/text_buffer.zig`)**: Bounded 4 MiB Gap Buffer (**42.43 ns/edit**), incremental + 16-byte NEON newline index, grapheme-cluster-safe navigation, 512-op / 64 KiB coalescing Undo/Redo ring, bracket matching, 128 diagnostic spans, and single-pass zero-alloc syntax tokenizer (`PLAIN`, `ZIG`, `C_OBJC`, `JSON`, `MARKDOWN`, **42.63 M tokens/s**), integrated in `MFUICtx codeEditor:`.
+- **Reactive Signal DAG & Hierarchical Chord Keymap (`src/reactive.zig`)**: 256-slot generational `MfSignalStore` with 4×64-bit bitset cycle-checked DAG edges, topological derived flush (**93.8 ns/op**), 64 observers, and immediate `wake_cb` → `[MFMetalContext wake]` for 0% idle auto-wake; 256-binding `MfKeymap` supporting 2-stroke `⌘K ⌘S` chords, timeout, context specificity (`editor.code` > `editor` > `global`), and macOS HIG formatting (`⌃ ⌥ ⇧ ⌘`, **18.8 ns/dispatch**).
+
+---
+
+## 10. Hardened Allocators, ARM64 NEON SIMD, 120Hz Physics, Concurrency & Telemetry
+
+- **Memory Allocators (`src/memory.zig`)**: Double-buffered 64B-aligned `FrameArena`, guard-canaried (`MFSLABHD`/`MFSLABTL`) generational `SlabPool` (**188.74 M pairs/s**), comptime `FixedPool(T, cap)`, and O(1) FNV-1a `StringInterner` (**92.44 M lookups/s**).
+- **Fixed GPU & UI Queues**: `MFMetalContext` owns fixed capacities (`MF_MAX_SDF = 2048`, `MF_MAX_OV_SDF = 512`, `MF_MAX_LINES = 1024`, `MF_MAX_OV_LINES = 256`, `MF_MAX_QUADS = 1024`, `MF_MAX_OV_QUADS = 512`, `MF_MAX_PART_GPU = 512`, `MF_MAX_VEC_VERTS = 32768`, `MF_MAX_VEC_INDICES = 65536`, `MF_MAX_OV_VEC_VERTS = 8192`, `MF_MAX_OV_VEC_INDICES = 16384`, `MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`, `MF_MAX_CLIP_BATCHES = 512`). `MFUICtx` owns a 512-slot FNV-1a open-addressing widget table (`MF_UI_WIDGET_HASH_SIZE = 1024`), 32 scroll states, 4 toasts, 256 a11y nodes, a 16-level `MfStyleStack`, reusable SVG/chart scratch buffers, and an embedded 2,048-node `MfFlexTree`.
+- **ARM64 NEON SIMD, 120Hz Physics, Concurrency & Telemetry**: Finite-guarded `@Vector(4, f32)` / `@Vector(16, u8)` primitives (`cull_rects` **1,573.7 M rects/s**, `minmax_f32` **38.46 GB/s**, `is_ascii` **64.33 GB/s**), exact closed-form springs + `MfScrollView` rubber-band physics, overflow-safe `f64` 1M-row `VirtualList`, wait-free `SpscRing` / `TripleBuffer`, Vyukov `MpscQueue` (**6.94 M msgs/s**), `JobPool.parallel_for` (**4.45x** speedup), and `mach_absolute_time` `MfFrameProfiler` + `MFMetalStats` + `MfSafetyStats` rendered live in `PerfHUD` and `safetyBadge:`.
