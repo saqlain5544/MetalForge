@@ -8,16 +8,117 @@
 #include <stdio.h>
 #include <string.h>
 
-#define MF_UI_WIDGET_HASH_MASK (MF_UI_WIDGET_HASH_SIZE - 1u)
-#define MF_UI_HASH_EMPTY       ((int16_t)-1)
-#define MF_CMD_MAX_MATCHES     128
-#define MF_UI_MAX_CODE_EDITORS 8
-#define MF_UI_CODE_LINE_CAP    2048
-#define MF_UI_CODE_CLIP_CAP    4096
+#define MF_UI_WIDGET_HASH_MASK    (MF_UI_WIDGET_HASH_SIZE - 1u)
+#define MF_UI_HASH_EMPTY          ((int16_t)-1)
+#define MF_CMD_MAX_MATCHES        128
+#define MF_UI_MAX_CODE_EDITORS    8
+#define MF_UI_CODE_LINE_CAP       2048
+#define MF_UI_CODE_CLIP_CAP       4096
+#define MF_UI_SVG_MAX_PTS         1024
+#define MF_UI_SVG_MAX_SUBPATHS    64
+#define MF_UI_SVG_MAX_STROKE_VTX  4096
+#define MF_UI_SVG_MAX_INDICES     12288
+#define MF_UI_VEC_MAX_VERTS       4096
+#define MF_UI_CHART_MAX_PTS       512
+#define MF_UI_FFT_MAX_N           512
+#define MF_UI_FFT_MAX_BINS        (MF_UI_FFT_MAX_N / 2 + 1)
+#define MF_UI_SPECTRUM_BANDS      64
+#define MF_UI_MAX_SPECTRUMS       4
 
 static inline float mf_ui_clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
+
+static inline simd_float4 mf_c4_to_f4(MfColor4 c) {
+    return simd_make_float4(c.r, c.g, c.b, c.a);
+}
+
+static inline MfColor4 mf_f4_to_c4(simd_float4 c) {
+    return (MfColor4){ c.x, c.y, c.z, c.w };
+}
+
+static inline BOOL mf_ui_is_finite_f4(simd_float4 v) {
+    return isfinite(v.x) && isfinite(v.y) && isfinite(v.z) && isfinite(v.w);
+}
+
+static BOOL mf_ui_guard_rect(simd_float4 r) {
+    if (!mf_ui_is_finite_f4(r)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return NO;
+    }
+    if (r.z <= 0.0f || r.w <= 0.0f) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return NO;
+    }
+    return YES;
+}
+
+static simd_float4 mf_ui_pick_readable_ink(simd_float4 bg) {
+    MfColor4 white = { 1.0f, 1.0f, 1.0f, 1.0f };
+    MfColor4 ink   = { 0.05f, 0.06f, 0.08f, 1.0f };
+    MfColor4 bgc   = mf_f4_to_c4(bg);
+    float cw = mf_style_contrast_ratio(white, bgc);
+    float cb = mf_style_contrast_ratio(ink, bgc);
+    return (cw >= cb) ? simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f)
+                      : simd_make_float4(0.05f, 0.06f, 0.08f, 1.0f);
+}
+
+static MfTheme mf_ui_theme_from_spec(const MfThemeSpec *spec) {
+    simd_float4 bg = mf_c4_to_f4(spec->bg);
+    simd_float4 surf = mf_c4_to_f4(spec->surface);
+    simd_float4 elev = mf_c4_to_f4(spec->elevated);
+    simd_float4 acc = mf_c4_to_f4(spec->accent);
+    float lum = 0.2126f * bg.x + 0.7152f * bg.y + 0.0722f * bg.z;
+    bool isDark = (lum < 0.45f);
+    return (MfTheme){
+        .dark             = isDark,
+        .bg               = bg,
+        .surface          = surf,
+        .surface_elevated = elev,
+        .pill             = elev,
+        .border           = mf_c4_to_f4(spec->border),
+        .text_primary     = mf_c4_to_f4(spec->text_primary),
+        .text_muted       = mf_c4_to_f4(spec->text_muted),
+        .accent           = acc,
+        .accent_soft      = simd_make_float4(acc.x, acc.y, acc.z, isDark ? 0.22f : 0.14f),
+        .success          = mf_c4_to_f4(spec->success),
+        .warning          = mf_c4_to_f4(spec->warning),
+        .danger           = mf_c4_to_f4(spec->danger)
+    };
+}
+
+MfBoxStyle mf_box_style_from_theme(const MfThemeSpec *spec) {
+    MfBoxStyle out;
+    memset(&out, 0, sizeof(out));
+    if (!spec) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        MfThemeSpec fallback = mf_style_preset(MF_STYLE_LIQUID_GLASS);
+        spec = &fallback;
+    }
+    out.fill            = mf_c4_to_f4(spec->surface);
+    out.secondary       = mf_c4_to_f4(spec->elevated);
+    out.border          = mf_c4_to_f4(spec->border);
+    out.shadow_color    = mf_c4_to_f4(spec->shadow);
+    out.border_width    = spec->border_width;
+    out.radius          = spec->radius_md;
+    out.shadow_offset_x = spec->shadow_offset_x;
+    out.shadow_offset_y = spec->shadow_offset_y;
+    out.shadow_blur     = spec->shadow_blur;
+    out.backdrop_blur   = spec->backdrop_blur;
+    out.material        = (MfMaterialStyle)spec->material_style;
+    out.hard_shadow     = spec->hard_shadow;
+    out.gradient_v      = false;
+    out.gradient_h      = false;
+    return out;
+}
+
+typedef struct {
+    uint64_t id;
+    float    bandVal[MF_UI_SPECTRUM_BANDS];
+    float    bandPeak[MF_UI_SPECTRUM_BANDS];
+    uint32_t last_frame;
+    bool     used;
+} MfSpectrumSlot;
 
 simd_float4 mf_ui_color_mix(simd_float4 a, simd_float4 b, float t) {
     if (t <= 0.0001f) return a;
@@ -282,8 +383,44 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     int  _overlayDepth;
     BOOL _overlayActivePrev;
     BOOL _overlayActiveCur;
+    int  _drawerDepth;
+    int  _modalDepth;
+    int  _cmdPaletteDepth;
+
     MfTheme _baseTheme;
     MfA11yTree _a11y;
+
+    /* MetalForge v4.0 Any-Style Design Token Engine & Scoped Style Stack */
+    MfStyleStack _styleStack;
+    MfThemeSpec  _styleSpec;
+    BOOL         _hasStyleSpec;
+    BOOL         _styleHasSpecStack[MF_STYLE_STACK_MAX_DEPTH];
+    MfTheme      _preStyleLegacyTheme;
+    uint32_t     _frameBaseStyleDepth;
+    BOOL         _frameBaseHasStyleSpec;
+
+    /* Strictly bounded zero-alloc SVG, Vector Mesh, Chart & FFT Scratch Buffers */
+    MfSvgPoint        _svgPts[MF_UI_SVG_MAX_PTS];
+    MfSvgSubpath      _svgSubpaths[MF_UI_SVG_MAX_SUBPATHS];
+    MfSvgStrokeVertex _svgStrokeVerts[MF_UI_SVG_MAX_STROKE_VTX];
+    uint32_t          _svgIndices[MF_UI_SVG_MAX_INDICES];
+    MfVecVertex       _vecVerts[MF_UI_VEC_MAX_VERTS];
+    MfChartPoint      _chartPts[MF_UI_CHART_MAX_PTS];
+    simd_float2       _chartScreenPts[MF_UI_CHART_MAX_PTS];
+    float             _fftSamples[MF_UI_FFT_MAX_N];
+    float             _fftMagLin[MF_UI_FFT_MAX_BINS];
+    float             _fftMagDb[MF_UI_FFT_MAX_BINS];
+    MfSpectrumSlot    _spectrumPool[MF_UI_MAX_SPECTRUMS];
+
+    /* Interactive Node-Graph drag & Bezier wire creation state */
+    uint64_t _graphDragWid;
+    int32_t  _graphDragNodeId;
+    float    _graphDragOffX;
+    float    _graphDragOffY;
+    uint64_t _graphWireWid;
+    int32_t  _graphWireFromPort;
+    float    _graphCycleFlashT;
+    float    _graphPhase;
 }
 
 - (BOOL)needsAnimation { return _needsAnim; }
@@ -295,6 +432,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (void)setTheme:(MfTheme)theme {
     _baseTheme = theme;
     _theme = theme;
+    _hasStyleSpec = NO;
 }
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)gfx {
@@ -302,12 +440,24 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         _gfx = gfx;
         _baseTheme = mf_theme_light(0x0284C7);
         _theme = _baseTheme;
+        _preStyleLegacyTheme = _baseTheme;
+        _styleSpec = mf_style_preset(MF_STYLE_LIQUID_GLASS);
+        mf_style_stack_init(&_styleStack, &_styleSpec);
+        _hasStyleSpec = NO;
+        _styleHasSpecStack[0] = NO;
+        _frameBaseStyleDepth = 1u;
+        _frameBaseHasStyleSpec = NO;
+        _graphDragNodeId = -1;
+        _graphWireFromPort = -1;
         _soundEnabled = YES;
         _hapticsEnabled = YES;
         _fontScale = 1.0f;
         _stateCount = 0;
         _uiFrameCounter = 0;
         _scrollDepth = 0;
+        _drawerDepth = 0;
+        _modalDepth = 0;
+        _cmdPaletteDepth = 0;
         _desiredCursor = MF_CURSOR_ARROW;
         _lastCursor = MF_CURSOR_ARROW;
         for (uint32_t i = 0; i < MF_UI_WIDGET_HASH_SIZE; i++) {
@@ -396,6 +546,9 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 
 - (float)scaledFont:(float)basePt {
     float sc = _fontScale > 0.5f ? fminf(_fontScale, 1.6f) : 1.0f;
+    if (_hasStyleSpec && isfinite(_styleSpec.font_scale) && _styleSpec.font_scale > 0.5f) {
+        sc *= fminf(1.5f, _styleSpec.font_scale);
+    }
     return basePt * sc;
 }
 
@@ -523,16 +676,34 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     _overlayMode = NO;
     _overlayDepth = 0;
     _scrollDepth = 0;
+    _drawerDepth = 0;
+    _modalDepth = 0;
+    _cmdPaletteDepth = 0;
     _overlayActivePrev = _overlayActiveCur;
     _overlayActiveCur = NO;
+    _frameBaseStyleDepth = mf_style_stack_depth(&_styleStack);
+    if (_frameBaseStyleDepth == 0u) {
+        mf_style_stack_init(&_styleStack, &_styleSpec);
+        _frameBaseStyleDepth = 1u;
+    }
+    _frameBaseHasStyleSpec = _hasStyleSpec;
+    _graphPhase += _dt;
+    if (_graphCycleFlashT > 0.0f) {
+        _graphCycleFlashT = fmaxf(0.0f, _graphCycleFlashT - _dt);
+        if (_graphCycleFlashT > 0.0f) _needsAnim = YES;
+    }
     mf_a11y_begin_frame(&_a11y);
     _a11y.prefs.reduced_motion = _reducedMotion ? true : false;
     _a11y.prefs.high_contrast  = _highContrast ? true : false;
     _a11y.prefs.font_scale     = _fontScale;
 
-    /* Start from base theme each frame so disabling highContrast restores original colors */
-    _theme = _baseTheme;
-    if (_highContrast) {
+    /* Start from active theme spec or legacy base theme each frame */
+    if (_hasStyleSpec) {
+        _theme = mf_ui_theme_from_spec(&_styleSpec);
+    } else {
+        _theme = _baseTheme;
+    }
+    if (_highContrast && (!_hasStyleSpec || _styleSpec.preset_id != MF_STYLE_HIGH_CONTRAST_AAA)) {
         _theme.border = _theme.dark ? mf_rgba(0x64748B, 1.0f) : mf_rgba(0x334155, 1.0f);
         _theme.text_muted = _theme.dark ? mf_rgba(0xCBD5E1, 1.0f) : mf_rgba(0x334155, 1.0f);
     }
@@ -558,11 +729,45 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 }
 
 - (void)endFrame {
-    /* Safety unwind if caller forgot endScrollArea */
+    /* Crash-proof end-of-frame unwinding of all unbalanced scopes */
     while (_scrollDepth > 0) {
         MfActiveScrollFrame f = _scrollStack[--_scrollDepth];
         if (f.usesRoundedClip) [_gfx popRoundedClipRect];
         else [_gfx popClipRect];
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
+    while (_cmdPaletteDepth > 0) {
+        _cmdPaletteDepth--;
+        [self popOverlayMode];
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
+    while (_modalDepth > 0) {
+        _modalDepth--;
+        [self popOverlayMode];
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
+    while (_drawerDepth > 0) {
+        _drawerDepth--;
+        [self popOverlayMode];
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
+    while (_overlayDepth > 0) {
+        [self popOverlayMode];
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
+    uint32_t curStyleDepth = mf_style_stack_depth(&_styleStack);
+    if (curStyleDepth > _frameBaseStyleDepth) {
+        while (mf_style_stack_depth(&_styleStack) > _frameBaseStyleDepth) {
+            mf_style_stack_pop(&_styleStack);
+            mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+        }
+        _styleSpec = mf_style_stack_current(&_styleStack);
+        _hasStyleSpec = _frameBaseHasStyleSpec;
+        if (_hasStyleSpec) {
+            _theme = mf_ui_theme_from_spec(&_styleSpec);
+        } else {
+            _theme = _baseTheme;
+        }
     }
 
     [self drawToasts];
@@ -685,7 +890,8 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     simd_float4 bord = _theme.border;
     simd_float4 txt  = _theme.text_primary;
     MfMaterialMode mode = MF_MAT_FLAT;
-    float rad = (var == MF_BTN_PILL) ? dr.w * 0.5f : 8.0f;
+    float rad = (var == MF_BTN_PILL) ? dr.w * 0.5f : (_hasStyleSpec ? fminf(dr.w * 0.5f, _styleSpec.radius_md) : 8.0f);
+    float bw  = (var == MF_BTN_GHOST ? 0.0f : [self borderW:(_hasStyleSpec ? _styleSpec.border_width : 1.0f)]);
 
     if (var == MF_BTN_PRIMARY) {
         simd_float4 hoverAcc = simd_make_float4(fminf(1.0f, _theme.accent.x * 1.12f),
@@ -693,24 +899,46 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                                                 fminf(1.0f, _theme.accent.z * 1.12f), 1.0f);
         fill = mf_ui_color_mix(_theme.accent, hoverAcc, st->hover_t);
         sec  = simd_make_float4(fill.x * 0.86f, fill.y * 0.86f, fill.z * 0.86f, 1.0f);
-        bord = simd_make_float4(1, 1, 1, _highContrast ? 0.45f : 0.14f);
-        txt  = mf_rgba(0xFFFFFF, 1.0f);
-        mode = MF_MAT_GRADIENT_V;
+        bord = _hasStyleSpec ? mf_c4_to_f4(_styleSpec.border) : simd_make_float4(1, 1, 1, _highContrast ? 0.45f : 0.14f);
+        txt  = _hasStyleSpec ? mf_ui_pick_readable_ink(fill) : mf_rgba(0xFFFFFF, 1.0f);
+        if (_hasStyleSpec && (_styleSpec.material_style == MF_MATERIAL_BEVEL || _styleSpec.material_style == MF_MATERIAL_ALUMINUM)) {
+            mode = MF_MAT_BEVEL_KEY;
+        } else if (_hasStyleSpec && _styleSpec.hard_shadow) {
+            mode = MF_MAT_FLAT;
+        } else {
+            mode = MF_MAT_GRADIENT_V;
+        }
     } else if (var == MF_BTN_DANGER) {
         fill = mf_ui_color_mix(_theme.danger, mf_rgba(0xDC2626, 1.0f), st->hover_t);
         sec  = fill;
-        bord = simd_make_float4(0);
-        txt  = mf_rgba(0xFFFFFF, 1.0f);
+        bord = _hasStyleSpec && _styleSpec.hard_shadow ? mf_c4_to_f4(_styleSpec.border) : simd_make_float4(0);
+        txt  = _hasStyleSpec ? mf_ui_pick_readable_ink(fill) : mf_rgba(0xFFFFFF, 1.0f);
     } else if (var == MF_BTN_GHOST) {
         fill = simd_make_float4(_theme.pill.x, _theme.pill.y, _theme.pill.z, st->hover_t * 0.9f);
         bord = simd_make_float4(0);
     } else {
         fill = mf_ui_color_mix(_theme.surface, _theme.pill, st->hover_t);
         bord = mf_ui_color_mix(_theme.border, _theme.accent, st->hover_t * 0.65f);
+        if (_hasStyleSpec) {
+            if (_styleSpec.material_style == MF_MATERIAL_BEVEL || _styleSpec.material_style == MF_MATERIAL_ALUMINUM) {
+                mode = MF_MAT_BEVEL_KEY;
+            } else if (_styleSpec.material_style == MF_MATERIAL_GLASS || _styleSpec.material_style == MF_MATERIAL_BACKDROP_BLUR) {
+                mode = MF_MAT_GLASS;
+            }
+        }
+    }
+
+    if (_hasStyleSpec && _styleSpec.hard_shadow && var != MF_BTN_GHOST && _styleSpec.shadow.a > 0.001f) {
+        float pressFade = 1.0f - st->press_t * 0.7f;
+        float ox = fmaxf(2.0f, _styleSpec.shadow_offset_x * 0.75f) * pressFade;
+        float oy = fmaxf(2.0f, _styleSpec.shadow_offset_y * 0.75f) * pressFade;
+        [_gfx drawRoundedRect:simd_make_float4(dr.x + ox, dr.y + oy, dr.z, dr.w)
+                         fill:mf_c4_to_f4(_styleSpec.shadow) border:simd_make_float4(0)
+                       radius:rad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
     }
 
     MfRectStyle rs = { .fill = fill, .secondary = sec, .border = bord,
-                       .radius = rad, .border_width = (var == MF_BTN_GHOST ? 0.0f : [self borderW:1.0f]),
+                       .radius = rad, .border_width = bw,
                        .softness = 0.85f, .mode = mode, .extra = simd_make_float4(0) };
     [_gfx drawRect:dr style:rs clip:mf_no_clip() overlay:_overlayMode];
     [_gfx drawText:label x:(dr.x + dr.z * 0.5f) y:(dr.y + dr.w * 0.5f) align:MF_ALIGN_CENTER
@@ -760,17 +988,41 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     float sx = r.x + r.z - swW;
     float sy = r.y + (r.w - swH) * 0.5f;
     simd_float4 trackCol = mf_ui_color_mix(_theme.pill, _theme.accent, t);
-    simd_float4 trackBord = mf_ui_color_mix(_theme.border, _theme.accent, t);
+    simd_float4 trackBord = _hasStyleSpec ? mf_c4_to_f4(_styleSpec.border) : mf_ui_color_mix(_theme.border, _theme.accent, t);
+    float trackRad = _hasStyleSpec ? ((_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f) ? fminf(4.0f, _styleSpec.radius_sm) : 12.0f) : 12.0f;
+    float trackBw  = [self borderW:(_hasStyleSpec ? _styleSpec.border_width : 1.0f)];
+
+    if (_hasStyleSpec && _styleSpec.hard_shadow && _styleSpec.shadow.a > 0.001f) {
+        [_gfx drawRoundedRect:simd_make_float4(sx + 2.0f, sy + 2.0f, swW, swH)
+                         fill:mf_c4_to_f4(_styleSpec.shadow) border:simd_make_float4(0)
+                       radius:trackRad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+    }
     [_gfx drawRoundedRect:simd_make_float4(sx, sy, swW, swH) fill:trackCol border:trackBord
-                   radius:12.0f borderWidth:[self borderW:1.0f] clip:mf_no_clip() overlay:_overlayMode];
+                   radius:trackRad borderWidth:trackBw clip:mf_no_clip() overlay:_overlayMode];
 
     float knobR = 18.0f;
     float kx = sx + 3.0f + t * (swW - knobR - 6.0f);
     float ky = sy + 3.0f;
-    [_gfx drawElevatedCard:simd_make_float4(kx, ky, knobR, knobR) fill:mf_rgba(0xFFFFFF, 1.0f)
-                    border:simd_make_float4(0, 0, 0, 0.08f) radius:9.0f elevation:3.0f
-                      dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
-    [self drawFocusRingForId:st->id rect:simd_make_float4(sx, sy, swW, swH) radius:12.0f];
+    if (_hasStyleSpec) {
+        float knobRad = (_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f) ? fminf(3.0f, _styleSpec.radius_sm) : 9.0f;
+        simd_float4 knobFill = (_styleSpec.preset_id == MF_STYLE_HIGH_CONTRAST_AAA)
+            ? (t > 0.5f ? mf_rgba(0x000000, 1.0f) : mf_rgba(0xFFFFFF, 1.0f))
+            : mf_rgba(0xFFFFFF, 1.0f);
+        MfMaterialMode kmode = (_styleSpec.material_style == MF_MATERIAL_BEVEL || _styleSpec.material_style == MF_MATERIAL_ALUMINUM)
+            ? MF_MAT_BEVEL_KEY : MF_MAT_FLAT;
+        MfRectStyle ks = {
+            .fill = knobFill, .secondary = knobFill,
+            .border = _styleSpec.hard_shadow ? mf_c4_to_f4(_styleSpec.border) : simd_make_float4(0, 0, 0, 0.14f),
+            .radius = knobRad, .border_width = _styleSpec.hard_shadow ? fminf(2.0f, _styleSpec.border_width) : 0.75f,
+            .softness = 0.8f, .mode = kmode, .extra = simd_make_float4(0)
+        };
+        [_gfx drawRect:simd_make_float4(kx, ky, knobR, knobR) style:ks clip:mf_no_clip() overlay:_overlayMode];
+    } else {
+        [_gfx drawElevatedCard:simd_make_float4(kx, ky, knobR, knobR) fill:mf_rgba(0xFFFFFF, 1.0f)
+                        border:simd_make_float4(0, 0, 0, 0.08f) radius:9.0f elevation:3.0f
+                          dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
+    }
+    [self drawFocusRingForId:st->id rect:simd_make_float4(sx, sy, swW, swH) radius:trackRad];
     return changed;
 }
 
@@ -827,19 +1079,41 @@ void mf_ui_flex_measure_text(uint32_t node_id,
               clip:mf_no_clip() overlay:_overlayMode];
 
     /* Track + Active Fill */
-    [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - 3.0f, r.z, 6.0f) fill:_theme.pill border:_theme.border
-                   radius:3.0f borderWidth:[self borderW:0.5f] clip:mf_no_clip() overlay:_overlayMode];
-    float fillW = fmaxf(6.0f, r.z * norm);
-    [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - 3.0f, fillW, 6.0f) fill:_theme.accent border:simd_make_float4(0)
-                   radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+    float trackH = (_hasStyleSpec && _styleSpec.hard_shadow) ? 8.0f : 6.0f;
+    float trackRad = (_hasStyleSpec && (_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f)) ? fminf(2.0f, _styleSpec.radius_sm) : (trackH * 0.5f);
+    float trackBw = [self borderW:(_hasStyleSpec ? fminf(2.0f, _styleSpec.border_width) : 0.5f)];
+    [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - trackH * 0.5f, r.z, trackH) fill:_theme.pill border:_theme.border
+                   radius:trackRad borderWidth:trackBw clip:mf_no_clip() overlay:_overlayMode];
+    float fillW = fmaxf(trackH, r.z * norm);
+    [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - trackH * 0.5f, fillW, trackH) fill:_theme.accent border:simd_make_float4(0)
+                   radius:trackRad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
 
     /* Thumb */
     float thumbD = (_activeDragId == h) ? 18.0f : (hov ? 16.5f : 15.0f);
     float tx = r.x + r.z * norm - thumbD * 0.5f;
     float ty = trackY - thumbD * 0.5f;
-    [_gfx drawElevatedCard:simd_make_float4(tx, ty, thumbD, thumbD) fill:mf_rgba(0xFFFFFF, 1.0f)
-                    border:_theme.accent radius:(thumbD * 0.5f) elevation:4.0f
-                      dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
+    if (_hasStyleSpec) {
+        float thumbRad = (_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f) ? fminf(3.0f, _styleSpec.radius_sm) : (thumbD * 0.5f);
+        if (_styleSpec.hard_shadow && _styleSpec.shadow.a > 0.001f) {
+            [_gfx drawRoundedRect:simd_make_float4(tx + 2.0f, ty + 2.0f, thumbD, thumbD)
+                             fill:mf_c4_to_f4(_styleSpec.shadow) border:simd_make_float4(0)
+                           radius:thumbRad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        }
+        MfMaterialMode tmode = (_styleSpec.material_style == MF_MATERIAL_BEVEL || _styleSpec.material_style == MF_MATERIAL_ALUMINUM)
+            ? MF_MAT_BEVEL_KEY : MF_MAT_FLAT;
+        simd_float4 tfill = (_styleSpec.preset_id == MF_STYLE_TACTILE_HARDWARE) ? mf_c4_to_f4(_styleSpec.elevated) : mf_rgba(0xFFFFFF, 1.0f);
+        simd_float4 tbord = _styleSpec.hard_shadow ? mf_c4_to_f4(_styleSpec.border) : _theme.accent;
+        MfRectStyle ts = {
+            .fill = tfill, .secondary = tfill, .border = tbord,
+            .radius = thumbRad, .border_width = [self borderW:fmaxf(1.25f, _styleSpec.border_width)],
+            .softness = 0.8f, .mode = tmode, .extra = simd_make_float4(0)
+        };
+        [_gfx drawRect:simd_make_float4(tx, ty, thumbD, thumbD) style:ts clip:mf_no_clip() overlay:_overlayMode];
+    } else {
+        [_gfx drawElevatedCard:simd_make_float4(tx, ty, thumbD, thumbD) fill:mf_rgba(0xFFFFFF, 1.0f)
+                        border:_theme.accent radius:(thumbD * 0.5f) elevation:4.0f
+                          dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
+    }
     [self drawFocusRingForId:h rect:simd_make_float4(r.x, trackY - 9.0f, r.z, 18.0f) radius:9.0f];
     return changed;
 }
@@ -1131,9 +1405,33 @@ void mf_ui_flex_measure_text(uint32_t node_id,
  * 8. Badges, Progress Bars, GPU Radial Rings, Sparklines & Bar Charts
  * ========================================================================= */
 - (void)badge:(const char *)label x:(float)x y:(float)y colorHex:(uint32_t)hex {
-    float tw = [_gfx measureTextWidth:label font:MF_FONT_SANS size:10.5f bold:YES];
-    float bw = tw + 16.0f, bh = 20.0f;
+    float fontSz = _hasStyleSpec ? [self scaledFont:10.5f] : 10.5f;
+    float tw = [_gfx measureTextWidth:label font:MF_FONT_SANS size:fontSz bold:YES];
+    float bw = tw + 16.0f, bh = _hasStyleSpec ? fmaxf(20.0f, fontSz + 10.0f) : 20.0f;
     simd_float4 base = mf_rgba(hex, 1.0f);
+    if (_hasStyleSpec) {
+        float rad = (_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f) ? _styleSpec.radius_sm : (bh * 0.5f);
+        float borderW = fminf(2.0f, _styleSpec.border_width);
+        simd_float4 bg = _styleSpec.hard_shadow
+            ? base
+            : simd_make_float4(base.x, base.y, base.z, _theme.dark ? 0.22f : 0.14f);
+        simd_float4 bd = _styleSpec.hard_shadow
+            ? mf_c4_to_f4(_styleSpec.border)
+            : (_styleSpec.preset_id == MF_STYLE_HIGH_CONTRAST_AAA
+                ? base
+                : simd_make_float4(base.x, base.y, base.z, 0.55f));
+        simd_float4 tc = _styleSpec.hard_shadow ? mf_ui_pick_readable_ink(bg) : base;
+        if (_styleSpec.hard_shadow && _styleSpec.shadow.a > 0.001f) {
+            [_gfx drawRoundedRect:simd_make_float4(x + 2.0f, y + 2.0f, bw, bh)
+                             fill:mf_c4_to_f4(_styleSpec.shadow) border:simd_make_float4(0)
+                           radius:rad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        }
+        [_gfx drawRoundedRect:simd_make_float4(x, y, bw, bh) fill:bg border:bd
+                       radius:rad borderWidth:borderW clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawText:label x:(x + bw * 0.5f) y:(y + bh * 0.5f) align:MF_ALIGN_CENTER
+                  font:MF_FONT_SANS size:fontSz bold:YES color:tc alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        return;
+    }
     simd_float4 bg = simd_make_float4(base.x, base.y, base.z, _theme.dark ? 0.22f : 0.14f);
     simd_float4 bd = simd_make_float4(base.x, base.y, base.z, 0.45f);
     [_gfx drawRoundedRect:simd_make_float4(x, y, bw, bh) fill:bg border:bd
@@ -1854,7 +2152,10 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 }
 
 - (void)endScrollArea {
-    if (_scrollDepth <= 0) return;
+    if (_scrollDepth <= 0) {
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+        return;
+    }
     MfActiveScrollFrame f = _scrollStack[--_scrollDepth];
 
     /* Draw macOS-style overlay scrollbars inside the hardware clip rect (on top of scrolled content) */
@@ -2176,6 +2477,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     if (a < 0.02f) return NO;
 
     [self pushOverlayMode];
+    _cmdPaletteDepth++;
     float vpW = _gfx.viewportWidth, vpH = _gfx.viewportHeight;
 
     /* Dimmed modal scrim */
@@ -2461,13 +2763,47 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 }
 
 - (void)endCommandPalette {
-    [self popOverlayMode];
+    if (_cmdPaletteDepth > 0) {
+        _cmdPaletteDepth--;
+        [self popOverlayMode];
+    } else {
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
 }
 
 /* =========================================================================
  * 15. Card, Tooltip, Toast Queue, Slide-Over Drawer & Modal Dialog
  * ========================================================================= */
 - (void)card:(simd_float4)r title:(const char *)title elevation:(float)elev {
+    if (_hasStyleSpec) {
+        if (!mf_ui_guard_rect(r)) return;
+        MfBoxStyle box = mf_box_style_from_theme(&_styleSpec);
+        if (elev <= 0.0f) {
+            box.shadow_color.w = 0.0f;
+            box.shadow_blur = 0.0f;
+        } else if (!box.hard_shadow && box.shadow_blur > 0.0f) {
+            box.shadow_blur = fmaxf(4.0f, box.shadow_blur * fminf(1.5f, elev / 10.0f));
+        }
+        /* Keep base-layer card children un-occluded: use MF_MATERIAL_GLASS on base layer, Dual-Kawase on overlay */
+        if (box.material == MF_MATERIAL_BACKDROP_BLUR && !_overlayMode) {
+            box.material = MF_MATERIAL_GLASS;
+        }
+        [self styledBox:r spec:&box];
+        /* Subtle Cyberpunk HUD top accent bar */
+        if (_styleSpec.preset_id == MF_STYLE_CYBERPUNK_HUD) {
+            float barW = fminf(r.z * 0.36f, 96.0f);
+            [_gfx drawRoundedRect:simd_make_float4(r.x + 1.5f, r.y + 1.0f, barW, 2.5f)
+                             fill:mf_c4_to_f4(_styleSpec.accent) border:simd_make_float4(0)
+                           radius:1.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        }
+        if (title && *title) {
+            [_gfx drawText:title x:(r.x + 16.0f) y:(r.y + 20.0f) align:MF_ALIGN_LEFT
+                      font:(_styleSpec.preset_id == MF_STYLE_CYBERPUNK_HUD || _styleSpec.preset_id == MF_STYLE_TACTILE_HARDWARE ? MF_FONT_MONO : MF_FONT_SANS)
+                      size:[self scaledFont:13.0f] bold:YES color:_theme.text_primary alpha:1.0f
+                      clip:mf_no_clip() overlay:_overlayMode];
+        }
+        return;
+    }
     [_gfx drawElevatedCard:r fill:_theme.surface border:_theme.border radius:12.0f
                  elevation:elev dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
     if (title && *title) {
@@ -2561,6 +2897,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     if (a < 0.01f) return -9999.0f;
 
     [self pushOverlayMode];
+    _drawerDepth++;
     float vpW = _gfx.viewportWidth, vpH = _gfx.viewportHeight;
     /* Dimmed backdrop */
     [_gfx drawRoundedRect:simd_make_float4(0, 0, vpW, vpH)
@@ -2587,7 +2924,12 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 }
 
 - (void)endDrawer {
-    [self popOverlayMode];
+    if (_drawerDepth > 0) {
+        _drawerDepth--;
+        [self popOverlayMode];
+    } else {
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
 }
 
 - (BOOL)beginModal:(const char *)wid open:(BOOL *)open size:(simd_float2)sz title:(const char *)title
@@ -2602,6 +2944,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     if (a < 0.02f) return NO;
 
     [self pushOverlayMode];
+    _modalDepth++;
     float vpW = _gfx.viewportWidth, vpH = _gfx.viewportHeight;
     [_gfx drawRoundedRect:simd_make_float4(0, 0, vpW, vpH)
                      fill:simd_make_float4(0.01f, 0.02f, 0.06f, 0.52f * a)
@@ -2643,7 +2986,12 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 }
 
 - (void)endModal {
-    [self popOverlayMode];
+    if (_modalDepth > 0) {
+        _modalDepth--;
+        [self popOverlayMode];
+    } else {
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
 }
 
 /* =========================================================================
@@ -3763,6 +4111,1449 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                          focused:(BOOL *)focused {
     MfCodeEditorConfig cfg = mf_code_editor_config_default(lang);
     return [self _codeEditorImpl:wid rect:rect buffer:buffer config:cfg scroll:scroll focused:focused];
+}
+
+/* =========================================================================
+ * 19. Universal Any-Style Design Token Engine & Live Safety Auditor Badge
+ * ========================================================================= */
+- (void)_syncThemeFromActiveStyle {
+    if (_hasStyleSpec) {
+        _theme = mf_ui_theme_from_spec(&_styleSpec);
+        if (_highContrast && _styleSpec.preset_id != MF_STYLE_HIGH_CONTRAST_AAA) {
+            _theme.border = _theme.dark ? mf_rgba(0x64748B, 1.0f) : mf_rgba(0x334155, 1.0f);
+            _theme.text_muted = _theme.dark ? mf_rgba(0xCBD5E1, 1.0f) : mf_rgba(0x334155, 1.0f);
+        }
+    } else {
+        _theme = _baseTheme;
+    }
+}
+
+- (void)applyStylePreset:(MfStylePresetId)preset {
+    MfThemeSpec spec = mf_style_preset((uint32_t)preset);
+    [self applyThemeSpec:spec];
+}
+
+- (void)applyThemeSpec:(MfThemeSpec)spec {
+    _styleSpec = spec;
+    mf_style_stack_init(&_styleStack, &_styleSpec);
+    _hasStyleSpec = YES;
+    _styleHasSpecStack[0] = YES;
+    _frameBaseStyleDepth = 1u;
+    _frameBaseHasStyleSpec = YES;
+    _baseTheme = mf_ui_theme_from_spec(&_styleSpec);
+    [self _syncThemeFromActiveStyle];
+    if (_gfx) _gfx.clearColor = _theme.bg;
+}
+
+- (void)pushStyle:(MfThemeSpec)spec {
+    uint32_t prevDepth = mf_style_stack_depth(&_styleStack);
+    if (prevDepth == 0u) {
+        mf_style_stack_init(&_styleStack, &_styleSpec);
+        prevDepth = 1u;
+    }
+    if (prevDepth >= MF_STYLE_STACK_MAX_DEPTH) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+    if (!_hasStyleSpec && prevDepth == 1u) {
+        _preStyleLegacyTheme = _baseTheme;
+        _styleHasSpecStack[0] = NO;
+    }
+    if (!mf_style_stack_push(&_styleStack, &spec)) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+    _styleHasSpecStack[prevDepth] = YES;
+    _styleSpec = mf_style_stack_current(&_styleStack);
+    _hasStyleSpec = YES;
+    [self _syncThemeFromActiveStyle];
+}
+
+- (void)popStyle {
+    uint32_t depth = mf_style_stack_depth(&_styleStack);
+    if (depth <= 1u || !mf_style_stack_pop(&_styleStack)) {
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+        return;
+    }
+    uint32_t newDepth = mf_style_stack_depth(&_styleStack);
+    _styleSpec = mf_style_stack_current(&_styleStack);
+    _hasStyleSpec = (newDepth > 0u) ? _styleHasSpecStack[newDepth - 1u] : NO;
+    if (!_hasStyleSpec) {
+        _baseTheme = _preStyleLegacyTheme;
+    }
+    [self _syncThemeFromActiveStyle];
+}
+
+- (MfThemeSpec)currentStyle {
+    if (_hasStyleSpec) return _styleSpec;
+    return mf_style_preset(MF_STYLE_LIQUID_GLASS);
+}
+
+- (void)styledBox:(simd_float4)r spec:(const MfBoxStyle *)box {
+    if (!box) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (!mf_ui_guard_rect(r)) return;
+    if (!mf_ui_is_finite_f4(box->fill) || !mf_ui_is_finite_f4(box->border) ||
+        !mf_ui_is_finite_f4(box->shadow_color) || !mf_ui_is_finite_f4(box->secondary)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return;
+    }
+
+    float rad = isfinite(box->radius) ? fmaxf(0.0f, fminf(box->radius, fminf(r.z, r.w) * 0.5f)) : 0.0f;
+    float bw  = isfinite(box->border_width) ? fmaxf(0.0f, box->border_width) : 0.0f;
+    float ox  = isfinite(box->shadow_offset_x) ? box->shadow_offset_x : 0.0f;
+    float oy  = isfinite(box->shadow_offset_y) ? box->shadow_offset_y : 0.0f;
+    float sb  = isfinite(box->shadow_blur) ? fmaxf(0.0f, box->shadow_blur) : 0.0f;
+
+    /* Elevation shadow: hard Neobrutalist crisp offset OR soft analytic Gaussian drop shadow */
+    if (box->shadow_color.w > 0.001f) {
+        simd_float4 shRect = simd_make_float4(r.x + ox, r.y + oy, r.z, r.w);
+        if (box->hard_shadow) {
+            [_gfx drawRoundedRect:shRect fill:box->shadow_color border:simd_make_float4(0)
+                           radius:rad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        } else if (sb > 0.01f) {
+            MfRectStyle sh = {
+                .fill = box->shadow_color, .secondary = simd_make_float4(0),
+                .border = simd_make_float4(0), .radius = rad, .border_width = 0.0f,
+                .softness = 1.0f, .mode = MF_MAT_SHADOW,
+                .extra = simd_make_float4(sb, 0.0f, 0.0f, 0.0f)
+            };
+            [_gfx drawRect:shRect style:sh clip:mf_no_clip() overlay:_overlayMode];
+        }
+    }
+
+    /* Surface fill + material mode */
+    if (box->material == MF_MATERIAL_BACKDROP_BLUR && !_highContrast) {
+        float blurIn = isfinite(box->backdrop_blur) ? box->backdrop_blur : 1.8f;
+        float blurStr = (blurIn > 4.0f)
+            ? (0.5f + fminf(3.5f, blurIn * 0.1f))
+            : fmaxf(0.5f, fminf(4.0f, blurIn > 0.0f ? blurIn : 1.8f));
+        MfRectStyle bs = {
+            .fill = box->fill,
+            .secondary = box->fill,
+            .border = box->border,
+            .radius = rad,
+            .border_width = bw,
+            .softness = 0.85f,
+            .mode = MF_MAT_BACKDROP_BLUR,
+            .extra = simd_make_float4(blurStr, 1.28f, 0.0f, 0.0f)
+        };
+        [_gfx drawRect:r style:bs clip:mf_no_clip() overlay:_overlayMode];
+        return;
+    }
+
+    MfMaterialMode mode = MF_MAT_FLAT;
+    simd_float4 sec = (box->secondary.w > 0.001f) ? box->secondary : box->fill;
+    switch (box->material) {
+        case MF_MATERIAL_GLASS:
+        case MF_MATERIAL_BACKDROP_BLUR:
+            mode = _highContrast ? MF_MAT_FLAT : MF_MAT_GLASS;
+            break;
+        case MF_MATERIAL_BEVEL:
+            mode = MF_MAT_BEVEL_KEY;
+            break;
+        case MF_MATERIAL_ALUMINUM:
+            mode = MF_MAT_ALUMINUM;
+            break;
+        case MF_MATERIAL_FLAT:
+        default:
+            if (box->gradient_v) mode = MF_MAT_GRADIENT_V;
+            else if (box->gradient_h) mode = MF_MAT_GRADIENT_H;
+            else mode = MF_MAT_FLAT;
+            break;
+    }
+
+    MfRectStyle rs = {
+        .fill = box->fill,
+        .secondary = sec,
+        .border = box->border,
+        .radius = rad,
+        .border_width = bw,
+        .softness = 0.85f,
+        .mode = mode,
+        .extra = simd_make_float4(0)
+    };
+    [_gfx drawRect:r style:rs clip:mf_no_clip() overlay:_overlayMode];
+}
+
+- (void)safetyBadge:(simd_float4)r {
+    if (!mf_ui_guard_rect(r)) return;
+    MfSafetyStats ss = mf_safety_get_stats();
+    MFMetalStats ms = _gfx ? _gfx.stats : (MFMetalStats){0};
+    uint64_t unbal = ss.unbalanced_scopes + ms.unbalancedClipPops;
+    BOOL healthy = (ss.live_resources == 0 && ss.total_faults == 0 && unbal == 0);
+
+    simd_float4 accentCol = healthy
+        ? _theme.success
+        : ((ss.live_resources > 0) ? _theme.danger : _theme.warning);
+
+    float rad = _hasStyleSpec
+        ? ((_styleSpec.hard_shadow || _styleSpec.radius_md <= 4.0f) ? _styleSpec.radius_sm : fminf(r.w * 0.5f, _styleSpec.radius_md))
+        : (r.w * 0.5f);
+
+    if (_hasStyleSpec) {
+        MfBoxStyle bx = mf_box_style_from_theme(&_styleSpec);
+        bx.fill = _styleSpec.hard_shadow ? mf_c4_to_f4(_styleSpec.surface)
+            : simd_make_float4(accentCol.x, accentCol.y, accentCol.z, _theme.dark ? 0.16f : 0.12f);
+        bx.border = _styleSpec.hard_shadow ? mf_c4_to_f4(_styleSpec.border)
+            : simd_make_float4(accentCol.x, accentCol.y, accentCol.z, 0.55f);
+        bx.radius = rad;
+        bx.material = MF_MATERIAL_FLAT;
+        if (bx.hard_shadow) {
+            bx.shadow_offset_x = 2.0f;
+            bx.shadow_offset_y = 2.0f;
+        } else {
+            bx.shadow_color.w = 0.0f;
+        }
+        [self styledBox:r spec:&bx];
+    } else {
+        [_gfx drawRoundedRect:r
+                         fill:simd_make_float4(accentCol.x, accentCol.y, accentCol.z, _theme.dark ? 0.16f : 0.12f)
+                       border:simd_make_float4(accentCol.x, accentCol.y, accentCol.z, 0.50f)
+                       radius:rad borderWidth:[self borderW:1.0f]
+                         clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    float dotD = 7.0f;
+    float dotX = r.x + 10.0f;
+    float dotY = r.y + (r.w - dotD) * 0.5f;
+    [_gfx drawRoundedRect:simd_make_float4(dotX, dotY, dotD, dotD)
+                     fill:accentCol border:simd_make_float4(0)
+                   radius:(dotD * 0.5f) borderWidth:0.0f
+                     clip:mf_no_clip() overlay:_overlayMode];
+
+    char msg[96];
+    snprintf(msg, sizeof(msg), "%llu leaks · %llu faults · %llu unbalanced",
+             (unsigned long long)ss.live_resources,
+             (unsigned long long)ss.total_faults,
+             (unsigned long long)unbal);
+    simd_float4 textCol = (_hasStyleSpec && _styleSpec.hard_shadow) ? _theme.text_primary
+                        : (_theme.dark ? accentCol : _theme.text_primary);
+    [_gfx drawTextClipped:msg x:(dotX + dotD + 7.0f) y:(r.y + r.w * 0.5f)
+                 maxWidth:fmaxf(12.0f, r.z - (dotD + 24.0f))
+                     font:MF_FONT_MONO size:[self scaledFont:10.5f] bold:YES
+                    color:textCol alpha:1.0f overlay:_overlayMode];
+}
+
+/* =========================================================================
+ * 20. Zero-Alloc GPU Vector & SVG Widgets (Scratch Tessellation -> Metal)
+ * ========================================================================= */
+- (void)_submitVecVerts:(uint32_t)vCount indices:(uint32_t)iCount {
+    if (!_gfx || vCount == 0u || iCount < 3u) return;
+    if (_overlayMode) {
+        [_gfx drawOverlayTriangles:_vecVerts vertexCount:vCount indices:_svgIndices indexCount:iCount];
+    } else {
+        [_gfx drawTriangles:_vecVerts vertexCount:vCount indices:_svgIndices indexCount:iCount];
+    }
+}
+
+- (void)_drawPolylinePoints:(const simd_float2 *)pts count:(uint32_t)count
+                  thickness:(float)thick color:(simd_float4)col closed:(BOOL)closed {
+    if (!_gfx || !pts || count < 2u || col.w <= 0.001f || thick <= 0.0f) return;
+    if (!_overlayMode) {
+        [_gfx drawSmoothPolyline:pts count:count thickness:thick color:col closed:closed];
+        return;
+    }
+    uint32_t n = count < MF_UI_SVG_MAX_PTS ? count : MF_UI_SVG_MAX_PTS;
+    for (uint32_t i = 0; i < n; i++) {
+        _svgPts[i] = (MfSvgPoint){ pts[i].x, pts[i].y };
+    }
+    MfSvgStrokeResult sr = mf_svg_tessellate_stroke(
+        _svgPts, n, closed ? true : false, thick,
+        MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.75f,
+        _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+        _svgIndices, MF_UI_SVG_MAX_INDICES);
+    if (sr.vertex_count == 0u || sr.index_count < 3u) return;
+    uint32_t vc = sr.vertex_count < MF_UI_VEC_MAX_VERTS ? sr.vertex_count : MF_UI_VEC_MAX_VERTS;
+    for (uint32_t i = 0; i < vc; i++) {
+        _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
+                                     col, _svgStrokeVerts[i].aa);
+    }
+    [_gfx drawOverlayTriangles:_vecVerts vertexCount:vc indices:_svgIndices indexCount:sr.index_count];
+}
+
+- (void)_renderSvgSubpaths:(const MfSvgPathResult *)pr
+                   viewBox:(simd_float4)vb
+                      rect:(simd_float4)r
+                      fill:(simd_float4)fill
+                    stroke:(simd_float4)stroke
+               strokeWidth:(float)strokeW
+               scaleStroke:(BOOL)scaleStroke
+          autoStrokeOpen:(BOOL)autoStrokeOpen {
+    if (!pr || !pr->valid || pr->vertex_count == 0u || pr->subpath_count == 0u) return;
+
+    float vbX = vb.x, vbY = vb.y, vbW = vb.z, vbH = vb.w;
+    if (vbW <= 0.0f || vbH <= 0.0f) {
+        vbX = pr->min_x;
+        vbY = pr->min_y;
+        vbW = fmaxf(1.0f, pr->max_x - pr->min_x);
+        vbH = fmaxf(1.0f, pr->max_y - pr->min_y);
+    }
+
+    float scale = fminf(r.z / vbW, r.w / vbH);
+    if (!isfinite(scale) || scale <= 0.0f) return;
+    float ox = r.x + (r.z - vbW * scale) * 0.5f - vbX * scale;
+    float oy = r.y + (r.w - vbH * scale) * 0.5f - vbY * scale;
+
+    uint32_t totalV = pr->vertex_count < MF_UI_SVG_MAX_PTS ? pr->vertex_count : MF_UI_SVG_MAX_PTS;
+    for (uint32_t i = 0; i < totalV; i++) {
+        _svgPts[i].x = ox + _svgPts[i].x * scale;
+        _svgPts[i].y = oy + _svgPts[i].y * scale;
+    }
+
+    float effStrokeW = scaleStroke ? (strokeW * scale) : strokeW;
+    uint32_t spCount = pr->subpath_count < MF_UI_SVG_MAX_SUBPATHS ? pr->subpath_count : MF_UI_SVG_MAX_SUBPATHS;
+
+    for (uint32_t s = 0; s < spCount; s++) {
+        MfSvgSubpath sp = _svgSubpaths[s];
+        if (sp.vertex_offset >= totalV || sp.vertex_count == 0u) continue;
+        uint32_t scnt = sp.vertex_count;
+        if (sp.vertex_offset + scnt > totalV) scnt = totalV - sp.vertex_offset;
+        const MfSvgPoint *spts = _svgPts + sp.vertex_offset;
+
+        /* 1. Fill closed subpaths via ear-clipping triangulation */
+        if (fill.w > 0.001f && sp.closed && scnt >= 3u) {
+            uint32_t triIdxN = mf_svg_triangulate(spts, scnt, _svgIndices, MF_UI_SVG_MAX_INDICES);
+            if (triIdxN >= 3u) {
+                uint32_t vc = scnt < MF_UI_VEC_MAX_VERTS ? scnt : MF_UI_VEC_MAX_VERTS;
+                for (uint32_t i = 0; i < vc; i++) {
+                    _vecVerts[i] = mf_vec_vertex(simd_make_float2(spts[i].x, spts[i].y), fill, 1.0f);
+                }
+                [self _submitVecVerts:vc indices:triIdxN];
+            }
+            /* Subtle analytical AA edge fringe for opaque fills when no explicit stroke covers the edge */
+            if (fill.w >= 0.99f && (stroke.w <= 0.001f || effStrokeW <= 0.0f)) {
+                MfSvgStrokeResult fr = mf_svg_tessellate_stroke(
+                    spts, scnt, true, 0.45f,
+                    MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.7f,
+                    _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+                    _svgIndices, MF_UI_SVG_MAX_INDICES);
+                if (fr.vertex_count > 0u && fr.index_count >= 3u) {
+                    uint32_t vc = fr.vertex_count < MF_UI_VEC_MAX_VERTS ? fr.vertex_count : MF_UI_VEC_MAX_VERTS;
+                    for (uint32_t i = 0; i < vc; i++) {
+                        _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
+                                                     fill, _svgStrokeVerts[i].aa);
+                    }
+                    [self _submitVecVerts:vc indices:fr.index_count];
+                }
+            }
+        }
+
+        /* 2. Antialiased stroke pass (explicit stroke, or automatic stroke for open subpaths in filled icon mode) */
+        simd_float4 stCol = stroke;
+        float stW = effStrokeW;
+        if (autoStrokeOpen && !sp.closed && (stCol.w <= 0.001f || stW <= 0.0f) && fill.w > 0.001f) {
+            stCol = fill;
+            stW = fmaxf(1.4f, fminf(r.z, r.w) * 0.085f);
+        }
+        if (stCol.w > 0.001f && stW > 0.0f && scnt >= 2u) {
+            MfSvgStrokeResult sr = mf_svg_tessellate_stroke(
+                spts, scnt, sp.closed, stW,
+                MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.75f,
+                _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+                _svgIndices, MF_UI_SVG_MAX_INDICES);
+            if (sr.vertex_count > 0u && sr.index_count >= 3u) {
+                uint32_t vc = sr.vertex_count < MF_UI_VEC_MAX_VERTS ? sr.vertex_count : MF_UI_VEC_MAX_VERTS;
+                for (uint32_t i = 0; i < vc; i++) {
+                    _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
+                                                 stCol, _svgStrokeVerts[i].aa);
+                }
+                [self _submitVecVerts:vc indices:sr.index_count];
+            }
+        }
+    }
+}
+
+- (void)svgIcon:(MfIconId)icon rect:(simd_float4)r color:(simd_float4)color strokeWidth:(float)strokeW {
+    if (!mf_ui_guard_rect(r)) return;
+    if (!mf_ui_is_finite_f4(color) || !isfinite(strokeW)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return;
+    }
+    const char *pathD = mf_svg_builtin_icon((uint32_t)icon);
+    if (!pathD) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+    float scale = fminf(r.z, r.w) / 24.0f;
+    float tol = fmaxf(0.05f, 0.30f / fmaxf(0.15f, scale));
+    MfSvgPathResult pr = mf_svg_parse_path(pathD, strlen(pathD), tol,
+                                           _svgPts, MF_UI_SVG_MAX_PTS,
+                                           _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+    simd_float4 vb = simd_make_float4(0.0f, 0.0f, 24.0f, 24.0f);
+    if (strokeW > 0.0f) {
+        [self _renderSvgSubpaths:&pr viewBox:vb rect:r
+                            fill:simd_make_float4(0) stroke:color strokeWidth:strokeW
+                     scaleStroke:NO autoStrokeOpen:NO];
+    } else {
+        [self _renderSvgSubpaths:&pr viewBox:vb rect:r
+                            fill:color stroke:simd_make_float4(0) strokeWidth:0.0f
+                     scaleStroke:NO autoStrokeOpen:YES];
+    }
+}
+
+- (void)svgPath:(const char *)pathD viewBox:(simd_float4)vb rect:(simd_float4)r
+           fill:(simd_float4)fill stroke:(simd_float4)stroke strokeWidth:(float)strokeW {
+    if (!pathD) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (!mf_ui_guard_rect(r)) return;
+    if (!mf_ui_is_finite_f4(vb) || !mf_ui_is_finite_f4(fill) ||
+        !mf_ui_is_finite_f4(stroke) || !isfinite(strokeW)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return;
+    }
+    float vbScale = (vb.z > 0.0f && vb.w > 0.0f) ? fminf(r.z / vb.z, r.w / vb.w) : 1.0f;
+    float tol = fmaxf(0.05f, 0.35f / fmaxf(0.15f, vbScale));
+    MfSvgPathResult pr = mf_svg_parse_path(pathD, strlen(pathD), tol,
+                                           _svgPts, MF_UI_SVG_MAX_PTS,
+                                           _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+    [self _renderSvgSubpaths:&pr viewBox:vb rect:r
+                        fill:fill stroke:stroke strokeWidth:fmaxf(0.0f, strokeW)
+                 scaleStroke:NO autoStrokeOpen:NO];
+}
+
+- (void)svgDoc:(const MfSvgDoc *)doc rect:(simd_float4)r {
+    if (!doc) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (!mf_ui_guard_rect(r)) return;
+
+    simd_float4 vb;
+    if (doc->has_viewbox && doc->viewbox_w > 0.0f && doc->viewbox_h > 0.0f) {
+        vb = simd_make_float4(doc->viewbox_x, doc->viewbox_y, doc->viewbox_w, doc->viewbox_h);
+    } else if (doc->width > 0.0f && doc->height > 0.0f) {
+        vb = simd_make_float4(0.0f, 0.0f, doc->width, doc->height);
+    } else {
+        vb = simd_make_float4(0.0f, 0.0f, 100.0f, 100.0f);
+    }
+
+    float scale = fminf(r.z / vb.z, r.w / vb.w);
+    float tol = fmaxf(0.05f, 0.35f / fmaxf(0.15f, scale));
+    uint32_t nShapes = doc->shape_count < MF_SVG_MAX_SHAPES ? doc->shape_count : MF_SVG_MAX_SHAPES;
+
+    for (uint32_t i = 0; i < nShapes; i++) {
+        const MfSvgShape *sh = &doc->shapes[i];
+        float op = isfinite(sh->opacity) ? mf_ui_clamp01(sh->opacity) : 1.0f;
+        if (op <= 0.001f) continue;
+
+        simd_float4 fill = sh->has_fill ? mf_c4_to_f4(sh->fill) : simd_make_float4(0);
+        simd_float4 stroke = sh->has_stroke ? mf_c4_to_f4(sh->stroke) : simd_make_float4(0);
+        fill.w *= op;
+        stroke.w *= op;
+        if (fill.w <= 0.001f && stroke.w <= 0.001f) continue;
+
+        MfSvgPathResult pr = mf_svg_shape_flatten(doc, i, tol,
+                                                  _svgPts, MF_UI_SVG_MAX_PTS,
+                                                  _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+        [self _renderSvgSubpaths:&pr viewBox:vb rect:r
+                            fill:fill stroke:stroke strokeWidth:fmaxf(0.0f, sh->stroke_width)
+                     scaleStroke:YES autoStrokeOpen:NO];
+    }
+}
+
+/* =========================================================================
+ * 21. Data Visualization, Live Audio FFT Spectrum & Interactive Node-Graph
+ * ========================================================================= */
+static void mf_ui_format_num(float v, char *buf, size_t cap) {
+    if (!isfinite(v)) {
+        snprintf(buf, cap, "0");
+        return;
+    }
+    float av = fabsf(v);
+    if (av >= 1000000.0f) {
+        snprintf(buf, cap, "%.1fM", v / 1000000.0f);
+    } else if (av >= 1000.0f) {
+        snprintf(buf, cap, "%.1fk", v / 1000.0f);
+    } else if (av >= 100.0f || fabsf(v - roundf(v)) < 0.01f) {
+        snprintf(buf, cap, "%.0f", v);
+    } else if (av >= 10.0f) {
+        snprintf(buf, cap, "%.1f", v);
+    } else {
+        snprintf(buf, cap, "%.2f", v);
+    }
+}
+
+/* 21a. Multi-Series LTTB Line / Area Chart */
+- (void)lineChart:(const char *)wid rect:(simd_float4)r title:(const char *)title
+           series:(const MfLineChartSeries *)series seriesCount:(int)seriesCount {
+    (void)wid;
+    if (!mf_ui_guard_rect(r)) return;
+    if (!series) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (seriesCount <= 0) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+
+    [self card:r title:title elevation:8.0f];
+
+    /* Right-aligned compact legend pills in header */
+    float pad = 14.0f;
+    float headerH = (title && *title) ? 34.0f : 24.0f;
+    float legX = r.x + r.z - pad;
+    float legY = r.y + 18.0f;
+    float titleRight = r.x + pad + ((title && *title)
+        ? [_gfx measureTextWidth:title font:MF_FONT_SANS size:[self scaledFont:13.0f] bold:YES] + 16.0f
+        : 0.0f);
+    for (int s = seriesCount - 1; s >= 0; s--) {
+        const char *sname = series[s].name;
+        if (!sname || !*sname) continue;
+        float tw = [_gfx measureTextWidth:sname font:MF_FONT_MONO size:10.0f bold:YES];
+        float pillW = tw + 20.0f;
+        if (legX - pillW < titleRight) break;
+        legX -= pillW;
+        simd_float4 sc = mf_ui_is_finite_f4(series[s].color) ? series[s].color : _theme.accent;
+        [_gfx drawRoundedRect:simd_make_float4(legX, legY - 8.5f, pillW, 17.0f)
+                         fill:simd_make_float4(sc.x, sc.y, sc.z, _theme.dark ? 0.16f : 0.11f)
+                       border:simd_make_float4(sc.x, sc.y, sc.z, 0.45f)
+                       radius:8.5f borderWidth:0.8f clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawRoundedRect:simd_make_float4(legX + 5.0f, legY - 3.0f, 6.0f, 6.0f)
+                         fill:sc border:simd_make_float4(0) radius:3.0f borderWidth:0.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawText:sname x:(legX + 14.0f) y:legY align:MF_ALIGN_LEFT
+                  font:MF_FONT_MONO size:10.0f bold:YES color:_theme.text_primary
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        legX -= 6.0f;
+    }
+
+    float yAxisW = 44.0f;
+    float plotX = r.x + pad + yAxisW;
+    float plotY = r.y + headerH + 4.0f;
+    float plotW = fmaxf(20.0f, r.z - pad * 2.0f - yAxisW);
+    float plotH = fmaxf(20.0f, r.w - headerH - pad - 12.0f);
+    simd_float4 plotR = simd_make_float4(plotX, plotY, plotW, plotH);
+
+    /* Find finite global Y bounds & max series length */
+    float yMin = INFINITY, yMax = -INFINITY;
+    uint32_t maxCount = 0u;
+    for (int s = 0; s < seriesCount; s++) {
+        if (!series[s].values || series[s].count == 0u) continue;
+        if (series[s].count > maxCount) maxCount = series[s].count;
+        for (uint32_t i = 0; i < series[s].count; i++) {
+            float v = series[s].values[i];
+            if (isfinite(v)) {
+                if (v < yMin) yMin = v;
+                if (v > yMax) yMax = v;
+            }
+        }
+    }
+    if (!isfinite(yMin) || !isfinite(yMax) || maxCount < 2u) {
+        [_gfx drawText:"No series data" x:(plotX + plotW * 0.5f) y:(plotY + plotH * 0.5f)
+                 align:MF_ALIGN_CENTER font:MF_FONT_SANS size:12.0f bold:NO color:_theme.text_muted
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        return;
+    }
+
+    MfNiceTicks ticks = mf_chart_nice_ticks(yMin, yMax, 5u);
+    float lo = ticks.valid ? ticks.nice_min : yMin;
+    float hi = ticks.valid ? ticks.nice_max : yMax;
+    float ySpan = fmaxf(1e-5f, hi - lo);
+
+    /* Horizontal gridlines + Y-axis labels */
+    uint32_t tCnt = ticks.valid ? ticks.tick_count : 0u;
+    for (uint32_t ti = 0; ti < tCnt; ti++) {
+        float tv = ticks.ticks[ti];
+        float normY = (tv - lo) / ySpan;
+        if (normY < -0.02f || normY > 1.02f) continue;
+        float gy = plotY + plotH - normY * plotH;
+        [_gfx drawLineFrom:simd_make_float2(plotX, gy) to:simd_make_float2(plotX + plotW, gy)
+                     color:simd_make_float4(_theme.border.x, _theme.border.y, _theme.border.z, _theme.dark ? 0.55f : 0.70f)
+                 thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+        char tbuf[24];
+        mf_ui_format_num(tv, tbuf, sizeof(tbuf));
+        [_gfx drawText:tbuf x:(plotX - 7.0f) y:gy align:MF_ALIGN_RIGHT
+                  font:MF_FONT_MONO size:9.5f bold:NO color:_theme.text_muted
+                 alpha:0.92f clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    /* Plot series with LTTB downsampling + GPU area fill + smooth polyline */
+    [_gfx pushClipRect:simd_make_float4(plotX - 2.0f, plotY - 4.0f, plotW + 4.0f, plotH + 8.0f)];
+
+    uint32_t targetPts = (uint32_t)fminf((float)MF_UI_CHART_MAX_PTS, fmaxf(32.0f, plotW * 0.70f));
+    BOOL plotHovered = [self hitTestRect:plotR];
+    float bestHitDist = 36.0f;
+    float bestHitX = 0.0f, bestHitY = 0.0f, bestHitVal = 0.0f;
+    int bestHitSeries = -1;
+    simd_float4 bestHitColor = _theme.accent;
+
+    for (int s = 0; s < seriesCount; s++) {
+        if (!series[s].values || series[s].count < 2u) continue;
+        simd_float4 col = mf_ui_is_finite_f4(series[s].color) ? series[s].color : _theme.accent;
+        uint32_t n = mf_chart_lttb(NULL, series[s].values, series[s].count, targetPts, _chartPts);
+        if (n < 2u) continue;
+        if (n > MF_UI_CHART_MAX_PTS) n = MF_UI_CHART_MAX_PTS;
+
+        float xDenom = fmaxf(1.0f, (float)(series[s].count - 1u));
+        MfChartPoint hitPts[MF_UI_CHART_MAX_PTS];
+        for (uint32_t i = 0; i < n; i++) {
+            float sx = plotX + (_chartPts[i].x / xDenom) * plotW;
+            float sy = plotY + plotH - ((_chartPts[i].y - lo) / ySpan) * plotH;
+            _chartScreenPts[i] = simd_make_float2(sx, sy);
+            hitPts[i] = (MfChartPoint){ sx, sy };
+        }
+
+        /* Translucent vertical-gradient GPU area triangle strip */
+        if (series[s].fill_area && n * 2u <= MF_UI_VEC_MAX_VERTS && (n - 1u) * 6u <= MF_UI_SVG_MAX_INDICES) {
+            simd_float4 topC = simd_make_float4(col.x, col.y, col.z, _theme.dark ? 0.24f : 0.18f);
+            simd_float4 botC = simd_make_float4(col.x, col.y, col.z, 0.01f);
+            float baseY = plotY + plotH;
+            for (uint32_t i = 0; i < n; i++) {
+                _vecVerts[i * 2u]      = mf_vec_vertex(_chartScreenPts[i], topC, 1.0f);
+                _vecVerts[i * 2u + 1u] = mf_vec_vertex(simd_make_float2(_chartScreenPts[i].x, baseY), botC, 1.0f);
+            }
+            uint32_t idxN = 0u;
+            for (uint32_t i = 0; i + 1u < n; i++) {
+                uint32_t a = i * 2u, b = a + 1u, c = a + 2u, d = a + 3u;
+                _svgIndices[idxN++] = a; _svgIndices[idxN++] = b; _svgIndices[idxN++] = c;
+                _svgIndices[idxN++] = c; _svgIndices[idxN++] = b; _svgIndices[idxN++] = d;
+            }
+            [self _submitVecVerts:(n * 2u) indices:idxN];
+        }
+
+        [self _drawPolylinePoints:_chartScreenPts count:n thickness:2.2f color:col closed:NO];
+
+        /* Interactive hover hit detection via mf_chart_hit_series */
+        if (plotHovered) {
+            MfChartHit hit = mf_chart_hit_series(hitPts, n, (float)_mouse.x, (float)_mouse.y, bestHitDist);
+            if (hit.index >= 0 && (uint32_t)hit.index < n && hit.distance < bestHitDist) {
+                bestHitDist = hit.distance;
+                bestHitX = hit.point_x;
+                bestHitY = hit.point_y;
+                bestHitVal = _chartPts[hit.index].y;
+                bestHitSeries = s;
+                bestHitColor = col;
+            }
+        }
+    }
+
+    /* Interactive crosshair + active dot + tooltip */
+    if (plotHovered && bestHitSeries >= 0) {
+        [_gfx drawLineFrom:simd_make_float2(bestHitX, plotY) to:simd_make_float2(bestHitX, plotY + plotH)
+                     color:simd_make_float4(_theme.text_muted.x, _theme.text_muted.y, _theme.text_muted.z, 0.75f)
+                 thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+        [_gfx drawRoundedRect:simd_make_float4(bestHitX - 4.5f, bestHitY - 4.5f, 9.0f, 9.0f)
+                         fill:bestHitColor border:mf_rgba(0xFFFFFF, 1.0f)
+                       radius:4.5f borderWidth:1.6f clip:mf_no_clip() overlay:_overlayMode];
+        char vbuf[24], tip[96];
+        mf_ui_format_num(bestHitVal, vbuf, sizeof(vbuf));
+        const char *sn = series[bestHitSeries].name ? series[bestHitSeries].name : "Series";
+        snprintf(tip, sizeof(tip), "%s: %s", sn, vbuf);
+        [self setTooltip:tip forRect:simd_make_float4(bestHitX - 10.0f, bestHitY - 10.0f, 20.0f, 20.0f)];
+    }
+
+    [_gfx popClipRect];
+}
+
+/* 21b. OHLC Financial Candlestick Chart (+ Volume Histogram & Crosshair) */
+- (void)candlestickChart:(const char *)wid rect:(simd_float4)r title:(const char *)title
+                 candles:(const MfOhlcCandle *)candles count:(uint32_t)count {
+    (void)wid;
+    if (!mf_ui_guard_rect(r)) return;
+    if (!candles) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (count == 0u) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+
+    [self card:r title:title elevation:8.0f];
+
+    MfOhlcBounds b = mf_chart_ohlc_bounds(candles, count);
+    float pad = 14.0f;
+    float headerH = (title && *title) ? 34.0f : 22.0f;
+
+    if (!b.valid) {
+        [_gfx drawText:"No OHLC data" x:(r.x + r.z * 0.5f) y:(r.y + r.w * 0.5f)
+                 align:MF_ALIGN_CENTER font:MF_FONT_SANS size:12.0f bold:NO color:_theme.text_muted
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        return;
+    }
+
+    /* Header bullish/bearish tally */
+    char tally[48];
+    snprintf(tally, sizeof(tally), "▲ %u  ▼ %u", b.bullish_count, b.bearish_count);
+    [_gfx drawText:tally x:(r.x + r.z - pad) y:(r.y + 19.0f) align:MF_ALIGN_RIGHT
+              font:MF_FONT_MONO size:10.5f bold:YES color:_theme.text_muted
+             alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+
+    float yAxisW = 48.0f;
+    float plotX = r.x + pad + yAxisW;
+    float plotY = r.y + headerH + 4.0f;
+    float plotW = fmaxf(20.0f, r.z - pad * 2.0f - yAxisW);
+    float plotH = fmaxf(28.0f, r.w - headerH - pad - 10.0f);
+    BOOL hasVol = (b.max_volume > 0.0f && plotH >= 64.0f);
+    float volH = hasVol ? (plotH * 0.20f) : 0.0f;
+    float priceH = hasVol ? (plotH - volH - 6.0f) : plotH;
+
+    MfNiceTicks ticks = mf_chart_nice_ticks(b.min_price, b.max_price, 5u);
+    float lo = ticks.valid ? ticks.nice_min : b.min_price;
+    float hi = ticks.valid ? ticks.nice_max : b.max_price;
+    float pSpan = fmaxf(1e-5f, hi - lo);
+
+    uint32_t tCnt = ticks.valid ? ticks.tick_count : 0u;
+    for (uint32_t ti = 0; ti < tCnt; ti++) {
+        float tv = ticks.ticks[ti];
+        float normY = (tv - lo) / pSpan;
+        if (normY < -0.02f || normY > 1.02f) continue;
+        float gy = plotY + priceH - normY * priceH;
+        [_gfx drawLineFrom:simd_make_float2(plotX, gy) to:simd_make_float2(plotX + plotW, gy)
+                     color:simd_make_float4(_theme.border.x, _theme.border.y, _theme.border.z, _theme.dark ? 0.50f : 0.65f)
+                 thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+        char pbuf[24];
+        mf_ui_format_num(tv, pbuf, sizeof(pbuf));
+        [_gfx drawText:pbuf x:(plotX - 7.0f) y:gy align:MF_ALIGN_RIGHT
+                  font:MF_FONT_MONO size:9.5f bold:NO color:_theme.text_muted
+                 alpha:0.92f clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    simd_float4 plotR = simd_make_float4(plotX, plotY, plotW, plotH);
+    [_gfx pushClipRect:plotR];
+
+    float slotW = plotW / (float)count;
+    float bodyW = fmaxf(2.0f, fminf(18.0f, slotW * 0.66f));
+    BOOL plotHov = [self hitTestRect:plotR];
+    int32_t hovIdx = -1;
+    if (plotHov) {
+        int32_t idx = (int32_t)floorf(((float)_mouse.x - plotX) / fmaxf(1e-3f, slotW));
+        if (idx >= 0 && (uint32_t)idx < count) hovIdx = idx;
+    }
+
+    for (uint32_t i = 0; i < count; i++) {
+        const MfOhlcCandle *c = &candles[i];
+        if (!isfinite(c->open) || !isfinite(c->high) || !isfinite(c->low) || !isfinite(c->close)) continue;
+        BOOL bull = (c->close >= c->open);
+        simd_float4 col = bull ? _theme.success : _theme.danger;
+        float cx = plotX + ((float)i + 0.5f) * slotW;
+
+        if ((int32_t)i == hovIdx) {
+            [_gfx drawRoundedRect:simd_make_float4(plotX + (float)i * slotW, plotY, slotW, plotH)
+                             fill:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.10f)
+                           border:simd_make_float4(0) radius:0.0f borderWidth:0.0f
+                             clip:mf_no_clip() overlay:_overlayMode];
+        }
+
+        float yHigh  = plotY + priceH - ((c->high - lo) / pSpan) * priceH;
+        float yLow   = plotY + priceH - ((c->low - lo) / pSpan) * priceH;
+        float yOpen  = plotY + priceH - ((c->open - lo) / pSpan) * priceH;
+        float yClose = plotY + priceH - ((c->close - lo) / pSpan) * priceH;
+
+        /* High-to-low wick */
+        [_gfx drawLineFrom:simd_make_float2(cx, yHigh) to:simd_make_float2(cx, yLow)
+                     color:col thickness:1.35f dashed:0.0f flowSpeed:0.0f overlay:_overlayMode];
+
+        /* Open-to-close candle body */
+        float topY = fminf(yOpen, yClose);
+        float bh = fmaxf(2.0f, fabsf(yClose - yOpen));
+        [_gfx drawRoundedRect:simd_make_float4(cx - bodyW * 0.5f, topY, bodyW, bh)
+                         fill:col border:simd_make_float4(0)
+                       radius:fminf(2.0f, bodyW * 0.25f) borderWidth:0.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+
+        /* Optional bottom volume histogram bar */
+        if (hasVol && isfinite(c->volume) && c->volume > 0.0f) {
+            float vh = fmaxf(1.5f, (c->volume / b.max_volume) * volH);
+            float vy = plotY + plotH - vh;
+            [_gfx drawRoundedRect:simd_make_float4(cx - bodyW * 0.45f, vy, bodyW * 0.9f, vh)
+                             fill:simd_make_float4(col.x, col.y, col.z, 0.30f)
+                           border:simd_make_float4(0) radius:1.0f borderWidth:0.0f
+                             clip:mf_no_clip() overlay:_overlayMode];
+        }
+    }
+
+    if (hovIdx >= 0 && (uint32_t)hovIdx < count) {
+        const MfOhlcCandle *c = &candles[hovIdx];
+        if (isfinite(c->open) && isfinite(c->close)) {
+            float cx = plotX + ((float)hovIdx + 0.5f) * slotW;
+            float cy = plotY + priceH - ((c->close - lo) / pSpan) * priceH;
+            [_gfx drawLineFrom:simd_make_float2(cx, plotY) to:simd_make_float2(cx, plotY + plotH)
+                         color:simd_make_float4(_theme.text_muted.x, _theme.text_muted.y, _theme.text_muted.z, 0.70f)
+                     thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+            [_gfx drawLineFrom:simd_make_float2(plotX, cy) to:simd_make_float2(plotX + plotW, cy)
+                         color:simd_make_float4(_theme.text_muted.x, _theme.text_muted.y, _theme.text_muted.z, 0.55f)
+                     thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+            char tip[112];
+            snprintf(tip, sizeof(tip), "O %.2f  H %.2f  L %.2f  C %.2f", c->open, c->high, c->low, c->close);
+            [self setTooltip:tip forRect:simd_make_float4(cx - 12.0f, cy - 12.0f, 24.0f, 24.0f)];
+        }
+    }
+
+    [_gfx popClipRect];
+}
+
+/* 21c. GPU Vector Donut / Pie Chart (Analytical Edge-AA Ring Mesh + Center KPI + Legend) */
+- (void)donutChart:(const char *)wid rect:(simd_float4)r title:(const char *)title
+             items:(const MfDonutItem *)items count:(int)count innerRatio:(float)innerRatio {
+    (void)wid;
+    if (!mf_ui_guard_rect(r)) return;
+    if (!items) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return;
+    }
+    if (count <= 0) {
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+        return;
+    }
+    if (!isfinite(innerRatio)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return;
+    }
+
+    [self card:r title:title elevation:8.0f];
+
+    int n = count < 64 ? count : 64;
+    float vals[64];
+    float total = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float v = (isfinite(items[i].value) && items[i].value > 0.0f) ? items[i].value : 0.0f;
+        vals[i] = v;
+        total += v;
+    }
+
+    float pad = 14.0f;
+    float headerH = (title && *title) ? 32.0f : 14.0f;
+    float innerX = r.x + pad;
+    float innerY = r.y + headerH;
+    float innerW = fmaxf(24.0f, r.z - pad * 2.0f);
+    float innerH = fmaxf(24.0f, r.w - headerH - pad);
+
+    if (total <= 1e-6f) {
+        [_gfx drawText:"No slice data" x:(innerX + innerW * 0.5f) y:(innerY + innerH * 0.5f)
+                 align:MF_ALIGN_CENTER font:MF_FONT_SANS size:12.0f bold:NO color:_theme.text_muted
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        return;
+    }
+
+    BOOL sideLegend = (innerW >= innerH * 1.32f);
+    float donutZoneW = sideLegend ? (innerW * 0.54f) : innerW;
+    float donutZoneH = sideLegend ? innerH : (innerH * 0.66f);
+    float cx = innerX + donutZoneW * 0.5f;
+    float cy = innerY + donutZoneH * 0.5f;
+    float outerR = fmaxf(14.0f, fminf(donutZoneW, donutZoneH) * 0.45f);
+    float ir = fmaxf(0.0f, fminf(0.86f, innerRatio));
+    float innerR = outerR * ir;
+
+    MfDonutSlice slices[64];
+    uint32_t sliceN = mf_chart_donut_slices(vals, (uint32_t)n, -(float)M_PI_2, 0.024f,
+                                            cx, cy, (outerR + innerR) * 0.5f, slices, 64u);
+
+    /* Hover slice detection via polar coordinates */
+    int hoveredSlice = -1;
+    if ([self hitTestRect:r]) {
+        float dx = (float)_mouse.x - cx;
+        float dy = (float)_mouse.y - cy;
+        float dist = sqrtf(dx * dx + dy * dy);
+        if (dist >= fmaxf(0.0f, innerR - 4.0f) && dist <= outerR + 8.0f) {
+            float ang = atan2f(dy, dx);
+            while (ang < -(float)M_PI_2) ang += 2.0f * (float)M_PI;
+            while (ang >= 1.5f * (float)M_PI) ang -= 2.0f * (float)M_PI;
+            for (uint32_t s = 0; s < sliceN; s++) {
+                if (ang >= slices[s].start_angle && ang <= slices[s].end_angle) {
+                    hoveredSlice = (int)s;
+                    _anyHover = YES;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Tessellate all donut slices into single GPU vector mesh with analytical outer/inner AA feather */
+    uint32_t vtxN = 0u;
+    uint32_t idxN = 0u;
+    const float feather = 0.85f;
+
+    for (uint32_t s = 0; s < sliceN; s++) {
+        uint32_t srcIdx = slices[s].source_index;
+        if (srcIdx >= (uint32_t)n) continue;
+        float a0 = slices[s].start_angle;
+        float a1 = slices[s].end_angle;
+        float span = a1 - a0;
+        if (span <= 1e-4f) continue;
+
+        BOOL isHov = ((int)s == hoveredSlice);
+        float rOut = outerR + (isHov ? 4.5f : 0.0f);
+        float rIn  = innerR;
+        simd_float4 col = mf_ui_is_finite_f4(items[srcIdx].color) ? items[srcIdx].color : _theme.accent;
+        if (hoveredSlice >= 0 && !isHov) {
+            col.w *= 0.72f;
+        }
+
+        uint32_t segs = (uint32_t)fmaxf(6.0f, ceilf(span * rOut / 5.0f));
+        if (segs > 48u) segs = 48u;
+
+        if (rIn >= 2.0f) {
+            /* 4-ring AA strip per station: innerAA(0), innerSolid(1), outerSolid(1), outerAA(0) */
+            uint32_t needV = (segs + 1u) * 4u;
+            uint32_t needI = segs * 18u;
+            if (vtxN + needV > MF_UI_VEC_MAX_VERTS || idxN + needI > MF_UI_SVG_MAX_INDICES) break;
+            uint32_t base = vtxN;
+            float r0 = fmaxf(0.0f, rIn - feather);
+            float r1 = rIn;
+            float r2 = rOut;
+            float r3 = rOut + feather;
+            for (uint32_t k = 0; k <= segs; k++) {
+                float ang = a0 + span * ((float)k / (float)segs);
+                float ca = cosf(ang), sa = sinf(ang);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r0, cy + sa * r0), col, 0.0f);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r1, cy + sa * r1), col, 1.0f);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r2, cy + sa * r2), col, 1.0f);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r3, cy + sa * r3), col, 0.0f);
+            }
+            for (uint32_t k = 0; k < segs; k++) {
+                uint32_t c0 = base + k * 4u;
+                uint32_t c1 = c0 + 4u;
+                for (uint32_t band = 0; band < 3u; band++) {
+                    _svgIndices[idxN++] = c0 + band;
+                    _svgIndices[idxN++] = c0 + band + 1u;
+                    _svgIndices[idxN++] = c1 + band;
+                    _svgIndices[idxN++] = c1 + band;
+                    _svgIndices[idxN++] = c0 + band + 1u;
+                    _svgIndices[idxN++] = c1 + band + 1u;
+                }
+            }
+        } else {
+            /* Solid pie fan + outer AA feather rim */
+            uint32_t needV = 1u + (segs + 1u) * 2u;
+            uint32_t needI = segs * 9u;
+            if (vtxN + needV > MF_UI_VEC_MAX_VERTS || idxN + needI > MF_UI_SVG_MAX_INDICES) break;
+            uint32_t centerIdx = vtxN;
+            _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx, cy), col, 1.0f);
+            uint32_t rimBase = vtxN;
+            for (uint32_t k = 0; k <= segs; k++) {
+                float ang = a0 + span * ((float)k / (float)segs);
+                float ca = cosf(ang), sa = sinf(ang);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * rOut, cy + sa * rOut), col, 1.0f);
+                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * (rOut + feather), cy + sa * (rOut + feather)), col, 0.0f);
+            }
+            for (uint32_t k = 0; k < segs; k++) {
+                uint32_t p0 = rimBase + k * 2u;
+                uint32_t p1 = p0 + 2u;
+                _svgIndices[idxN++] = centerIdx; _svgIndices[idxN++] = p0; _svgIndices[idxN++] = p1;
+                _svgIndices[idxN++] = p0; _svgIndices[idxN++] = p0 + 1u; _svgIndices[idxN++] = p1;
+                _svgIndices[idxN++] = p1; _svgIndices[idxN++] = p0 + 1u; _svgIndices[idxN++] = p1 + 1u;
+            }
+        }
+    }
+    [self _submitVecVerts:vtxN indices:idxN];
+
+    /* Center KPI readout for Donut mode */
+    if (ir >= 0.35f && innerR >= 22.0f) {
+        char kpiBig[28], kpiSub[32];
+        if (hoveredSlice >= 0 && (uint32_t)hoveredSlice < sliceN) {
+            const MfDonutSlice *hs = &slices[hoveredSlice];
+            snprintf(kpiBig, sizeof(kpiBig), "%.1f%%", hs->fraction * 100.0f);
+            const char *lbl = items[hs->source_index].label ? items[hs->source_index].label : "Slice";
+            snprintf(kpiSub, sizeof(kpiSub), "%s", lbl);
+        } else {
+            mf_ui_format_num(total, kpiBig, sizeof(kpiBig));
+            snprintf(kpiSub, sizeof(kpiSub), "TOTAL");
+        }
+        [_gfx drawText:kpiBig x:cx y:(cy - 5.0f) align:MF_ALIGN_CENTER
+                  font:MF_FONT_MONO size:[self scaledFont:14.0f] bold:YES color:_theme.text_primary
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        simd_float4 kpiClip = simd_make_float4(cx - innerR + 4.0f, cy - innerR,
+                                               fmaxf(12.0f, (innerR - 4.0f) * 2.0f),
+                                               fmaxf(12.0f, innerR * 2.0f));
+        [_gfx drawText:kpiSub x:cx y:(cy + 10.0f) align:MF_ALIGN_CENTER
+                  font:MF_FONT_SANS size:[self scaledFont:9.5f] bold:NO color:_theme.text_muted
+                 alpha:0.95f clip:kpiClip overlay:_overlayMode];
+    }
+
+    /* Compact Legend */
+    if (sideLegend) {
+        float lx = innerX + donutZoneW + 8.0f;
+        float lw = fmaxf(40.0f, innerW - donutZoneW - 8.0f);
+        float rowH = 19.0f;
+        uint32_t maxRows = (uint32_t)fmaxf(1.0f, floorf(innerH / rowH));
+        uint32_t showN = sliceN < maxRows ? sliceN : maxRows;
+        float startY = innerY + fmaxf(0.0f, (innerH - (float)showN * rowH) * 0.5f);
+        for (uint32_t s = 0; s < showN; s++) {
+            uint32_t srcIdx = slices[s].source_index;
+            simd_float4 col = mf_ui_is_finite_f4(items[srcIdx].color) ? items[srcIdx].color : _theme.accent;
+            float ry = startY + (float)s * rowH + rowH * 0.5f;
+            [_gfx drawRoundedRect:simd_make_float4(lx, ry - 4.0f, 8.0f, 8.0f)
+                             fill:col border:simd_make_float4(0) radius:2.5f borderWidth:0.0f
+                             clip:mf_no_clip() overlay:_overlayMode];
+            char pct[16];
+            snprintf(pct, sizeof(pct), "%.0f%%", slices[s].fraction * 100.0f);
+            float pctW = [_gfx measureTextWidth:pct font:MF_FONT_MONO size:10.0f bold:YES] + 6.0f;
+            [_gfx drawTextClipped:(items[srcIdx].label ?: "") x:(lx + 13.0f) y:ry
+                         maxWidth:fmaxf(12.0f, lw - 15.0f - pctW)
+                             font:MF_FONT_SANS size:11.0f bold:((int)s == hoveredSlice)
+                            color:_theme.text_primary alpha:1.0f overlay:_overlayMode];
+            [_gfx drawText:pct x:(lx + lw) y:ry align:MF_ALIGN_RIGHT
+                      font:MF_FONT_MONO size:10.0f bold:YES color:_theme.text_muted
+                     alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+        }
+    } else {
+        float ly = innerY + donutZoneH + 4.0f;
+        float remH = fmaxf(16.0f, innerH - donutZoneH - 4.0f);
+        int cols = 2;
+        float colW = innerW / (float)cols;
+        float rowH = 16.0f;
+        uint32_t maxItems = (uint32_t)fmaxf(1.0f, floorf(remH / rowH)) * (uint32_t)cols;
+        uint32_t showN = sliceN < maxItems ? sliceN : maxItems;
+        for (uint32_t s = 0; s < showN; s++) {
+            uint32_t srcIdx = slices[s].source_index;
+            simd_float4 col = mf_ui_is_finite_f4(items[srcIdx].color) ? items[srcIdx].color : _theme.accent;
+            float cx0 = innerX + (float)(s % (uint32_t)cols) * colW;
+            float ry  = ly + (float)(s / (uint32_t)cols) * rowH + rowH * 0.5f;
+            [_gfx drawRoundedRect:simd_make_float4(cx0, ry - 3.5f, 7.0f, 7.0f)
+                             fill:col border:simd_make_float4(0) radius:2.0f borderWidth:0.0f
+                             clip:mf_no_clip() overlay:_overlayMode];
+            char lbuf[40];
+            snprintf(lbuf, sizeof(lbuf), "%s %.0f%%", items[srcIdx].label ? items[srcIdx].label : "", slices[s].fraction * 100.0f);
+            [_gfx drawTextClipped:lbuf x:(cx0 + 11.0f) y:ry maxWidth:fmaxf(16.0f, colW - 14.0f)
+                             font:MF_FONT_SANS size:10.0f bold:NO color:_theme.text_primary
+                            alpha:1.0f overlay:_overlayMode];
+        }
+    }
+}
+
+/* 21d. Real-Time 64-Band Audio FFT Spectrum Analyzer */
+- (MfSpectrumSlot *)_spectrumSlotForHash:(uint64_t)h {
+    int empty = -1, oldestIdx = 0;
+    uint32_t oldestFrame = UINT32_MAX;
+    for (int i = 0; i < MF_UI_MAX_SPECTRUMS; i++) {
+        if (_spectrumPool[i].used && _spectrumPool[i].id == h) {
+            _spectrumPool[i].last_frame = _uiFrameCounter;
+            return &_spectrumPool[i];
+        }
+        if (!_spectrumPool[i].used && empty < 0) empty = i;
+        if (_spectrumPool[i].used && _spectrumPool[i].last_frame < oldestFrame) {
+            oldestFrame = _spectrumPool[i].last_frame;
+            oldestIdx = i;
+        }
+    }
+    int slot = empty >= 0 ? empty : oldestIdx;
+    memset(&_spectrumPool[slot], 0, sizeof(_spectrumPool[slot]));
+    _spectrumPool[slot].id = h;
+    _spectrumPool[slot].last_frame = _uiFrameCounter;
+    _spectrumPool[slot].used = true;
+    return &_spectrumPool[slot];
+}
+
+- (void)spectrumAnalyzer:(const char *)wid rect:(simd_float4)r title:(const char *)title
+                colorLow:(simd_float4)colorLow colorHigh:(simd_float4)colorHigh {
+    if (!mf_ui_guard_rect(r)) return;
+    if (!mf_ui_is_finite_f4(colorLow) || !mf_ui_is_finite_f4(colorHigh)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return;
+    }
+
+    const char *safeWid = wid ? wid : (title ? title : "spectrum_analyzer");
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0x59EC74A1ULL);
+    MfSpectrumSlot *slot = [self _spectrumSlotForHash:h];
+
+    /* Read live audio scope (up to 512 samples) + Master bus RMS meter */
+    memset(_fftSamples, 0, sizeof(_fftSamples));
+    float peakL = 0.0f, peakR = 0.0f;
+    uint32_t got = mf_audio_read_scope(_fftSamples, MF_UI_FFT_MAX_N, &peakL, &peakR);
+    uint32_t fftN = (got >= 512u) ? 512u : 256u;
+    uint32_t bins = mf_fft_real_magnitude(_fftSamples, fftN, true, _fftMagLin, _fftMagDb);
+
+    float busPkL = 0.0f, busPkR = 0.0f, busRmsL = 0.0f, busRmsR = 0.0f;
+    mf_audio_bus_meter(MF_AUDIO_BUS_MASTER, &busPkL, &busPkR, &busRmsL, &busRmsR);
+    float rms = fmaxf(fmaxf(busRmsL, busRmsR), fmaxf(peakL, peakR) * 0.707f);
+
+    [self card:r title:title elevation:8.0f];
+
+    float pad = 12.0f;
+    float headerH = (title && *title) ? 30.0f : 12.0f;
+    if (title && *title) {
+        char rmsBuf[36];
+        if (rms > 0.0008f) {
+            snprintf(rmsBuf, sizeof(rmsBuf), "%.1f dB RMS", 20.0f * log10f(rms));
+        } else {
+            snprintf(rmsBuf, sizeof(rmsBuf), "-∞ dB RMS");
+        }
+        [_gfx drawText:rmsBuf x:(r.x + r.z - pad) y:(r.y + 19.0f) align:MF_ALIGN_RIGHT
+                  font:MF_FONT_MONO size:[self scaledFont:10.5f] bold:YES
+                 color:(rms > 0.85f ? _theme.danger : _theme.text_muted)
+                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    float axisH = 14.0f;
+    simd_float4 wellR = simd_make_float4(r.x + pad, r.y + headerH + 2.0f,
+                                         fmaxf(24.0f, r.z - pad * 2.0f),
+                                         fmaxf(24.0f, r.w - headerH - pad - axisH - 2.0f));
+    simd_float4 wellFill = _theme.dark ? mf_rgba(0x060B14, 0.94f) : mf_rgba(0x0F172A, 0.94f);
+    [_gfx drawRoundedRect:wellR fill:wellFill border:_theme.border
+                   radius:8.0f borderWidth:[self borderW:1.0f]
+                     clip:mf_no_clip() overlay:_overlayMode];
+
+    /* Subtle horizontal dB grid hairlines */
+    for (int g = 1; g <= 3; g++) {
+        float gy = wellR.y + wellR.w * ((float)g / 4.0f);
+        [_gfx drawLineFrom:simd_make_float2(wellR.x + 4.0f, gy) to:simd_make_float2(wellR.x + wellR.z - 4.0f, gy)
+                     color:simd_make_float4(1.0f, 1.0f, 1.0f, 0.07f)
+                 thickness:1.0f dashed:4.0f flowSpeed:0.0f overlay:_overlayMode];
+    }
+
+    int bandCount = (wellR.z >= 260.0f) ? 64 : 48;
+    float innerPadX = 6.0f;
+    float innerPadY = 6.0f;
+    float availW = fmaxf(12.0f, wellR.z - innerPadX * 2.0f);
+    float availH = fmaxf(12.0f, wellR.w - innerPadY * 2.0f);
+    float gap = (bandCount >= 64) ? 1.5f : 2.0f;
+    float barW = fmaxf(2.0f, (availW - gap * (float)(bandCount - 1)) / (float)bandCount);
+
+    float maxEnergy = 0.0f;
+    float decay = expf(-_dt * 12.0f);
+    float peakFall = _dt * 0.55f;
+
+    [_gfx pushRoundedClipRect:wellR radius:8.0f];
+    for (int b = 0; b < bandCount; b++) {
+        float lvl = 0.0f;
+        if (bins > 2u) {
+            float fMin = 1.0f;
+            float fMax = (float)(bins - 1u);
+            float t0 = (float)b / (float)bandCount;
+            float t1 = (float)(b + 1) / (float)bandCount;
+            float fb0 = fMin * powf(fMax / fMin, t0);
+            float fb1 = fMin * powf(fMax / fMin, t1);
+            uint32_t i0 = (uint32_t)floorf(fb0);
+            uint32_t i1 = (uint32_t)ceilf(fb1);
+            if (i0 < 1u) i0 = 1u;
+            if (i1 >= bins) i1 = bins - 1u;
+            if (i1 < i0) i1 = i0;
+            float maxDb = -120.0f;
+            for (uint32_t k = i0; k <= i1; k++) {
+                float db = _fftMagDb[k];
+                if (isfinite(db) && db > maxDb) maxDb = db;
+            }
+            /* Map [-68 dB, -2 dB] -> [0, 1] */
+            lvl = mf_ui_clamp01((maxDb + 68.0f) / 66.0f);
+        }
+
+        if (_reducedMotion) {
+            slot->bandVal[b] = lvl;
+            slot->bandPeak[b] = lvl;
+        } else {
+            slot->bandVal[b] = (lvl > slot->bandVal[b])
+                ? (slot->bandVal[b] + (lvl - slot->bandVal[b]) * 0.65f)
+                : (slot->bandVal[b] * decay);
+            if (slot->bandVal[b] < 0.002f) slot->bandVal[b] = 0.0f;
+            slot->bandPeak[b] = (slot->bandVal[b] > slot->bandPeak[b])
+                ? slot->bandVal[b]
+                : fmaxf(slot->bandVal[b], slot->bandPeak[b] - peakFall);
+            if (slot->bandPeak[b] < 0.002f) slot->bandPeak[b] = 0.0f;
+        }
+
+        float cur = slot->bandVal[b];
+        float pk  = slot->bandPeak[b];
+        if (cur > maxEnergy) maxEnergy = cur;
+        if (pk > maxEnergy) maxEnergy = pk;
+
+        float bx = wellR.x + innerPadX + (float)b * (barW + gap);
+        float frac = (float)b / fmaxf(1.0f, (float)(bandCount - 1));
+        simd_float4 barCol = mf_ui_color_mix(colorLow, colorHigh, frac);
+
+        if (cur > 0.005f) {
+            float bh = fmaxf(2.0f, cur * availH);
+            float by = wellR.y + wellR.w - innerPadY - bh;
+            simd_float4 botCol = simd_make_float4(barCol.x * 0.55f, barCol.y * 0.55f, barCol.z * 0.55f, 0.90f);
+            MfRectStyle bs = {
+                .fill = barCol, .secondary = botCol, .border = simd_make_float4(0),
+                .radius = fminf(2.0f, barW * 0.45f), .border_width = 0.0f,
+                .softness = 0.7f, .mode = MF_MAT_GRADIENT_V, .extra = simd_make_float4(0)
+            };
+            [_gfx drawRect:simd_make_float4(bx, by, barW, bh) style:bs clip:mf_no_clip() overlay:_overlayMode];
+        }
+
+        /* Animated peak-hold cap */
+        if (pk > 0.015f) {
+            float py = wellR.y + wellR.w - innerPadY - pk * availH - 2.0f;
+            simd_float4 capCol = mf_ui_color_mix(barCol, mf_rgba(0xFFFFFF, 1.0f), 0.55f);
+            [_gfx drawRoundedRect:simd_make_float4(bx, py, barW, 2.0f)
+                             fill:capCol border:simd_make_float4(0)
+                           radius:1.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        }
+    }
+    [_gfx popRoundedClipRect];
+
+    if (maxEnergy > 0.004f) _needsAnim = YES;
+
+    /* Logarithmic frequency axis labels */
+    const char *freqLabels[5] = { "60Hz", "250Hz", "1kHz", "4kHz", "16kHz" };
+    float freqPos[5] = { 0.02f, 0.24f, 0.48f, 0.72f, 0.96f };
+    float labelY = wellR.y + wellR.w + 8.0f;
+    for (int i = 0; i < 5; i++) {
+        MfTextAlign al = (i == 0) ? MF_ALIGN_LEFT : ((i == 4) ? MF_ALIGN_RIGHT : MF_ALIGN_CENTER);
+        [_gfx drawText:freqLabels[i] x:(wellR.x + innerPadX + availW * freqPos[i]) y:labelY
+                 align:al font:MF_FONT_MONO size:9.0f bold:NO color:_theme.text_muted
+                 alpha:0.85f clip:mf_no_clip() overlay:_overlayMode];
+    }
+}
+
+/* 21e. Interactive Draggable Node-Graph / Flow Canvas */
+static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
+    switch (typeId % 5u) {
+        case 1u: return mf_rgba(0x38BDF8, 1.0f); /* Cyan */
+        case 2u: return mf_rgba(0x34D399, 1.0f); /* Emerald */
+        case 3u: return mf_rgba(0xFBBF24, 1.0f); /* Amber */
+        case 4u: return mf_rgba(0xF472B6, 1.0f); /* Magenta */
+        case 0u:
+        default: return accent;
+    }
+}
+
+- (MfNodeGraphResult)nodeGraph:(const char *)wid rect:(simd_float4)r graph:(MfNodeGraph *)graph {
+    MfNodeGraphResult res = { .selected_node = -1, .hovered_node = -1, .edge_created = false, .cycle_rejected = false };
+    if (!mf_ui_guard_rect(r)) return res;
+    if (!graph) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return res;
+    }
+
+    const char *safeWid = wid ? wid : "node_graph";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0x90DE68A9ULL);
+    uint64_t wireDragId = h ^ 0x918E50C4ULL;
+    float rad = _hasStyleSpec ? _styleSpec.radius_md : 12.0f;
+
+    /* Blueprint dot-grid canvas background */
+    simd_float4 bgCol = _theme.dark ? mf_rgba(0x090F1E, 1.0f) : mf_rgba(0xF1F5F9, 1.0f);
+    simd_float4 dotCol = _theme.dark ? mf_rgba(0x38BDF8, 0.22f) : mf_rgba(0x0F172A, 0.16f);
+    MfRectStyle gridStyle = {
+        .fill = bgCol,
+        .secondary = dotCol,
+        .border = _theme.border,
+        .radius = rad,
+        .border_width = [self borderW:(_hasStyleSpec ? _styleSpec.border_width : 1.0f)],
+        .softness = 0.85f,
+        .mode = MF_SDF_BLUEPRINT_GRID,
+        .extra = simd_make_float4(22.0f, 0.0f, 0.0f, 0.0f)
+    };
+    [_gfx drawRect:r style:gridStyle clip:mf_no_clip() overlay:_overlayMode];
+
+    [_gfx pushRoundedClipRect:r radius:rad];
+
+    BOOL inCanvas = [self hitTestRect:r];
+    float gx = (float)_mouse.x - r.x;
+    float gy = (float)_mouse.y - r.y;
+
+    int32_t hovPort = inCanvas ? mf_graph_hit_port(graph, gx, gy, 11.0f) : -1;
+    int32_t hovNode = inCanvas ? mf_graph_hit_node(graph, gx, gy) : -1;
+    res.hovered_node = hovNode;
+    if (hovPort >= 0 || hovNode >= 0) _anyHover = YES;
+
+    /* Interactive wire drag & node drag handling */
+    if (inCanvas && _mouseJustPressed) {
+        if (hovPort >= 0 && (uint32_t)hovPort < MF_GRAPH_MAX_PORTS &&
+            graph->ports[hovPort].alive && graph->ports[hovPort].dir == MF_PORT_OUTPUT) {
+            _graphWireWid = h;
+            _graphWireFromPort = hovPort;
+            _activeDragId = wireDragId;
+            _needsAnim = YES;
+        } else if (hovNode >= 0 && (uint32_t)hovNode < MF_GRAPH_MAX_NODES && graph->nodes[hovNode].alive) {
+            for (uint32_t i = 0; i < MF_GRAPH_MAX_NODES; i++) {
+                if (graph->nodes[i].alive) graph->nodes[i].selected = ((int32_t)i == hovNode);
+            }
+            _graphDragWid = h;
+            _graphDragNodeId = hovNode;
+            _graphDragOffX = gx - graph->nodes[hovNode].x;
+            _graphDragOffY = gy - graph->nodes[hovNode].y;
+            _activeDragId = h;
+            _needsAnim = YES;
+        }
+    }
+
+    if (_graphDragWid == h && _activeDragId == h && _mouseDown &&
+        _graphDragNodeId >= 0 && (uint32_t)_graphDragNodeId < MF_GRAPH_MAX_NODES &&
+        graph->nodes[_graphDragNodeId].alive) {
+        MfGraphNode *dn = &graph->nodes[_graphDragNodeId];
+        dn->x = fmaxf(6.0f, fminf(fmaxf(6.0f, r.z - dn->w - 6.0f), gx - _graphDragOffX));
+        dn->y = fmaxf(6.0f, fminf(fmaxf(6.0f, r.w - dn->h - 6.0f), gy - _graphDragOffY));
+        _needsAnim = YES;
+    }
+
+    if (_graphWireWid == h && _graphWireFromPort >= 0 && _mouseJustReleased) {
+        int32_t targetPort = mf_graph_hit_port(graph, gx, gy, 15.0f);
+        if (targetPort >= 0 && targetPort != _graphWireFromPort) {
+            int32_t eid = mf_graph_connect(graph, (uint32_t)_graphWireFromPort, (uint32_t)targetPort);
+            if (eid >= 0) {
+                res.edge_created = true;
+                if (_soundEnabled) mf_audio_play(MF_SFX_SUCCESS_CHIME, 1.06f, 0.0f);
+                if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
+            } else {
+                res.cycle_rejected = true;
+                _graphCycleFlashT = 1.4f;
+                if (_soundEnabled) mf_audio_play(MF_SFX_ERROR_THUD, 1.0f, 0.0f);
+            }
+            _needsAnim = YES;
+        }
+        _graphWireFromPort = -1;
+        _graphWireWid = 0;
+    }
+    if (!_mouseDown && _graphDragWid == h) {
+        _graphDragNodeId = -1;
+        _graphDragWid = 0;
+    }
+
+    /* 1. Render cubic Bezier edges with subtle animated signal flow pulse */
+    for (uint32_t ei = 0; ei < MF_GRAPH_MAX_EDGES; ei++) {
+        const MfGraphEdge *e = &graph->edges[ei];
+        if (!e->alive) continue;
+        if (e->from_port >= MF_GRAPH_MAX_PORTS || e->to_port >= MF_GRAPH_MAX_PORTS) continue;
+        const MfGraphPort *fp = &graph->ports[e->from_port];
+        const MfGraphPort *tp = &graph->ports[e->to_port];
+        if (!fp->alive || !tp->alive) continue;
+        if (fp->node_id >= MF_GRAPH_MAX_NODES || tp->node_id >= MF_GRAPH_MAX_NODES) continue;
+        const MfGraphNode *fn = &graph->nodes[fp->node_id];
+        const MfGraphNode *tn = &graph->nodes[tp->node_id];
+        if (!fn->alive || !tn->alive) continue;
+
+        float x0 = r.x + fn->x + fp->local_x;
+        float y0 = r.y + fn->y + fp->local_y;
+        float x1 = r.x + tn->x + tp->local_x;
+        float y1 = r.y + tn->y + tp->local_y;
+
+        uint32_t wn = mf_graph_sample_wire(x0, y0, x1, y1, 0.48f, _chartPts, 28u);
+        if (wn < 2u) continue;
+        for (uint32_t k = 0; k < wn; k++) {
+            _chartScreenPts[k] = simd_make_float2(_chartPts[k].x, _chartPts[k].y);
+        }
+        simd_float4 wcol = mf_graph_type_color(fp->type_id, _theme.accent);
+        /* Soft wire glow + crisp Bezier stroke */
+        [self _drawPolylinePoints:_chartScreenPts count:wn thickness:5.2f
+                            color:simd_make_float4(wcol.x, wcol.y, wcol.z, 0.18f) closed:NO];
+        [self _drawPolylinePoints:_chartScreenPts count:wn thickness:2.4f
+                            color:wcol closed:NO];
+
+        /* Subtle animated flow pulse traveling from output -> input */
+        if (!_reducedMotion) {
+            float pT = fmodf(_graphPhase * 0.45f + (float)ei * 0.27f, 1.0f);
+            float fIdx = pT * (float)(wn - 1u);
+            uint32_t idx0 = (uint32_t)fIdx;
+            uint32_t idx1 = (idx0 + 1u < wn) ? (idx0 + 1u) : idx0;
+            float frac = fIdx - (float)idx0;
+            simd_float2 pt = _chartScreenPts[idx0] + (_chartScreenPts[idx1] - _chartScreenPts[idx0]) * frac;
+            [_gfx drawRoundedRect:simd_make_float4(pt.x - 3.2f, pt.y - 3.2f, 6.4f, 6.4f)
+                             fill:mf_rgba(0xFFFFFF, 0.92f) border:wcol
+                           radius:3.2f borderWidth:1.2f clip:mf_no_clip() overlay:_overlayMode];
+        }
+    }
+
+    /* 2. Active in-progress dragged wire preview */
+    if (_graphWireWid == h && _activeDragId == wireDragId && _mouseDown &&
+        _graphWireFromPort >= 0 && (uint32_t)_graphWireFromPort < MF_GRAPH_MAX_PORTS) {
+        const MfGraphPort *fp = &graph->ports[_graphWireFromPort];
+        if (fp->alive && fp->node_id < MF_GRAPH_MAX_NODES && graph->nodes[fp->node_id].alive) {
+            const MfGraphNode *fn = &graph->nodes[fp->node_id];
+            float x0 = r.x + fn->x + fp->local_x;
+            float y0 = r.y + fn->y + fp->local_y;
+            uint32_t wn = mf_graph_sample_wire(x0, y0, (float)_mouse.x, (float)_mouse.y, 0.48f, _chartPts, 24u);
+            if (wn >= 2u) {
+                for (uint32_t k = 0; k < wn; k++) {
+                    _chartScreenPts[k] = simd_make_float2(_chartPts[k].x, _chartPts[k].y);
+                }
+                simd_float4 pcol = mf_graph_type_color(fp->type_id, _theme.accent);
+                [self _drawPolylinePoints:_chartScreenPts count:wn thickness:2.4f
+                                    color:simd_make_float4(pcol.x, pcol.y, pcol.z, 0.85f) closed:NO];
+            }
+        }
+    }
+
+    /* 3. Render styled nodes with colored headers & typed ports */
+    for (uint32_t ni = 0; ni < MF_GRAPH_MAX_NODES; ni++) {
+        const MfGraphNode *nd = &graph->nodes[ni];
+        if (!nd->alive) continue;
+        if (nd->selected) res.selected_node = (int32_t)ni;
+
+        simd_float4 nr = simd_make_float4(r.x + nd->x, r.y + nd->y, nd->w, nd->h);
+        BOOL isHov = ((int32_t)ni == hovNode);
+        simd_float4 hdrCol = mf_graph_type_color(nd->user_tag, _theme.accent);
+        float nRad = _hasStyleSpec ? fminf(10.0f, _styleSpec.radius_sm + 2.0f) : 9.0f;
+
+        /* Node shadow & body */
+        if (_hasStyleSpec && _styleSpec.hard_shadow) {
+            [_gfx drawRoundedRect:simd_make_float4(nr.x + 3.0f, nr.y + 3.0f, nr.z, nr.w)
+                             fill:mf_c4_to_f4(_styleSpec.shadow) border:simd_make_float4(0)
+                           radius:nRad borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        } else {
+            MfRectStyle sh = {
+                .fill = simd_make_float4(0.01f, 0.02f, 0.06f, _theme.dark ? 0.45f : 0.18f),
+                .secondary = simd_make_float4(0), .border = simd_make_float4(0),
+                .radius = nRad, .border_width = 0.0f, .softness = 1.0f,
+                .mode = MF_MAT_SHADOW, .extra = simd_make_float4(10.0f, 0, 0, 0)
+            };
+            [_gfx drawRect:simd_make_float4(nr.x, nr.y + 4.0f, nr.z, nr.w) style:sh clip:mf_no_clip() overlay:_overlayMode];
+        }
+
+        simd_float4 nBord = nd->selected ? _theme.accent : (isHov ? hdrCol : _theme.border);
+        float nBw = nd->selected ? 2.0f : [self borderW:(_hasStyleSpec ? fminf(2.0f, _styleSpec.border_width) : 1.0f)];
+        [_gfx drawRoundedRect:nr fill:_theme.surface border:nBord
+                       radius:nRad borderWidth:nBw clip:mf_no_clip() overlay:_overlayMode];
+
+        /* Colored node header band */
+        float hdrH = fminf(24.0f, nr.w * 0.42f);
+        [_gfx drawRoundedRect:simd_make_float4(nr.x + 1.0f, nr.y + 1.0f, fmaxf(2.0f, nr.z - 2.0f), hdrH)
+                         fill:simd_make_float4(hdrCol.x, hdrCol.y, hdrCol.z, _theme.dark ? 0.24f : 0.18f)
+                       border:simd_make_float4(0) radius:fmaxf(0.0f, nRad - 1.0f) borderWidth:0.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawRoundedRect:simd_make_float4(nr.x + 1.0f, nr.y + hdrH, fmaxf(2.0f, nr.z - 2.0f), 1.0f)
+                         fill:simd_make_float4(hdrCol.x, hdrCol.y, hdrCol.z, 0.42f)
+                       border:simd_make_float4(0) radius:0.0f borderWidth:0.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+
+        char nTitle[32];
+        static const char *const kNodeKinds[5] = { "SOURCE", "FILTER", "SYNTH", "MIXER", "OUTPUT" };
+        snprintf(nTitle, sizeof(nTitle), "%s #%u", kNodeKinds[nd->user_tag % 5u], ni + 1u);
+        [_gfx drawTextClipped:nTitle x:(nr.x + 10.0f) y:(nr.y + hdrH * 0.5f + 0.5f)
+                     maxWidth:fmaxf(20.0f, nr.z - 20.0f)
+                         font:MF_FONT_MONO size:10.5f bold:YES color:_theme.text_primary
+                        alpha:1.0f overlay:_overlayMode];
+    }
+
+    /* 4. Render typed input/output port circles on top of node edges */
+    for (uint32_t pi = 0; pi < MF_GRAPH_MAX_PORTS; pi++) {
+        const MfGraphPort *p = &graph->ports[pi];
+        if (!p->alive || p->node_id >= MF_GRAPH_MAX_NODES) continue;
+        const MfGraphNode *nd = &graph->nodes[p->node_id];
+        if (!nd->alive) continue;
+
+        float px = r.x + nd->x + p->local_x;
+        float py = r.y + nd->y + p->local_y;
+        BOOL isHovP = ((int32_t)pi == hovPort) || ((int32_t)pi == _graphWireFromPort);
+        float pr = isHovP ? 6.5f : 5.2f;
+        simd_float4 pcol = mf_graph_type_color(p->type_id, _theme.accent);
+        [_gfx drawRoundedRect:simd_make_float4(px - pr, py - pr, pr * 2.0f, pr * 2.0f)
+                         fill:pcol border:mf_rgba(0xFFFFFF, isHovP ? 1.0f : 0.85f)
+                       radius:pr borderWidth:(isHovP ? 2.0f : 1.4f)
+                         clip:mf_no_clip() overlay:_overlayMode];
+
+        /* Subtle port direction label inside node */
+        const char *plbl = (p->dir == MF_PORT_INPUT) ? "in" : "out";
+        float lx = (p->dir == MF_PORT_INPUT) ? (px + 10.0f) : (px - 10.0f);
+        MfTextAlign al = (p->dir == MF_PORT_INPUT) ? MF_ALIGN_LEFT : MF_ALIGN_RIGHT;
+        [_gfx drawText:plbl x:lx y:py align:al
+                  font:MF_FONT_MONO size:9.0f bold:NO color:_theme.text_muted
+                 alpha:0.88f clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    /* Cycle / type rejection feedback pill */
+    if (_graphCycleFlashT > 0.01f) {
+        float a = mf_ui_clamp01(_graphCycleFlashT);
+        simd_float4 br = simd_make_float4(r.x + r.z - 164.0f, r.y + 10.0f, 152.0f, 24.0f);
+        [_gfx drawRoundedRect:br
+                         fill:simd_make_float4(_theme.danger.x, _theme.danger.y, _theme.danger.z, 0.90f * a)
+                       border:mf_rgba(0xFFFFFF, 0.5f * a) radius:12.0f borderWidth:1.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawText:"Cycle / Type Rejected" x:(br.x + br.z * 0.5f) y:(br.y + br.w * 0.5f)
+                 align:MF_ALIGN_CENTER font:MF_FONT_MONO size:10.0f bold:YES
+                 color:mf_rgba(0xFFFFFF, 1.0f) alpha:a clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    [_gfx popRoundedClipRect];
+    return res;
 }
 
 @end

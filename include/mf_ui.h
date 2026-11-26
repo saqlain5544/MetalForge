@@ -11,6 +11,10 @@
 #include "mf_platform.h"
 #include "mf_simd.h"
 #include "mf_telemetry.h"
+#include "mf_style.h"
+#include "mf_svg.h"
+#include "mf_charts.h"
+#include "mf_audio.h"
 
 #ifndef MF_SDF_FROSTED_GLASS
 #define MF_SDF_FROSTED_GLASS MF_MAT_GLASS
@@ -200,6 +204,51 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                              float *out_w,
                              float *out_h);
 
+/* =========================================================================
+ * MetalForge v4.0 Any-Style Box, Data Visualization & Node-Graph Types
+ * ========================================================================= */
+typedef struct {
+    simd_float4     fill;
+    simd_float4     secondary;        /* Gradient end color or specular tint */
+    simd_float4     border;
+    simd_float4     shadow_color;
+    float           border_width;
+    float           radius;
+    float           shadow_offset_x;
+    float           shadow_offset_y;
+    float           shadow_blur;      /* Soft elevation spread when hard_shadow == false */
+    float           backdrop_blur;    /* Dual-Kawase strength when material == MF_MATERIAL_BACKDROP_BLUR */
+    MfMaterialStyle material;         /* FLAT, GLASS, BACKDROP_BLUR, BEVEL, ALUMINUM */
+    bool            hard_shadow;      /* True => crisp Neobrutalist hard offset shadow */
+    bool            gradient_v;       /* Vertical gradient (fill -> secondary) when material == FLAT */
+    bool            gradient_h;       /* Horizontal gradient (fill -> secondary) when material == FLAT */
+} MfBoxStyle;
+
+MfBoxStyle mf_box_style_from_theme(const MfThemeSpec *spec);
+
+typedef struct {
+    const char *name;
+    const float *values;
+    uint32_t count;
+    simd_float4 color;
+    bool fill_area;
+} MfLineChartSeries;
+
+typedef MfOhlcBar MfOhlcCandle;
+
+typedef struct {
+    const char *label;
+    float value;
+    simd_float4 color;
+} MfDonutItem;
+
+typedef struct {
+    int32_t selected_node;
+    int32_t hovered_node;
+    bool edge_created;
+    bool cycle_rejected;
+} MfNodeGraphResult;
+
 @interface MFUICtx : NSObject
 
 @property (nonatomic, weak) MFMetalContext *gfx;
@@ -343,6 +392,36 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (BOOL)beginModal:(const char *)wid open:(BOOL *)open size:(simd_float2)size title:(const char *)title
           outRect:(simd_float4 *)outRect;
 - (void)endModal;
+
+/* =========================================================================
+ * MetalForge v4.0 Universal Any-Style Design Token & Scoped Styling API
+ * ========================================================================= */
+- (void)applyStylePreset:(MfStylePresetId)preset;
+- (void)applyThemeSpec:(MfThemeSpec)spec;
+- (void)pushStyle:(MfThemeSpec)spec;
+- (void)popStyle;
+- (MfThemeSpec)currentStyle;
+- (void)styledBox:(simd_float4)rect spec:(const MfBoxStyle *)box;
+
+/* Crash-Proof Safety & Resource Leak Auditor Badge */
+- (void)safetyBadge:(simd_float4)rect;
+
+/* Zero-Alloc GPU Vector & SVG Widgets (Scratch Tessellation -> drawTriangles:) */
+- (void)svgIcon:(MfIconId)icon rect:(simd_float4)rect color:(simd_float4)color strokeWidth:(float)strokeW;
+- (void)svgPath:(const char *)pathD viewBox:(simd_float4)vb rect:(simd_float4)rect
+           fill:(simd_float4)fill stroke:(simd_float4)stroke strokeWidth:(float)strokeW;
+- (void)svgDoc:(const MfSvgDoc *)doc rect:(simd_float4)rect;
+
+/* High-Performance Data Visualization, Live Audio FFT Spectrum & Interactive Node-Graph */
+- (void)lineChart:(const char *)wid rect:(simd_float4)rect title:(const char *)title
+           series:(const MfLineChartSeries *)series seriesCount:(int)seriesCount;
+- (void)candlestickChart:(const char *)wid rect:(simd_float4)rect title:(const char *)title
+                 candles:(const MfOhlcCandle *)candles count:(uint32_t)count;
+- (void)donutChart:(const char *)wid rect:(simd_float4)rect title:(const char *)title
+             items:(const MfDonutItem *)items count:(int)count innerRatio:(float)innerRatio;
+- (void)spectrumAnalyzer:(const char *)wid rect:(simd_float4)rect title:(const char *)title
+                colorLow:(simd_float4)colorLow colorHigh:(simd_float4)colorHigh;
+- (MfNodeGraphResult)nodeGraph:(const char *)wid rect:(simd_float4)rect graph:(MfNodeGraph *)graph;
 
 @end
 
