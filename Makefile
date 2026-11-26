@@ -11,10 +11,11 @@ OBJC_OBJS   = $(BUILD_DIR)/mf_shaders_inc.o $(BUILD_DIR)/mf_audio_mac.o \
 ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
 SHOWCASE    = zig-out/bin/MetalForgeShowcase
+COMPANION   = zig-out/bin/MetalForgeStudio
 
-.PHONY: all lib showcase test clean
+.PHONY: all lib showcase companion test clean
 
-all: lib showcase
+all: lib showcase companion
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
@@ -44,6 +45,9 @@ $(LIB): $(ZIG_LIB) $(OBJC_OBJS)
 
 showcase: $(ZIG_LIB)
 	$(ZIG) build showcase -Doptimize=ReleaseFast
+
+companion: $(ZIG_LIB)
+	$(ZIG) build companion -Doptimize=ReleaseFast
 
 test:
 	$(ZIG) build verify -Doptimize=ReleaseFast

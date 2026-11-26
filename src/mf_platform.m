@@ -1,7 +1,9 @@
 #import <Cocoa/Cocoa.h>
 #import "mf_a11y.h"
 #import "mf_platform.h"
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -56,61 +58,106 @@ static NSAccessibilityRole mf_ns_role(MfA11yRole r) {
     }
 }
 
+@protocol MFMetalWakeTarget <NSObject>
+- (void)wake;
+@end
+
+@protocol MFMetalViewHost <NSObject>
+- (id<MFMetalWakeTarget>)metalContext;
+@end
+
 @implementation MFA11yElement
 
+- (const MfA11yNode *)liveNode {
+    if (_tree) {
+        int idx = mf_a11y_find_by_id(_tree, _nodeId);
+        if (idx >= 0 && (uint32_t)idx < _tree->count) {
+            return &_tree->nodes[idx];
+        }
+    }
+    return &_snapshot;
+}
+
+- (void)wakeHostView {
+    NSView *v = _hostView;
+    if (!v) return;
+    if ([v respondsToSelector:@selector(metalContext)]) {
+        id<MFMetalWakeTarget> ctx = [(id<MFMetalViewHost>)v metalContext];
+        if ([ctx respondsToSelector:@selector(wake)]) [ctx wake];
+    }
+    [v setNeedsDisplay:YES];
+}
+
+- (BOOL)isEqual:(id)object {
+    if (object == self) return YES;
+    if (![object isKindOfClass:[MFA11yElement class]]) return NO;
+    MFA11yElement *other = (MFA11yElement *)object;
+    return other.hostView == _hostView && other.nodeId == _nodeId;
+}
+
+- (NSUInteger)hash {
+    return (NSUInteger)_nodeId;
+}
+
 - (NSAccessibilityRole)accessibilityRole {
-    return mf_ns_role(_snapshot.role);
+    return mf_ns_role([self liveNode]->role);
 }
 
 - (NSString *)accessibilityLabel {
-    NSString *s = [NSString stringWithUTF8String:_snapshot.label];
+    NSString *s = [NSString stringWithUTF8String:[self liveNode]->label];
     return s ?: @"";
 }
 
 - (NSString *)accessibilityHelp {
-    if (!_snapshot.help_text[0]) return nil;
-    return [NSString stringWithUTF8String:_snapshot.help_text];
+    const MfA11yNode *n = [self liveNode];
+    if (!n->help_text[0]) return nil;
+    return [NSString stringWithUTF8String:n->help_text];
 }
 
 - (id)accessibilityValue {
-    if (_snapshot.role == MF_A11Y_TOGGLE || _snapshot.role == MF_A11Y_TAB) {
-        return @(_snapshot.checked || _snapshot.selected ? 1 : 0);
+    const MfA11yNode *n = [self liveNode];
+    if (n->role == MF_A11Y_TOGGLE || n->role == MF_A11Y_TAB) {
+        return @(n->checked || n->selected ? 1 : 0);
     }
-    if (_snapshot.role == MF_A11Y_SLIDER || _snapshot.role == MF_A11Y_PROGRESS) {
-        return @(_snapshot.numeric_value);
+    if (n->role == MF_A11Y_SLIDER || n->role == MF_A11Y_PROGRESS) {
+        return @(n->numeric_value);
     }
-    if (_snapshot.value_text[0]) {
-        return [NSString stringWithUTF8String:_snapshot.value_text];
+    if (n->value_text[0]) {
+        return [NSString stringWithUTF8String:n->value_text];
     }
     return nil;
 }
 
-- (id)accessibilityMinValue { return @(_snapshot.min_value); }
-- (id)accessibilityMaxValue { return @(_snapshot.max_value); }
-- (BOOL)isAccessibilityEnabled { return !_snapshot.disabled; }
+- (id)accessibilityMinValue { return @([self liveNode]->min_value); }
+- (id)accessibilityMaxValue { return @([self liveNode]->max_value); }
+- (BOOL)isAccessibilityEnabled { return ![self liveNode]->disabled; }
 - (BOOL)isAccessibilityFocused { return _tree && _tree->focused_id == _nodeId; }
 
 - (void)setAccessibilityFocused:(BOOL)focused {
     if (!_tree) return;
     if (focused) mf_a11y_set_focus(_tree, _nodeId, true);
     else if (_tree->focused_id == _nodeId) mf_a11y_clear_focus(_tree);
+    [self wakeHostView];
 }
 
 - (NSRect)accessibilityFrame {
     NSView *v = _hostView;
     if (!v || !v.window) return NSZeroRect;
+    const MfA11yNode *n = [self liveNode];
     CGFloat vh = v.bounds.size.height;
-    /* Convert top-left logical points -> Cocoa bottom-left view coords -> screen coords */
-    NSRect vr = NSMakeRect(_snapshot.x, vh - (_snapshot.y + _snapshot.h), _snapshot.w, _snapshot.h);
+    /* Convert top-left logical points -> Cocoa view coords -> screen coords */
+    CGFloat vy = v.isFlipped ? n->y : (vh - (n->y + n->h));
+    NSRect vr = NSMakeRect(n->x, vy, n->w, n->h);
     NSRect wr = [v convertRect:vr toView:nil];
     return [v.window convertRectToScreen:wr];
 }
 
 - (BOOL)accessibilityPerformPress {
-    if (!_tree || _snapshot.disabled) return NO;
+    const MfA11yNode *n = [self liveNode];
+    if (!_tree || n->disabled) return NO;
     mf_a11y_set_focus(_tree, _nodeId, true);
     mf_a11y_trigger_focused(_tree);
-    [_hostView setNeedsDisplay:YES];
+    [self wakeHostView];
     return YES;
 }
 
@@ -152,7 +199,13 @@ size_t mf_clipboard_get(char *out_buf, size_t cap) {
     const char *u8 = [str UTF8String];
     if (!u8) return 0;
     size_t len = strlen(u8);
-    if (len >= cap) len = cap - 1;
+    if (len >= cap) {
+        len = cap - 1;
+        /* Avoid splitting a multi-byte UTF-8 sequence */
+        while (len > 0 && ((unsigned char)u8[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
     memcpy(out_buf, u8, len);
     out_buf[len] = '\0';
     return len;
@@ -174,16 +227,18 @@ bool mf_os_is_dark_mode(void) {
 }
 
 bool mf_file_write_atomic(const char *path, const void *data, size_t len) {
-    if (!path || (!data && len > 0)) return false;
+    if (!path || !*path || (!data && len > 0)) return false;
     char tmp[1024];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%d", path, (int)getpid());
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.XXXXXX", path);
     if (n <= 0 || (size_t)n >= sizeof(tmp)) return false;
-    FILE *f = fopen(tmp, "wb");
-    if (!f) return false;
+    int fd = mkstemp(tmp);
+    if (fd < 0) return false;
+    FILE *f = fdopen(fd, "wb");
+    if (!f) { close(fd); unlink(tmp); return false; }
     bool ok = (len == 0) || (fwrite(data, 1, len, f) == len);
     if (ok) ok = (fflush(f) == 0);
-    if (ok) (void)fsync(fileno(f));
-    fclose(f);
+    if (ok && fsync(fileno(f)) != 0 && errno != EINVAL && errno != ENOTSUP) ok = false;
+    if (fclose(f) != 0) ok = false;
     if (!ok) { unlink(tmp); return false; }
     if (rename(tmp, path) != 0) { unlink(tmp); return false; }
     return true;
@@ -194,14 +249,19 @@ bool mf_dialog_open_file(const char *title, const char *allowed_ext, char *out_p
     if (!out_path || cap == 0) return false;
     out_path[0] = '\0';
     NSOpenPanel *panel = [NSOpenPanel openPanel];
-    if (title) panel.title = [NSString stringWithUTF8String:title];
+    if (title) {
+        NSString *t = [NSString stringWithUTF8String:title];
+        if (t) panel.title = t;
+    }
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
     panel.allowsMultipleSelection = NO;
     if ([panel runModal] == NSModalResponseOK && panel.URL.path) {
         const char *u8 = [panel.URL.path UTF8String];
         if (!u8) return false;
-        snprintf(out_path, cap, "%s", u8);
+        size_t len = strlen(u8);
+        if (len >= cap) return false;
+        memcpy(out_path, u8, len + 1);
         return true;
     }
     return false;
@@ -211,12 +271,20 @@ bool mf_dialog_save_file(const char *title, const char *default_name, char *out_
     if (!out_path || cap == 0) return false;
     out_path[0] = '\0';
     NSSavePanel *panel = [NSSavePanel savePanel];
-    if (title) panel.title = [NSString stringWithUTF8String:title];
-    if (default_name) panel.nameFieldStringValue = [NSString stringWithUTF8String:default_name];
+    if (title) {
+        NSString *t = [NSString stringWithUTF8String:title];
+        if (t) panel.title = t;
+    }
+    if (default_name) {
+        NSString *dn = [NSString stringWithUTF8String:default_name];
+        if (dn) panel.nameFieldStringValue = dn;
+    }
     if ([panel runModal] == NSModalResponseOK && panel.URL.path) {
         const char *u8 = [panel.URL.path UTF8String];
         if (!u8) return false;
-        snprintf(out_path, cap, "%s", u8);
+        size_t len = strlen(u8);
+        if (len >= cap) return false;
+        memcpy(out_path, u8, len + 1);
         return true;
     }
     return false;

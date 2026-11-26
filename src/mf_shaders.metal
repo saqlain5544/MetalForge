@@ -173,18 +173,18 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         /* Sculpted concave bevel */
         float2 n = in.local_px / max(in.half_size, float2(1.0f));
         float dish = dot(n, n);
-        float top_bevel = smoothstep(2.2f, 0.0f, (in.local_px.y + in.half_size.y));
-        float bot_shade = smoothstep(3.0f, 0.0f, (in.half_size.y - in.local_px.y));
+        float top_bevel = 1.0f - smoothstep(0.0f, 2.2f, (in.local_px.y + in.half_size.y));
+        float bot_shade = 1.0f - smoothstep(0.0f, 3.0f, (in.half_size.y - in.local_px.y));
         col.rgb = clamp(col.rgb + float3((0.45f - uv.y) * 0.055f + dish * 0.018f + top_bevel * 0.06f - bot_shade * 0.05f), 0.0f, 1.0f);
     } else if (mode == 4) {
         /* Anodized aluminum sheen */
         float sheen = (1.0f - uv.y) * 0.055f - uv.y * 0.035f;
-        float top_rim = smoothstep(3.0f, 0.0f, (in.local_px.y + in.half_size.y)) * smoothstep(-2.5f, 0.0f, -d);
+        float top_rim = (1.0f - smoothstep(0.0f, 3.0f, (in.local_px.y + in.half_size.y))) * smoothstep(-2.5f, 0.0f, -d);
         float side_grad = (0.5f - abs(uv.x - 0.5f)) * 0.025f;
         col.rgb = clamp(col.rgb + float3(sheen + side_grad + top_rim * 0.08f), 0.0f, 1.0f);
     } else if (mode == 5) {
         /* Frosted glass highlight + subtle diagonal sheen + micro-dither */
-        float sheen = (1.0f - uv.y) * 0.08f + smoothstep(2.0f, 0.0f, (in.local_px.y + in.half_size.y)) * 0.10f;
+        float sheen = (1.0f - uv.y) * 0.08f + (1.0f - smoothstep(0.0f, 2.0f, (in.local_px.y + in.half_size.y))) * 0.10f;
         float hash = fract(sin(dot(floor(in.screen_px), float2(12.9898f, 78.233f))) * 43758.5453f);
         col.rgb = clamp(col.rgb + float3(sheen + (hash - 0.5f) * 0.012f), 0.0f, 1.0f);
     } else if (mode == 9) {
@@ -259,7 +259,7 @@ fragment float4 mf_quad_fs(MfQuadOut in [[stage_in]],
         }
         if (soft_x) {
             edge_fade = smoothstep(c0.x, c0.x + 22.0f, in.screen_px.x) *
-                        smoothstep(c1.x, c1.x - 22.0f, in.screen_px.x);
+                        (1.0f - smoothstep(c1.x - 22.0f, c1.x, in.screen_px.x));
         }
     }
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
@@ -365,7 +365,7 @@ vertex MfParticleOut mf_particle_vs(uint vid [[vertex_id]],
     };
     MfParticleInstance pt = parts[iid];
     float r = max(1.0f, pt.pos_size.z);
-    float pad = r + 3.0f;
+    float pad = max(r * 1.25f + 1.0f, r + pt.pos_size.w * 0.5f + 2.0f);
     float2 local = corners[vid] * pad;
     float2 px = pt.pos_size.xy + local;
     float2 ndc = float2((px.x / u.viewport_size.x) * 2.0f - 1.0f,

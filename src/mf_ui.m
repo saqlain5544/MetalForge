@@ -71,28 +71,40 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     BOOL _mouseDown;
     BOOL _mouseJustPressed;
     BOOL _mouseJustReleased;
+    BOOL _dragConsumedRelease;
     uint64_t _activeDragId;
     uint64_t _focusedInputId;
     NSEvent *_lastKeyEvent;
 
     BOOL _needsAnim;
     BOOL _anyHover;
+    BOOL _lastCursorHand;
 
     char _tooltipText[128];
     simd_float4 _tooltipAnchor;
     BOOL _hasTooltip;
 
-    BOOL _savedOverlay;
+    BOOL _overlayStack[8];
+    int  _overlayDepth;
+    BOOL _overlayActivePrev;
+    BOOL _overlayActiveCur;
+    MfTheme _baseTheme;
     MfA11yTree _a11y;
 }
 
 - (BOOL)needsAnimation { return _needsAnim; }
 - (MfA11yTree *)a11yTree { return &_a11y; }
 
+- (void)setTheme:(MfTheme)theme {
+    _baseTheme = theme;
+    _theme = theme;
+}
+
 - (instancetype)initWithMetalContext:(MFMetalContext *)gfx {
     if ((self = [super init])) {
         _gfx = gfx;
-        _theme = mf_theme_light(0x0284C7);
+        _baseTheme = mf_theme_light(0x0284C7);
+        _theme = _baseTheme;
         _soundEnabled = YES;
         _hapticsEnabled = YES;
         _fontScale = 1.0f;
@@ -101,6 +113,31 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         gfx.view.a11yTree = &_a11y;
     }
     return self;
+}
+
+- (BOOL)hitTestRect:(simd_float4)r {
+    if (_overlayActivePrev && !_overlayMode) return NO;
+    return ptInRect(_mouse, r);
+}
+
+- (BOOL)clickReleased {
+    return _mouseJustReleased && !_dragConsumedRelease;
+}
+
+- (void)pushOverlayMode {
+    if (_overlayDepth < 8) {
+        _overlayStack[_overlayDepth++] = _overlayMode;
+    }
+    _overlayMode = YES;
+    _overlayActiveCur = YES;
+}
+
+- (void)popOverlayMode {
+    if (_overlayDepth > 0) {
+        _overlayMode = _overlayStack[--_overlayDepth];
+    } else {
+        _overlayMode = NO;
+    }
 }
 
 - (void)syncOsAccessibilityPrefs {
@@ -156,7 +193,8 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 }
 
 - (MfWidgetAnimState *)stateForId:(const char *)str initVal:(float)initVal {
-    uint64_t h = mf_fnv1a(str, strlen(str), 0);
+    const char *s = str ? str : "";
+    uint64_t h = mf_fnv1a(s, strlen(s), 0);
     int empty = -1;
     for (int i = 0; i < MF_UI_MAX_WIDGET_STATES; i++) {
         if (_states[i].used && _states[i].id == h) return &_states[i];
@@ -173,17 +211,21 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     _anyHover = NO;
     _hasTooltip = NO;
     _overlayMode = NO;
+    _overlayDepth = 0;
+    _overlayActivePrev = _overlayActiveCur;
+    _overlayActiveCur = NO;
     mf_a11y_begin_frame(&_a11y);
     _a11y.prefs.reduced_motion = _reducedMotion ? true : false;
     _a11y.prefs.high_contrast  = _highContrast ? true : false;
     _a11y.prefs.font_scale     = _fontScale;
-    _gfx.clearColor = _theme.bg;
 
-    /* High-contrast theme boost when enabled */
+    /* Start from base theme each frame so disabling highContrast restores original colors */
+    _theme = _baseTheme;
     if (_highContrast) {
         _theme.border = _theme.dark ? mf_rgba(0x64748B, 1.0f) : mf_rgba(0x334155, 1.0f);
         _theme.text_muted = _theme.dark ? mf_rgba(0xCBD5E1, 1.0f) : mf_rgba(0x334155, 1.0f);
     }
+    _gfx.clearColor = _theme.bg;
 
     /* Advance toasts */
     for (int i = 0; i < MF_UI_MAX_TOASTS; i++) {
@@ -208,11 +250,15 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     [self drawToasts];
     [self drawActiveTooltip];
 
-    if (_anyHover) [[NSCursor pointingHandCursor] set];
-    else [[NSCursor arrowCursor] set];
+    if (_gfx.view.window && _anyHover != _lastCursorHand) {
+        _lastCursorHand = _anyHover;
+        if (_anyHover) [[NSCursor pointingHandCursor] set];
+        else [[NSCursor arrowCursor] set];
+    }
 
     _mouseJustPressed = NO;
     _mouseJustReleased = NO;
+    _dragConsumedRelease = NO;
     _lastKeyEvent = nil;
 }
 
@@ -231,6 +277,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     _mouse = pt;
     _mouseDown = NO;
     _mouseJustReleased = YES;
+    _dragConsumedRelease = (_activeDragId != 0);
     _activeDragId = 0;
 }
 
@@ -274,11 +321,11 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     MfWidgetAnimState *st = [self stateForId:label initVal:0.0f];
     [self registerA11yId:st->id role:MF_A11Y_BUTTON rect:r label:label valueText:NULL
                      num:0 min:0 max:0 checked:NO selected:NO];
-    BOOL hov = ptInRect(_mouse, r);
+    BOOL hov = [self hitTestRect:r];
     if (hov) _anyHover = YES;
     BOOL pressed = hov && _mouseDown;
     BOOL kbdAct  = mf_a11y_consume_activation(&_a11y, st->id);
-    BOOL clicked = (hov && _mouseJustReleased) || kbdAct;
+    BOOL clicked = (hov && [self clickReleased]) || kbdAct;
 
     float prevH = st->hover_t, prevP = st->press_t;
     if (_reducedMotion) {
@@ -301,7 +348,10 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     float rad = (var == MF_BTN_PILL) ? dr.w * 0.5f : 8.0f;
 
     if (var == MF_BTN_PRIMARY) {
-        fill = lerp4(_theme.accent, simd_make_float4(_theme.accent.x * 1.12f, _theme.accent.y * 1.12f, _theme.accent.z * 1.12f, 1.0f), st->hover_t);
+        simd_float4 hoverAcc = simd_make_float4(fminf(1.0f, _theme.accent.x * 1.12f),
+                                                fminf(1.0f, _theme.accent.y * 1.12f),
+                                                fminf(1.0f, _theme.accent.z * 1.12f), 1.0f);
+        fill = lerp4(_theme.accent, hoverAcc, st->hover_t);
         sec  = simd_make_float4(fill.x * 0.86f, fill.y * 0.86f, fill.z * 0.86f, 1.0f);
         bord = simd_make_float4(1, 1, 1, _highContrast ? 0.45f : 0.14f);
         txt  = mf_rgba(0xFFFFFF, 1.0f);
@@ -342,11 +392,11 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     MfWidgetAnimState *st = [self stateForId:wid initVal:(cur ? 1.0f : 0.0f)];
     [self registerA11yId:st->id role:MF_A11Y_TOGGLE rect:r label:label valueText:(cur ? "On" : "Off")
                      num:(cur ? 1.0f : 0.0f) min:0 max:1 checked:cur selected:NO];
-    BOOL hov = ptInRect(_mouse, r);
+    BOOL hov = [self hitTestRect:r];
     if (hov) _anyHover = YES;
 
     BOOL changed = NO;
-    if (((hov && _mouseJustReleased) || mf_a11y_consume_activation(&_a11y, st->id)) && val) {
+    if (((hov && [self clickReleased]) || mf_a11y_consume_activation(&_a11y, st->id)) && val) {
         *val = !(*val);
         cur = *val;
         changed = YES;
@@ -390,12 +440,13 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 - (BOOL)slider:(const char *)label id:(const char *)wid rect:(simd_float4)r
          value:(float *)val min:(float)minV max:(float)maxV format:(const char *)fmt {
     if (!val || maxV <= minV) return NO;
-    uint64_t h = mf_fnv1a(wid, strlen(wid), 0);
-    MfWidgetAnimState *st = [self stateForId:wid initVal:(*val - minV) / (maxV - minV)];
+    const char *safeWid = wid ? wid : "";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0);
+    MfWidgetAnimState *st = [self stateForId:safeWid initVal:(*val - minV) / (maxV - minV)];
 
     float trackY = r.y + r.w - 11.0f;
     simd_float4 hitRect = simd_make_float4(r.x - 4.0f, trackY - 12.0f, r.z + 8.0f, 24.0f);
-    BOOL hov = ptInRect(_mouse, hitRect);
+    BOOL hov = [self hitTestRect:hitRect];
     if (hov || _activeDragId == h) _anyHover = YES;
 
     BOOL changed = NO;
@@ -473,9 +524,9 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     BOOL changed = NO;
     for (int i = 0; i < count; i++) {
         simd_float4 sr = simd_make_float4(r.x + 3.0f + segW * (float)i, r.y + 3.0f, segW, r.w - 6.0f);
-        if (ptInRect(_mouse, sr)) {
+        if ([self hitTestRect:sr]) {
             _anyHover = YES;
-            if (_mouseJustReleased && i != sel) {
+            if ([self clickReleased] && i != sel) {
                 *selected = i; sel = i; changed = YES;
             }
         }
@@ -521,11 +572,13 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
                expanded:(BOOL *)expanded animProgress:(float *)outProgress01 {
     BOOL exp = expanded ? *expanded : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(exp ? 1.0f : 0.0f)];
-    BOOL hov = ptInRect(_mouse, r);
+    [self registerA11yId:st->id role:MF_A11Y_BUTTON rect:r label:title valueText:(exp ? "Expanded" : "Collapsed")
+                     num:(exp ? 1.0f : 0.0f) min:0 max:1 checked:exp selected:NO];
+    BOOL hov = [self hitTestRect:r];
     if (hov) _anyHover = YES;
 
     BOOL toggled = NO;
-    if (hov && _mouseJustReleased && expanded) {
+    if (((hov && [self clickReleased]) || mf_a11y_consume_activation(&_a11y, st->id)) && expanded) {
         *expanded = !(*expanded);
         exp = *expanded;
         toggled = YES;
@@ -533,18 +586,20 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     }
 
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, exp ? 1.0f : 0.0f, 24.0f, _dt);
+    if (_reducedMotion) { st->value = exp ? 1.0f : 0.0f; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, exp ? 1.0f : 0.0f, 24.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
     if (outProgress01) *outProgress01 = fmaxf(0.0f, fminf(1.0f, st->value));
 
     [_gfx drawRoundedRect:r fill:(hov ? _theme.pill : _theme.surface) border:_theme.border
-                   radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:_overlayMode];
+                   radius:8.0f borderWidth:[self borderW:1.0f] clip:mf_no_clip() overlay:_overlayMode];
     [_gfx drawText:title x:(r.x + 12.0f) y:(r.y + r.w * 0.5f) align:MF_ALIGN_LEFT
-              font:MF_FONT_SANS size:12.5f bold:YES color:_theme.text_primary alpha:1.0f
+              font:MF_FONT_SANS size:[self scaledFont:12.5f] bold:YES color:_theme.text_primary alpha:1.0f
               clip:mf_no_clip() overlay:_overlayMode];
     [_gfx drawText:(exp ? "▾" : "▸") x:(r.x + r.z - 14.0f) y:(r.y + r.w * 0.5f) align:MF_ALIGN_CENTER
               font:MF_FONT_SANS size:15.0f bold:NO color:_theme.text_muted alpha:1.0f
               clip:mf_no_clip() overlay:_overlayMode];
+    [self drawFocusRingForId:st->id rect:r radius:8.0f];
     return toggled;
 }
 
@@ -553,10 +608,11 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
  * ========================================================================= */
 - (BOOL)dropdownButton:(const char *)label id:(const char *)wid rect:(simd_float4)r
                  items:(NSArray<NSString *> *)items selectedIndex:(int *)selectedIdx inView:(NSView *)view {
-    uint64_t h = mf_fnv1a(wid, strlen(wid), 0);
+    const char *safeWid = wid ? wid : "";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0);
     [self registerA11yId:h role:MF_A11Y_POPUP_BUTTON rect:r label:label valueText:label
                      num:0 min:0 max:0 checked:NO selected:NO];
-    BOOL hov = ptInRect(_mouse, r);
+    BOOL hov = [self hitTestRect:r];
     if (hov) _anyHover = YES;
 
     [_gfx drawRoundedRect:r fill:(hov ? _theme.pill : _theme.surface)
@@ -569,7 +625,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
               clip:mf_no_clip() overlay:_overlayMode];
     [self drawFocusRingForId:h rect:r radius:7.5f];
 
-    if (((hov && _mouseJustReleased) || mf_a11y_consume_activation(&_a11y, h)) && view && items.count > 0) {
+    if (((hov && [self clickReleased]) || mf_a11y_consume_activation(&_a11y, h)) && view && items.count > 0) {
         MFDropdownTarget *tgt = [[MFDropdownTarget alloc] init];
         tgt.chosenIndex = -1;
         NSMenu *menu = [[NSMenu alloc] init];
@@ -594,6 +650,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         }
         NSPoint anchor = NSMakePoint(r.x, _gfx.viewportHeight - (r.y + r.w + 2.0f));
         [menu popUpMenuPositioningItem:nil atLocation:anchor inView:view];
+        _mouseDown = NO;
         if (tgt.chosenIndex >= 0 && selectedIdx && tgt.chosenIndex != *selectedIdx) {
             *selectedIdx = tgt.chosenIndex;
             if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.12f, 0.0f);
@@ -608,25 +665,35 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
  * ========================================================================= */
 - (BOOL)textInput:(const char *)placeholder id:(const char *)wid rect:(simd_float4)r state:(MfTextInputState *)st {
     if (!st) return NO;
-    uint64_t h = mf_fnv1a(wid, strlen(wid), 0);
-    [self registerA11yId:h role:MF_A11Y_TEXT_FIELD rect:r label:(placeholder ?: "Text Field")
-               valueText:(st->length > 0 ? st->text : "") num:0 min:0 max:0 checked:NO selected:st->focused];
-    BOOL hov = ptInRect(_mouse, r);
+    const char *safeWid = wid ? wid : "";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0);
+    if (st->length < 0) st->length = 0;
+    if ((size_t)st->length >= sizeof(st->text)) {
+        st->length = (int)sizeof(st->text) - 1;
+        st->text[st->length] = '\0';
+    }
+    BOOL hov = [self hitTestRect:r];
     if (hov) _anyHover = YES;
 
-    if (_mouseJustPressed) {
-        if (hov) { _focusedInputId = h; st->focused = true; st->blink_t = 0.0f; }
-        else if (_focusedInputId == h) { _focusedInputId = 0; st->focused = false; }
+    if (_mouseJustPressed && (!_overlayActivePrev || _overlayMode)) {
+        if (hov) { _focusedInputId = h; st->blink_t = 0.0f; }
+        else if (_focusedInputId == h) { _focusedInputId = 0; }
     }
     if (mf_a11y_consume_activation(&_a11y, h)) {
-        _focusedInputId = h; st->focused = true; st->blink_t = 0.0f;
+        _focusedInputId = h; st->blink_t = 0.0f;
     }
+    st->focused = (_focusedInputId == h);
+
+    [self registerA11yId:h role:MF_A11Y_TEXT_FIELD rect:r label:(placeholder ?: "Text Field")
+               valueText:(st->length > 0 ? st->text : "") num:0 min:0 max:0 checked:NO selected:st->focused];
 
     BOOL changed = NO;
     if (st->focused && _lastKeyEvent) {
         uint16_t kc = _lastKeyEvent.keyCode;
-        BOOL cmd = ((_lastKeyEvent.modifierFlags & NSEventModifierFlagCommand) != 0);
-        NSString *charsIgnore = _lastKeyEvent.charactersIgnoringModifiers;
+        NSEventModifierFlags mods = _lastKeyEvent.modifierFlags;
+        BOOL cmd  = ((mods & NSEventModifierFlagCommand) != 0);
+        BOOL ctrl = ((mods & NSEventModifierFlagControl) != 0);
+        NSString *charsIgnore = [_lastKeyEvent.charactersIgnoringModifiers lowercaseString];
         if (cmd && [charsIgnore isEqualToString:@"c"]) {
             mf_clipboard_set(st->text);
         } else if (cmd && [charsIgnore isEqualToString:@"x"]) {
@@ -635,14 +702,23 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         } else if (cmd && [charsIgnore isEqualToString:@"v"]) {
             char clip[256];
             size_t clen = mf_clipboard_get(clip, sizeof(clip));
-            if (clen > 0) {
+            if (clen > 0 && (size_t)st->length < sizeof(st->text) - 1) {
+                for (size_t ci = 0; ci < clen; ci++) {
+                    if (clip[ci] == '\r' || clip[ci] == '\n') clip[ci] = ' ';
+                }
                 size_t space = sizeof(st->text) - 1 - (size_t)st->length;
-                size_t copy = clen < space ? clen : space;
-                memcpy(st->text + st->length, clip, copy);
-                st->length += (int)copy;
-                st->text[st->length] = '\0';
-                st->cursor = st->length;
-                changed = YES;
+                size_t copy = clen;
+                if (copy > space) {
+                    copy = space;
+                    while (copy > 0 && ((unsigned char)clip[copy] & 0xC0) == 0x80) copy--;
+                }
+                if (copy > 0) {
+                    memcpy(st->text + st->length, clip, copy);
+                    st->length += (int)copy;
+                    st->text[st->length] = '\0';
+                    st->cursor = st->length;
+                    changed = YES;
+                }
             }
         } else if (cmd && [charsIgnore isEqualToString:@"a"]) {
             st->text[0] = '\0'; st->length = 0; st->cursor = 0; changed = YES;
@@ -656,18 +732,22 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
             }
         } else if (kc == 53 || kc == 36) { /* Escape / Return */
             st->focused = false; _focusedInputId = 0;
-        } else {
+        } else if (!cmd && !ctrl) {
             NSString *chars = _lastKeyEvent.characters;
             if (chars.length > 0) {
-                const char *u8 = [chars UTF8String];
-                if (u8 && (unsigned char)u8[0] >= 0x20) {
-                    size_t addLen = strlen(u8);
-                    if (st->length + (int)addLen < (int)sizeof(st->text) - 1) {
-                        memcpy(st->text + st->length, u8, addLen + 1);
-                        st->length += (int)addLen;
-                        st->cursor = st->length;
-                        changed = YES;
-                        if (_soundEnabled) mf_audio_play(MF_SFX_TACTILE, 1.0f, 0.0f);
+                unichar ch0 = [chars characterAtIndex:0];
+                BOOL isFnKey = (ch0 >= 0xF700 && ch0 <= 0xF8FF) || ch0 == 0x7F;
+                if (!isFnKey) {
+                    const char *u8 = [chars UTF8String];
+                    if (u8 && (unsigned char)u8[0] >= 0x20) {
+                        size_t addLen = strlen(u8);
+                        if ((size_t)st->length + addLen <= sizeof(st->text) - 1) {
+                            memcpy(st->text + st->length, u8, addLen + 1);
+                            st->length += (int)addLen;
+                            st->cursor = st->length;
+                            changed = YES;
+                            if (_soundEnabled) mf_audio_play(MF_SFX_TACTILE, 1.0f, 0.0f);
+                        }
                     }
                 }
             }
@@ -675,20 +755,25 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         st->blink_t = 0.0f;
     }
 
+    float fontSz = [self scaledFont:12.5f];
     [_gfx drawRoundedRect:r fill:_theme.surface
                    border:(st->focused ? _theme.accent : (hov ? _theme.text_muted : _theme.border))
-                   radius:8.0f borderWidth:(st->focused ? 1.5f : 1.0f) clip:mf_no_clip() overlay:_overlayMode];
+                   radius:8.0f borderWidth:[self borderW:(st->focused ? 1.5f : 1.0f)] clip:mf_no_clip() overlay:_overlayMode];
 
     const char *disp = st->length > 0 ? st->text : (placeholder ? placeholder : "");
     simd_float4 tcol = st->length > 0 ? _theme.text_primary : _theme.text_muted;
     [_gfx drawText:disp x:(r.x + 10.0f) y:(r.y + r.w * 0.5f) align:MF_ALIGN_LEFT
-              font:MF_FONT_SANS size:12.5f bold:NO color:tcol alpha:1.0f
+              font:MF_FONT_SANS size:fontSz bold:NO color:tcol alpha:1.0f
               clip:simd_make_float4(r.x + 6.0f, r.y, r.z - 12.0f, r.w) overlay:_overlayMode];
 
     if (st->focused) {
         st->blink_t += _dt;
-        float tw = st->length > 0 ? [_gfx measureTextWidth:st->text font:MF_FONT_SANS size:12.5f bold:NO] : 0.0f;
-        mf_spring_step(&st->caret_x, tw, mf_spring_stiff(), _dt);
+        float tw = st->length > 0 ? [_gfx measureTextWidth:st->text font:MF_FONT_SANS size:fontSz bold:NO] : 0.0f;
+        if (_reducedMotion) {
+            st->caret_x.x = tw; st->caret_x.v = 0.0f;
+        } else {
+            mf_spring_step(&st->caret_x, tw, mf_spring_stiff(), _dt);
+        }
         float blink = (sinf(st->blink_t * 6.0f) > -0.25f) ? 1.0f : 0.15f;
         float cx = fminf(r.x + r.z - 10.0f, r.x + 11.0f + st->caret_x.x);
         [_gfx drawRoundedRect:simd_make_float4(cx, r.y + 6.0f, 2.0f, r.w - 12.0f)
@@ -697,6 +782,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
                          clip:mf_no_clip() overlay:_overlayMode];
         _needsAnim = YES;
     }
+    [self drawFocusRingForId:h rect:r radius:8.0f];
     return changed;
 }
 
@@ -799,7 +885,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     if (!vals || count <= 0) return;
     float vmax = 1e-3f;
     for (int i = 0; i < count; i++) if (vals[i] > vmax) vmax = vals[i];
-    float chartH = labels ? (r.w - 20.0f) : r.w;
+    float chartH = fmaxf(4.0f, labels ? (r.w - 20.0f) : r.w);
     float gap = 8.0f;
     float bw = fmaxf(6.0f, (r.z - gap * (float)(count - 1)) / (float)count);
 
@@ -808,7 +894,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         float bh = fmaxf(4.0f, (vals[i] / vmax) * chartH);
         float by = r.y + chartH - bh;
         simd_float4 barR = simd_make_float4(bx, by, bw, bh);
-        BOOL hov = ptInRect(_mouse, barR);
+        BOOL hov = [self hitTestRect:barR];
         simd_float4 topC = hov ? mf_rgba(0x38BDF8, 1.0f) : col;
         simd_float4 botC = simd_make_float4(topC.x * 0.72f, topC.y * 0.72f, topC.z * 0.72f, 0.85f);
         MfRectStyle bs = { .fill = topC, .secondary = botC, .border = simd_make_float4(0),
@@ -838,7 +924,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 
 - (void)setTooltip:(const char *)text forRect:(simd_float4)r {
     if (!text || !*text) return;
-    if (ptInRect(_mouse, r)) {
+    if ([self hitTestRect:r]) {
         snprintf(_tooltipText, sizeof(_tooltipText), "%s", text);
         _tooltipAnchor = r;
         _hasTooltip = YES;
@@ -863,10 +949,14 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 
 - (void)pushToast:(const char *)message accentHex:(uint32_t)hex duration:(float)sec {
     if (!message || !*message) return;
-    int slot = 0;
+    int slot = -1;
+    float maxAge = -1.0f;
+    int oldestSlot = 0;
     for (int i = 0; i < MF_UI_MAX_TOASTS; i++) {
         if (!_toasts[i].active) { slot = i; break; }
+        if (_toasts[i].age > maxAge) { maxAge = _toasts[i].age; oldestSlot = i; }
     }
+    if (slot < 0) slot = oldestSlot;
     MfToast *t = &_toasts[slot];
     snprintf(t->message, sizeof(t->message), "%s", message);
     t->accent_hex = hex ? hex : 0x0284C7;
@@ -909,13 +999,13 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     BOOL isOpen = open ? *open : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(isOpen ? 1.0f : 0.0f)];
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 24.0f, _dt);
+    if (_reducedMotion) { st->value = isOpen ? 1.0f : 0.0f; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 24.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
     float a = fmaxf(0.0f, fminf(1.0f, st->value));
     if (a < 0.01f) return -9999.0f;
 
-    _savedOverlay = _overlayMode;
-    _overlayMode = YES;
+    [self pushOverlayMode];
     float vpW = _gfx.viewportWidth, vpH = _gfx.viewportHeight;
     /* Dimmed backdrop */
     [_gfx drawRoundedRect:simd_make_float4(0, 0, vpW, vpH)
@@ -925,6 +1015,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     simd_float4 dr = simd_make_float4(dx, 0, width, vpH);
     if (isOpen && _mouseJustPressed && !ptInRect(_mouse, dr) && open) {
         *open = NO;
+        _mouseJustPressed = NO;
     }
     MfRectStyle ds = { .fill = _theme.surface_elevated, .secondary = _theme.surface,
                        .border = _theme.border, .radius = 0.0f, .border_width = 1.0f,
@@ -934,7 +1025,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 }
 
 - (void)endDrawer {
-    _overlayMode = _savedOverlay;
+    [self popOverlayMode];
 }
 
 - (BOOL)beginModal:(const char *)wid open:(BOOL *)open size:(simd_float2)sz title:(const char *)title
@@ -942,13 +1033,13 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     BOOL isOpen = open ? *open : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(isOpen ? 1.0f : 0.0f)];
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 28.0f, _dt);
+    if (_reducedMotion) { st->value = isOpen ? 1.0f : 0.0f; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 28.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
     float a = fmaxf(0.0f, fminf(1.0f, st->value));
     if (a < 0.02f) return NO;
 
-    _savedOverlay = _overlayMode;
-    _overlayMode = YES;
+    [self pushOverlayMode];
     float vpW = _gfx.viewportWidth, vpH = _gfx.viewportHeight;
     [_gfx drawRoundedRect:simd_make_float4(0, 0, vpW, vpH)
                      fill:simd_make_float4(0.01f, 0.02f, 0.06f, 0.52f * a)
@@ -959,6 +1050,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     simd_float4 mr = simd_make_float4((vpW - mw) * 0.5f, (vpH - mh) * 0.5f, mw, mh);
     if (isOpen && _mouseJustPressed && !ptInRect(_mouse, mr) && open) {
         *open = NO;
+        _mouseJustPressed = NO;
     }
     [_gfx drawElevatedCard:mr fill:_theme.surface_elevated border:_theme.border
                     radius:14.0f elevation:16.0f dark:_theme.dark clip:mf_no_clip() overlay:YES];
@@ -972,7 +1064,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 }
 
 - (void)endModal {
-    _overlayMode = _savedOverlay;
+    [self popOverlayMode];
 }
 
 @end

@@ -68,4 +68,39 @@ pub fn build(b: *std.Build) void {
     const verify_step = b.step("verify", "Run Zig unit tests + Retina GPU snapshot verification");
     verify_step.dependOn(&run_unit_tests.step);
     verify_step.dependOn(&verify_cmd.step);
+
+    // 6. Full MetalForge Studio Companion App
+    const companion_cmd = b.addSystemCommand(&.{
+        "clang", "-O3", "-arch", "arm64", "-Wall", "-Wextra", "-fobjc-arc",
+        "-Iinclude",
+        "-Iexamples/companion",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_ui.m",
+        "examples/companion/main.m",
+        "zig-out/lib/libmetalforge_zig.a",
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-o", "zig-out/bin/MetalForgeStudio",
+    });
+    companion_cmd.step.dependOn(b.getInstallStep());
+    companion_cmd.step.dependOn(&mkdir_bin.step);
+
+    const companion_step = b.step("companion", "Build the interactive macOS MetalForge Studio companion app");
+    companion_step.dependOn(&companion_cmd.step);
+
+    const verify_companion_cmd = b.addSystemCommand(&.{
+        "zig-out/bin/MetalForgeStudio", "--verify-shots", "zig-out/companion_shots",
+    });
+    verify_companion_cmd.step.dependOn(&companion_cmd.step);
+
+    const verify_companion_step = b.step("verify-companion", "Build and capture Retina GPU snapshots of MetalForge Studio");
+    verify_companion_step.dependOn(&verify_companion_cmd.step);
 }
