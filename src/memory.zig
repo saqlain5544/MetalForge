@@ -1,4 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+const POISON_ON_FREE: bool = builtin.mode == .debug or builtin.mode == .safe;
+const SLAB_HEAD_CANARY: u64 = 0x4D46_534C_4142_4844; // "MFSLABHD"
+const SLAB_TAIL_CANARY: u64 = 0x4D46_534C_4142_544C; // "MFSLABTL"
+const FREELIST_XOR_MASK: u32 = 0xDEDE_DEDE;
+pub const SLAB_INVALID_INDEX: u32 = std.math.maxInt(u32);
+pub const INTERN_INVALID_ID: u32 = std.math.maxInt(u32);
 
 /// Double-buffered ping-pong Frame Arena with 64-byte Apple Silicon cache-line alignment,
 /// nested ScratchGuard mark/rewind, peak watermark telemetry, and full `std.mem.Allocator` support.
@@ -182,6 +190,466 @@ pub fn FixedPool(comptime T: type, comptime cap: usize) type {
     };
 }
 
+/// 64-bit generational slab handle (`index` + non-zero `gen`).
+pub const SlabHandle = extern struct {
+    index: u32 = SLAB_INVALID_INDEX,
+    gen: u32 = 0,
+
+    pub fn isValid(self: SlabHandle) bool {
+        return self.index != SLAB_INVALID_INDEX and self.gen != 0;
+    }
+};
+
+pub const SlabStats = extern struct {
+    capacity: u32 = 0,
+    live_count: u32 = 0,
+    peak_count: u32 = 0,
+    block_size: u32 = 0,
+    total_allocs: u64 = 0,
+    total_frees: u64 = 0,
+    rejected_frees: u64 = 0,
+    canary_failures: u64 = 0,
+};
+
+/// Comptime-generic O(1) cache-line-aligned SlabPool with intrusive freelist,
+/// 64-bit generational handles, head/tail guard canaries, poison-on-free (0xDE in Debug/ReleaseSafe),
+/// and live/peak telemetry.
+pub fn SlabPool(comptime T: type, comptime cap: usize) type {
+    comptime {
+        std.debug.assert(cap > 0 and cap < SLAB_INVALID_INDEX);
+    }
+    const payload_size = @max(@sizeOf(T), @sizeOf(u32));
+    const payload_align = @max(@alignOf(T), @alignOf(u32));
+
+    return struct {
+        const Self = @This();
+
+        const Slot = struct {
+            head_canary: u64 align(64) = SLAB_HEAD_CANARY,
+            gen: u32 = 1,
+            state: u8 = 0, // 0 = free, 1 = alive
+            storage: [payload_size]u8 align(payload_align) = undefined,
+            tail_canary: u64 = SLAB_TAIL_CANARY,
+        };
+
+        slots: [cap]Slot = undefined,
+        free_head: u32 = 0,
+        live_count: u32 = 0,
+        peak_count: u32 = 0,
+        total_allocs: u64 = 0,
+        total_frees: u64 = 0,
+        rejected_frees: u64 = 0,
+        canary_failures: u64 = 0,
+        initialized: bool = false,
+
+        pub fn init() Self {
+            var self = Self{};
+            for (0..cap) |i| {
+                self.slots[i] = .{
+                    .head_canary = SLAB_HEAD_CANARY,
+                    .gen = 1,
+                    .state = 0,
+                    .tail_canary = SLAB_TAIL_CANARY,
+                };
+                if (comptime POISON_ON_FREE) {
+                    @memset(&self.slots[i].storage, 0xDE);
+                }
+                const next: u32 = if (i + 1 < cap) @intCast(i + 1) else SLAB_INVALID_INDEX;
+                std.mem.writeInt(u32, self.slots[i].storage[0..4], next ^ FREELIST_XOR_MASK, .little);
+            }
+            self.free_head = 0;
+            self.initialized = true;
+            return self;
+        }
+
+        pub fn alloc(self: *Self, initial: T) ?SlabHandle {
+            if (!self.initialized) self.* = init();
+            if (self.free_head == SLAB_INVALID_INDEX or self.free_head >= cap) return null;
+
+            const idx = self.free_head;
+            const slot = &self.slots[idx];
+            if (slot.head_canary != SLAB_HEAD_CANARY or slot.tail_canary != SLAB_TAIL_CANARY) {
+                self.canary_failures += 1;
+                return null;
+            }
+            const next = std.mem.readInt(u32, slot.storage[0..4], .little) ^ FREELIST_XOR_MASK;
+            self.free_head = next;
+            slot.state = 1;
+            const ptr: *T = @ptrCast(@alignCast(&slot.storage));
+            ptr.* = initial;
+            self.live_count += 1;
+            if (self.live_count > self.peak_count) self.peak_count = self.live_count;
+            self.total_allocs += 1;
+            return .{ .index = idx, .gen = slot.gen };
+        }
+
+        pub fn get(self: *Self, h: SlabHandle) ?*T {
+            if (!self.initialized or h.index >= cap or h.gen == 0) return null;
+            const slot = &self.slots[h.index];
+            if (slot.head_canary != SLAB_HEAD_CANARY or slot.tail_canary != SLAB_TAIL_CANARY) {
+                self.canary_failures += 1;
+                return null;
+            }
+            if (slot.state != 1 or slot.gen != h.gen) return null;
+            return @ptrCast(@alignCast(&slot.storage));
+        }
+
+        pub fn free(self: *Self, h: SlabHandle) bool {
+            if (!self.initialized or h.index >= cap or h.gen == 0) {
+                self.rejected_frees += 1;
+                return false;
+            }
+            const slot = &self.slots[h.index];
+            if (slot.head_canary != SLAB_HEAD_CANARY or slot.tail_canary != SLAB_TAIL_CANARY) {
+                self.canary_failures += 1;
+                self.rejected_frees += 1;
+                return false;
+            }
+            if (slot.state != 1 or slot.gen != h.gen) {
+                self.rejected_frees += 1;
+                return false;
+            }
+            slot.state = 0;
+            slot.gen +%= 1;
+            if (slot.gen == 0) slot.gen = 1;
+            if (comptime POISON_ON_FREE) {
+                @memset(&slot.storage, 0xDE);
+            }
+            std.mem.writeInt(u32, slot.storage[0..4], self.free_head ^ FREELIST_XOR_MASK, .little);
+            self.free_head = h.index;
+            self.live_count -= 1;
+            self.total_frees += 1;
+            return true;
+        }
+
+        pub fn verifyIntegrity(self: *const Self) bool {
+            if (!self.initialized) return true;
+            for (0..cap) |i| {
+                if (self.slots[i].head_canary != SLAB_HEAD_CANARY or
+                    self.slots[i].tail_canary != SLAB_TAIL_CANARY)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        pub fn stats(self: *const Self) SlabStats {
+            return .{
+                .capacity = @intCast(cap),
+                .live_count = self.live_count,
+                .peak_count = self.peak_count,
+                .block_size = @intCast(@sizeOf(T)),
+                .total_allocs = self.total_allocs,
+                .total_frees = self.total_frees,
+                .rejected_frees = self.rejected_frees,
+                .canary_failures = self.canary_failures,
+            };
+        }
+    };
+}
+
+/// Runtime-sized fixed-block C-ABI SlabPool with 64-byte cache-line-aligned slots,
+/// intrusive freelist, 64-bit generational handles, head/tail canaries, and 0xDE poison-on-free.
+pub const CSlabPool = struct {
+    const HEADER_BYTES: usize = 16; // head_canary(8) + gen(4) + state(4)
+    const TAIL_BYTES: usize = 8; // tail_canary(8)
+
+    slab_buf: []u8,
+    slot_stride: usize,
+    payload_size: usize,
+    user_block_size: u32,
+    capacity: u32,
+    free_head: u32,
+    live_count: u32,
+    peak_count: u32,
+    total_allocs: u64,
+    total_frees: u64,
+    rejected_frees: u64,
+    canary_failures: u64,
+
+    pub fn create(block_size: usize, capacity: u32) ?*CSlabPool {
+        if (block_size == 0 or capacity == 0 or capacity >= SLAB_INVALID_INDEX) return null;
+        if (block_size > std.math.maxInt(u32) / 2) return null;
+
+        // Round payload up to multiple of 8 bytes (min 8) so tail_canary is 8-byte aligned
+        const aligned_payload = std.mem.alignForward(usize, @max(block_size, 8), 8);
+        const raw_slot = std.math.add(usize, HEADER_BYTES + TAIL_BYTES, aligned_payload) catch return null;
+        // Pad every slot to a multiple of 64 bytes (Apple Silicon cache line)
+        const stride = std.mem.alignForward(usize, raw_slot, 64);
+        const total_bytes = std.math.mul(usize, stride, capacity) catch return null;
+
+        const pool = std.heap.page_allocator.create(CSlabPool) catch return null;
+        const buf = std.heap.page_allocator.alloc(u8, total_bytes) catch {
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+
+        pool.* = .{
+            .slab_buf = buf,
+            .slot_stride = stride,
+            .payload_size = aligned_payload,
+            .user_block_size = @intCast(block_size),
+            .capacity = capacity,
+            .free_head = 0,
+            .live_count = 0,
+            .peak_count = 0,
+            .total_allocs = 0,
+            .total_frees = 0,
+            .rejected_frees = 0,
+            .canary_failures = 0,
+        };
+
+        for (0..capacity) |i| {
+            const base = pool.slotSlice(i);
+            std.mem.writeInt(u64, base[0..8], SLAB_HEAD_CANARY, .little);
+            std.mem.writeInt(u32, base[8..12], 1, .little); // gen = 1
+            std.mem.writeInt(u32, base[12..16], 0, .little); // state = free
+            if (comptime POISON_ON_FREE) {
+                @memset(base[HEADER_BYTES .. HEADER_BYTES + aligned_payload], 0xDE);
+            }
+            const next: u32 = if (i + 1 < capacity) @intCast(i + 1) else SLAB_INVALID_INDEX;
+            std.mem.writeInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], next ^ FREELIST_XOR_MASK, .little);
+            const tail_off = HEADER_BYTES + aligned_payload;
+            std.mem.writeInt(u64, base[tail_off..][0..8], SLAB_TAIL_CANARY, .little);
+        }
+
+        return pool;
+    }
+
+    pub fn destroy(self: *CSlabPool) void {
+        std.heap.page_allocator.free(self.slab_buf);
+        std.heap.page_allocator.destroy(self);
+    }
+
+    inline fn slotSlice(self: *const CSlabPool, idx: usize) []u8 {
+        const off = idx * self.slot_stride;
+        return self.slab_buf[off .. off + self.slot_stride];
+    }
+
+    inline fn checkCanaries(self: *const CSlabPool, base: []const u8) bool {
+        const head = std.mem.readInt(u64, base[0..8], .little);
+        const tail_off = HEADER_BYTES + self.payload_size;
+        const tail = std.mem.readInt(u64, base[tail_off..][0..8], .little);
+        return head == SLAB_HEAD_CANARY and tail == SLAB_TAIL_CANARY;
+    }
+
+    pub fn alloc(self: *CSlabPool, out_ptr: ?*?*anyopaque) SlabHandle {
+        if (self.free_head == SLAB_INVALID_INDEX or self.free_head >= self.capacity) {
+            if (out_ptr) |op| op.* = null;
+            return .{};
+        }
+        const idx = self.free_head;
+        const base = self.slotSlice(idx);
+        if (!self.checkCanaries(base)) {
+            self.canary_failures += 1;
+            if (out_ptr) |op| op.* = null;
+            return .{};
+        }
+        const next = std.mem.readInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], .little) ^ FREELIST_XOR_MASK;
+        self.free_head = next;
+        const gen = std.mem.readInt(u32, base[8..12], .little);
+        std.mem.writeInt(u32, base[12..16], 1, .little);
+        @memset(base[HEADER_BYTES .. HEADER_BYTES + self.payload_size], 0);
+
+        self.live_count += 1;
+        if (self.live_count > self.peak_count) self.peak_count = self.live_count;
+        self.total_allocs += 1;
+
+        if (out_ptr) |op| op.* = @ptrCast(base.ptr + HEADER_BYTES);
+        return .{ .index = idx, .gen = gen };
+    }
+
+    pub fn get(self: *CSlabPool, h: SlabHandle) ?*anyopaque {
+        if (h.index >= self.capacity or h.gen == 0) return null;
+        const base = self.slotSlice(h.index);
+        if (!self.checkCanaries(base)) {
+            self.canary_failures += 1;
+            return null;
+        }
+        const gen = std.mem.readInt(u32, base[8..12], .little);
+        const state = std.mem.readInt(u32, base[12..16], .little);
+        if (state != 1 or gen != h.gen) return null;
+        return @ptrCast(base.ptr + HEADER_BYTES);
+    }
+
+    pub fn free(self: *CSlabPool, h: SlabHandle) bool {
+        if (h.index >= self.capacity or h.gen == 0) {
+            self.rejected_frees += 1;
+            return false;
+        }
+        const base = self.slotSlice(h.index);
+        if (!self.checkCanaries(base)) {
+            self.canary_failures += 1;
+            self.rejected_frees += 1;
+            return false;
+        }
+        const gen = std.mem.readInt(u32, base[8..12], .little);
+        const state = std.mem.readInt(u32, base[12..16], .little);
+        if (state != 1 or gen != h.gen) {
+            self.rejected_frees += 1;
+            return false;
+        }
+        var next_gen = gen +% 1;
+        if (next_gen == 0) next_gen = 1;
+        std.mem.writeInt(u32, base[8..12], next_gen, .little);
+        std.mem.writeInt(u32, base[12..16], 0, .little);
+        if (comptime POISON_ON_FREE) {
+            @memset(base[HEADER_BYTES .. HEADER_BYTES + self.payload_size], 0xDE);
+        }
+        std.mem.writeInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], self.free_head ^ FREELIST_XOR_MASK, .little);
+        self.free_head = h.index;
+        self.live_count -= 1;
+        self.total_frees += 1;
+        return true;
+    }
+
+    pub fn verifyIntegrity(self: *const CSlabPool) bool {
+        for (0..self.capacity) |i| {
+            if (!self.checkCanaries(self.slotSlice(i))) return false;
+        }
+        return true;
+    }
+
+    pub fn stats(self: *const CSlabPool) SlabStats {
+        return .{
+            .capacity = self.capacity,
+            .live_count = self.live_count,
+            .peak_count = self.peak_count,
+            .block_size = self.user_block_size,
+            .total_allocs = self.total_allocs,
+            .total_frees = self.total_frees,
+            .rejected_frees = self.rejected_frees,
+            .canary_failures = self.canary_failures,
+        };
+    }
+};
+
+/// Strictly bounded arena + open-addressing 64-bit FNV-1a StringInterner.
+/// O(1) deduplication returning stable `u32` IDs with zero heap fragmentation and overflow safety.
+pub const StringInterner = struct {
+    const Entry = struct {
+        offset: u32,
+        len: u32,
+        hash: u64,
+    };
+
+    arena: []u8,
+    arena_used: usize,
+    entries: []Entry,
+    buckets: []u32,
+    table_mask: usize,
+    max_strings: u32,
+    str_count: u32,
+
+    inline fn fnv1a64(bytes: []const u8) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        for (bytes) |b| {
+            h ^= b;
+            h *%= 0x100000001b3;
+        }
+        return h;
+    }
+
+    pub fn create(arena_bytes: usize, max_strings: u32) ?*StringInterner {
+        if (arena_bytes == 0 or max_strings == 0 or max_strings >= INTERN_INVALID_ID) return null;
+        if (arena_bytes > std.math.maxInt(u32)) return null;
+
+        // Power-of-2 hash table with load factor <= 0.5
+        const min_buckets = std.math.mul(usize, max_strings, 2) catch return null;
+        const table_cap = std.math.ceilPowerOfTwo(usize, @max(min_buckets, 8)) catch return null;
+
+        const self = std.heap.page_allocator.create(StringInterner) catch return null;
+        const arena = std.heap.page_allocator.alloc(u8, arena_bytes) catch {
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        const entries = std.heap.page_allocator.alloc(Entry, max_strings) catch {
+            std.heap.page_allocator.free(arena);
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        const buckets = std.heap.page_allocator.alloc(u32, table_cap) catch {
+            std.heap.page_allocator.free(entries);
+            std.heap.page_allocator.free(arena);
+            std.heap.page_allocator.destroy(self);
+            return null;
+        };
+        @memset(buckets, INTERN_INVALID_ID);
+
+        self.* = .{
+            .arena = arena,
+            .arena_used = 0,
+            .entries = entries,
+            .buckets = buckets,
+            .table_mask = table_cap - 1,
+            .max_strings = max_strings,
+            .str_count = 0,
+        };
+        return self;
+    }
+
+    pub fn destroy(self: *StringInterner) void {
+        std.heap.page_allocator.free(self.buckets);
+        std.heap.page_allocator.free(self.entries);
+        std.heap.page_allocator.free(self.arena);
+        std.heap.page_allocator.destroy(self);
+    }
+
+    pub fn intern(self: *StringInterner, s: []const u8) u32 {
+        const hash = fnv1a64(s);
+        var slot: usize = @intCast(hash & self.table_mask);
+        var probes: usize = 0;
+
+        while (probes <= self.table_mask) : (probes += 1) {
+            const existing_id = self.buckets[slot];
+            if (existing_id == INTERN_INVALID_ID) {
+                if (self.str_count >= self.max_strings) return INTERN_INVALID_ID;
+                const need = std.math.add(usize, s.len, 1) catch return INTERN_INVALID_ID;
+                if (need > self.arena.len - self.arena_used) return INTERN_INVALID_ID;
+
+                const off: u32 = @intCast(self.arena_used);
+                if (s.len > 0) @memcpy(self.arena[self.arena_used .. self.arena_used + s.len], s);
+                self.arena[self.arena_used + s.len] = 0;
+                self.arena_used += need;
+
+                const new_id = self.str_count;
+                self.entries[new_id] = .{
+                    .offset = off,
+                    .len = @intCast(s.len),
+                    .hash = hash,
+                };
+                self.buckets[slot] = new_id;
+                self.str_count += 1;
+                return new_id;
+            }
+            const e = self.entries[existing_id];
+            if (e.hash == hash and e.len == s.len) {
+                const stored = self.arena[e.offset .. e.offset + e.len];
+                if (std.mem.eql(u8, stored, s)) return existing_id;
+            }
+            slot = (slot + 1) & self.table_mask;
+        }
+        return INTERN_INVALID_ID;
+    }
+
+    pub fn get(self: *const StringInterner, id: u32) ?[:0]const u8 {
+        if (id >= self.str_count) return null;
+        const e = self.entries[id];
+        return self.arena[e.offset .. e.offset + e.len :0];
+    }
+
+    pub fn count(self: *const StringInterner) u32 {
+        return self.str_count;
+    }
+
+    pub fn reset(self: *StringInterner) void {
+        self.arena_used = 0;
+        self.str_count = 0;
+        @memset(self.buckets, INTERN_INVALID_ID);
+    }
+};
+
 // =========================================================================
 // C-ABI Exports (mf_memory.h)
 // =========================================================================
@@ -222,6 +690,78 @@ export fn mf_frame_arena_used(fa: ?*const FrameArena) usize {
 
 export fn mf_frame_arena_peak(fa: ?*const FrameArena) usize {
     return if (fa) |p| p.peak_bytes else 0;
+}
+
+export fn mf_slab_pool_create(block_size: usize, capacity: u32) ?*CSlabPool {
+    return CSlabPool.create(block_size, capacity);
+}
+
+export fn mf_slab_pool_destroy(pool: ?*CSlabPool) void {
+    if (pool) |p| p.destroy();
+}
+
+export fn mf_slab_pool_alloc(pool: ?*CSlabPool, out_ptr: ?*?*anyopaque) SlabHandle {
+    const p = pool orelse {
+        if (out_ptr) |op| op.* = null;
+        return .{};
+    };
+    return p.alloc(out_ptr);
+}
+
+export fn mf_slab_pool_get(pool: ?*CSlabPool, handle: SlabHandle) ?*anyopaque {
+    const p = pool orelse return null;
+    return p.get(handle);
+}
+
+export fn mf_slab_pool_free(pool: ?*CSlabPool, handle: SlabHandle) bool {
+    const p = pool orelse return false;
+    return p.free(handle);
+}
+
+export fn mf_slab_pool_verify(pool: ?*const CSlabPool) bool {
+    const p = pool orelse return false;
+    return p.verifyIntegrity();
+}
+
+export fn mf_slab_pool_stats(pool: ?*const CSlabPool) SlabStats {
+    const p = pool orelse return .{};
+    return p.stats();
+}
+
+export fn mf_intern_create(arena_bytes: usize, max_strings: u32) ?*StringInterner {
+    return StringInterner.create(arena_bytes, max_strings);
+}
+
+export fn mf_intern_destroy(si: ?*StringInterner) void {
+    if (si) |p| p.destroy();
+}
+
+export fn mf_intern_str(si: ?*StringInterner, str: ?[*]const u8, len: usize) u32 {
+    const p = si orelse return INTERN_INVALID_ID;
+    if (len == 0) return p.intern("");
+    const ptr = str orelse return INTERN_INVALID_ID;
+    return p.intern(ptr[0..len]);
+}
+
+export fn mf_intern_get(si: ?*const StringInterner, id: u32, out_len: ?*usize) ?[*:0]const u8 {
+    const p = si orelse {
+        if (out_len) |ol| ol.* = 0;
+        return null;
+    };
+    const slice = p.get(id) orelse {
+        if (out_len) |ol| ol.* = 0;
+        return null;
+    };
+    if (out_len) |ol| ol.* = slice.len;
+    return slice.ptr;
+}
+
+export fn mf_intern_count(si: ?*const StringInterner) u32 {
+    return if (si) |p| p.count() else 0;
+}
+
+export fn mf_intern_reset(si: ?*StringInterner) void {
+    if (si) |p| p.reset();
 }
 
 // =========================================================================
@@ -285,4 +825,101 @@ test "Regression: FrameArena non-pow2 alignment & FixedPool uninitialized get/re
     const fake_handle = FixedPool(u32, 8).Handle{ .index = 0, .gen = 1 };
     try std.testing.expect(uninit_pool.get(fake_handle) == null);
     try std.testing.expect(!uninit_pool.release(fake_handle));
+}
+
+test "SlabPool O(1) alloc/free, generational UAF rejection, canary detection & poison-on-free" {
+    const Item = struct { a: u64, b: u64 };
+    var pool = SlabPool(Item, 4).init();
+
+    const h0 = pool.alloc(.{ .a = 1, .b = 2 }).?;
+    const h1 = pool.alloc(.{ .a = 3, .b = 4 }).?;
+    const h2 = pool.alloc(.{ .a = 5, .b = 6 }).?;
+    const h3 = pool.alloc(.{ .a = 7, .b = 8 }).?;
+    try std.testing.expect(pool.alloc(.{ .a = 9, .b = 10 }) == null); // Full pool
+    try std.testing.expectEqual(@as(u32, 4), pool.stats().peak_count);
+
+    try std.testing.expect(pool.free(h1));
+    // Double-free rejected
+    try std.testing.expect(!pool.free(h1));
+    try std.testing.expect(pool.get(h1) == null);
+
+    // Poison verification in Debug/ReleaseSafe
+    if (comptime POISON_ON_FREE) {
+        for (pool.slots[h1.index].storage[4..]) |byte| {
+            try std.testing.expectEqual(@as(u8, 0xDE), byte);
+        }
+    }
+
+    // Reallocating reuses slot with bumped generation; stale handle h1 still rejected
+    const h1_new = pool.alloc(.{ .a = 99, .b = 100 }).?;
+    try std.testing.expectEqual(h1.index, h1_new.index);
+    try std.testing.expect(h1.gen != h1_new.gen);
+    try std.testing.expect(pool.get(h1) == null);
+    try std.testing.expect(!pool.free(h1));
+    try std.testing.expectEqual(@as(u64, 99), pool.get(h1_new).?.a);
+
+    // Canary corruption detection
+    try std.testing.expect(pool.verifyIntegrity());
+    pool.slots[h0.index].tail_canary ^= 0xFF;
+    try std.testing.expect(!pool.verifyIntegrity());
+    try std.testing.expect(pool.get(h0) == null);
+    try std.testing.expect(!pool.free(h0));
+    try std.testing.expect(pool.stats().canary_failures >= 2);
+    pool.slots[h0.index].tail_canary = SLAB_TAIL_CANARY;
+
+    try std.testing.expect(pool.free(h0));
+    try std.testing.expect(pool.free(h2));
+    try std.testing.expect(pool.free(h3));
+    try std.testing.expect(pool.free(h1_new));
+    try std.testing.expectEqual(@as(u32, 0), pool.stats().live_count);
+}
+
+test "CSlabPool C-ABI fixed-block alignment, telemetry, and canary safety" {
+    const pool = CSlabPool.create(24, 8).?;
+    defer pool.destroy();
+
+    var ptr0: ?*anyopaque = null;
+    const h0 = pool.alloc(&ptr0);
+    try std.testing.expect(h0.isValid() and ptr0 != null);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(ptr0.?) % 16);
+    try std.testing.expectEqual(ptr0, pool.get(h0));
+    try std.testing.expect(pool.verifyIntegrity());
+    try std.testing.expect(pool.free(h0));
+    try std.testing.expect(!pool.free(h0)); // Double-free rejected
+    try std.testing.expectEqual(@as(u64, 1), pool.stats().rejected_frees);
+}
+
+test "StringInterner O(1) dedup, stable IDs, bounded overflow safety, and reset" {
+    const si = StringInterner.create(64, 4).?;
+    defer si.destroy();
+
+    const id_a = si.intern("metal");
+    const id_b = si.intern("forge");
+    const id_a2 = si.intern("metal");
+    const id_empty = si.intern("");
+    try std.testing.expectEqual(id_a, id_a2);
+    try std.testing.expect(id_a != id_b);
+    try std.testing.expectEqual(@as(u32, 3), si.count());
+    try std.testing.expectEqualStrings("metal", si.get(id_a).?);
+    try std.testing.expectEqualStrings("forge", si.get(id_b).?);
+    try std.testing.expectEqualStrings("", si.get(id_empty).?);
+    try std.testing.expect(si.get(99) == null);
+
+    // Arena overflow rejected safely (64 bytes total; "metal\0"(6)+"forge\0"(6)+"\0"(1)=13 used, 51 left)
+    const huge = "012345678901234567890123456789012345678901234567890123456789"; // 60 bytes
+    try std.testing.expectEqual(INTERN_INVALID_ID, si.intern(huge));
+
+    // Max strings overflow rejected safely
+    const id_c = si.intern("zig");
+    try std.testing.expect(id_c != INTERN_INVALID_ID);
+    try std.testing.expectEqual(INTERN_INVALID_ID, si.intern("overflow"));
+    // Existing strings still resolve even when full
+    try std.testing.expectEqual(id_b, si.intern("forge"));
+
+    si.reset();
+    try std.testing.expectEqual(@as(u32, 0), si.count());
+    try std.testing.expect(si.get(0) == null);
+    const id_after = si.intern("fresh");
+    try std.testing.expectEqual(@as(u32, 0), id_after);
+    try std.testing.expectEqualStrings("fresh", si.get(id_after).?);
 }

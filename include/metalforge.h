@@ -8,6 +8,8 @@
 #include "mf_concurrent.h"
 #include "mf_a11y.h"
 #include "mf_layout.h"
+#include "mf_simd.h"
+#include "mf_telemetry.h"
 #include "mf_platform.h"
 #include "mf_audio.h"
 

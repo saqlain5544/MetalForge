@@ -40,6 +40,82 @@ pub fn SpscRing(comptime T: type, comptime cap_pow2: usize) type {
     };
 }
 
+/// Bounded lock-free Vyukov-style sequence-stamped Multi-Producer / Single-Consumer Ring.
+/// Cache-line padded (`align(64)`) on producer cursor, consumer cursor, and every slot cell
+/// to eliminate false sharing across Apple Silicon cores.
+pub fn MpscQueue(comptime T: type, comptime cap_pow2: usize) type {
+    comptime {
+        std.debug.assert(cap_pow2 >= 2 and std.math.isPowerOfTwo(cap_pow2));
+    }
+    const mask: usize = cap_pow2 - 1;
+    return struct {
+        const Self = @This();
+
+        const Cell = struct {
+            seq: usize align(64) = 0,
+            data: T = undefined,
+        };
+
+        enqueue_pos: usize align(64) = 0,
+        dequeue_pos: usize align(64) = 0,
+        cells: [cap_pow2]Cell align(64) = undefined,
+
+        pub fn init() Self {
+            var self = Self{};
+            for (0..cap_pow2) |i| {
+                self.cells[i] = .{ .seq = i, .data = undefined };
+            }
+            return self;
+        }
+
+        pub fn push(self: *Self, value: T) bool {
+            var pos = @atomicLoad(usize, &self.enqueue_pos, .monotonic);
+            while (true) {
+                const cell = &self.cells[pos & mask];
+                const seq = @atomicLoad(usize, &cell.seq, .acquire);
+                const diff: isize = @bitCast(seq -% pos);
+                if (diff == 0) {
+                    if (@cmpxchgWeak(usize, &self.enqueue_pos, pos, pos +% 1, .monotonic, .monotonic)) |actual| {
+                        pos = actual;
+                    } else {
+                        cell.data = value;
+                        @atomicStore(usize, &cell.seq, pos +% 1, .release);
+                        return true;
+                    }
+                } else if (diff < 0) {
+                    return false;
+                } else {
+                    pos = @atomicLoad(usize, &self.enqueue_pos, .monotonic);
+                }
+            }
+        }
+
+        pub fn pop(self: *Self) ?T {
+            const pos = @atomicLoad(usize, &self.dequeue_pos, .monotonic);
+            const cell = &self.cells[pos & mask];
+            const seq = @atomicLoad(usize, &cell.seq, .acquire);
+            const diff: isize = @bitCast(seq -% (pos +% 1));
+            if (diff != 0) return null;
+            const val = cell.data;
+            @atomicStore(usize, &cell.seq, pos +% cap_pow2, .release);
+            @atomicStore(usize, &self.dequeue_pos, pos +% 1, .release);
+            return val;
+        }
+
+        pub fn len(self: *const Self) usize {
+            const deq = @atomicLoad(usize, &self.dequeue_pos, .acquire);
+            const enq = @atomicLoad(usize, &self.enqueue_pos, .acquire);
+            const diff: isize = @bitCast(enq -% deq);
+            if (diff <= 0) return 0;
+            return @min(@as(usize, @intCast(diff)), cap_pow2);
+        }
+
+        pub fn capacity() usize {
+            return cap_pow2;
+        }
+    };
+}
+
 /// Wait-free lock-free TripleBuffer for zero-tearing, zero-mutex handoff between a
 /// background simulation/analytics thread and a 120Hz Metal render thread.
 pub fn TripleBuffer(comptime T: type) type {
@@ -107,6 +183,7 @@ const SpinLock = struct {
 };
 
 pub const JobFn = *const fn (?*anyopaque) callconv(.c) void;
+pub const ParallelRangeFn = *const fn (usize, usize, ?*anyopaque) callconv(.c) void;
 
 const JobItem = struct {
     func: JobFn,
@@ -180,6 +257,80 @@ pub const JobPool = struct {
     pub fn waitIdle(self: *JobPool) void {
         while (@atomicLoad(u32, &self.in_flight, .acquire) > 0) {
             std.Thread.yield() catch {};
+        }
+    }
+
+    /// Zero-allocation stack-synchronized parallel range dispatch across worker threads
+    /// with inline main-thread participation so single/small ranges have near-zero overhead.
+    pub fn parallelFor(self: *JobPool, count: usize, chunk_size_in: usize, func: ParallelRangeFn, ctx: ?*anyopaque) void {
+        if (count == 0) return;
+        const workers: usize = @intCast(self.worker_count);
+        const chunk: usize = if (chunk_size_in > 0)
+            chunk_size_in
+        else
+            @max(@as(usize, 1), count / @max((workers + 1) * 4, 1));
+
+        // Inline fast path for single-chunk ranges or shutdown state
+        if (count <= chunk or workers == 0 or @atomicLoad(u32, &self.shutdown, .acquire) != 0) {
+            func(0, count, ctx);
+            return;
+        }
+
+        const num_chunks = (count + chunk - 1) / chunk;
+        const State = struct {
+            next_idx: usize align(64) = 0,
+            active_workers: u32 align(64) = 0,
+            total: usize,
+            chunk_sz: usize,
+            cb: ParallelRangeFn,
+            user_ctx: ?*anyopaque,
+
+            fn drain(st: *@This()) void {
+                while (true) {
+                    const start = @atomicRmw(usize, &st.next_idx, .Add, st.chunk_sz, .monotonic);
+                    if (start >= st.total) break;
+                    const end = @min(start + st.chunk_sz, st.total);
+                    st.cb(start, end, st.user_ctx);
+                }
+            }
+
+            fn workerEntry(raw: ?*anyopaque) callconv(.c) void {
+                const st: *@This() = @ptrCast(@alignCast(raw.?));
+                st.drain();
+                _ = @atomicRmw(u32, &st.active_workers, .Sub, 1, .acq_rel);
+            }
+        };
+
+        var state = State{
+            .total = count,
+            .chunk_sz = chunk,
+            .cb = func,
+            .user_ctx = ctx,
+        };
+
+        // Main thread participates too, so submit at most min(workers, num_chunks - 1) tasks
+        const to_submit = @min(workers, num_chunks - 1);
+        for (0..to_submit) |_| {
+            _ = @atomicRmw(u32, &state.active_workers, .Add, 1, .acq_rel);
+            if (!self.submit(State.workerEntry, &state)) {
+                _ = @atomicRmw(u32, &state.active_workers, .Sub, 1, .acq_rel);
+                break;
+            }
+        }
+
+        // Main thread immediately participates in stealing chunks
+        state.drain();
+
+        // Wait until all spawned workers have finished touching stack-resident `state`
+        var spins: u32 = 0;
+        while (@atomicLoad(u32, &state.active_workers, .acquire) > 0) {
+            spins += 1;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+                spins = 0;
+            }
         }
     }
 
@@ -262,6 +413,57 @@ export fn mf_jobpool_wait_idle(p: ?*JobPool) void {
 
 export fn mf_jobpool_worker_count(p: ?*const JobPool) u32 {
     return if (p) |pool| pool.worker_count else 0;
+}
+
+export fn mf_job_pool_parallel_for(p: ?*JobPool, count: usize, chunk_size: usize, f: ?ParallelRangeFn, ctx: ?*anyopaque) void {
+    const func = f orelse return;
+    if (count == 0) return;
+    if (p) |pool| {
+        pool.parallelFor(count, chunk_size, func, ctx);
+    } else {
+        func(0, count, ctx);
+    }
+}
+
+pub const MpscMsg = extern struct {
+    kind: u32 = 0,
+    flags: u32 = 0,
+    tag: u64 = 0,
+    payload: ?*anyopaque = null,
+};
+
+const MpscQueueImpl = MpscQueue(MpscMsg, 1024);
+
+export fn mf_mpsc_create() ?*MpscQueueImpl {
+    const q = std.heap.page_allocator.create(MpscQueueImpl) catch return null;
+    q.* = MpscQueueImpl.init();
+    return q;
+}
+
+export fn mf_mpsc_destroy(q: ?*MpscQueueImpl) void {
+    if (q) |p| std.heap.page_allocator.destroy(p);
+}
+
+export fn mf_mpsc_push(q: ?*MpscQueueImpl, msg: MpscMsg) bool {
+    return (q orelse return false).push(msg);
+}
+
+export fn mf_mpsc_pop(q: ?*MpscQueueImpl, out: ?*MpscMsg) bool {
+    const dst = out orelse return false;
+    if ((q orelse return false).pop()) |msg| {
+        dst.* = msg;
+        return true;
+    }
+    return false;
+}
+
+export fn mf_mpsc_len(q: ?*const MpscQueueImpl) usize {
+    return if (q) |p| p.len() else 0;
+}
+
+export fn mf_mpsc_capacity(q: ?*const MpscQueueImpl) usize {
+    _ = q;
+    return MpscQueueImpl.capacity();
 }
 
 // =========================================================================
@@ -374,4 +576,83 @@ test "Regression: SpscRing len() stays bounded in 0..cap under concurrent push/p
     producer.join();
     consumer.join();
     try std.testing.expectEqual(@as(usize, 0), ring.len());
+}
+
+test "Vyukov lock-free MpscQueue 4-producer 80,000-message concurrent stress test" {
+    var q = MpscQueue(u64, 256).init();
+    const per_producer: u64 = 20_000;
+    const num_producers: usize = 4;
+    var threads: [num_producers]std.Thread = undefined;
+
+    for (0..num_producers) |tid| {
+        threads[tid] = try std.Thread.spawn(.{}, struct {
+            fn run(queue: *MpscQueue(u64, 256), base: u64) void {
+                var i: u64 = 1;
+                while (i <= per_producer) {
+                    if (queue.push(base + i)) i += 1 else std.Thread.yield() catch {};
+                }
+            }
+        }.run, .{ &q, @as(u64, @intCast(tid)) * per_producer });
+    }
+
+    const total = per_producer * num_producers;
+    var received: u64 = 0;
+    var sum: u128 = 0;
+    while (received < total) {
+        if (q.pop()) |v| {
+            sum += v;
+            received += 1;
+        } else {
+            std.Thread.yield() catch {};
+        }
+    }
+    for (threads) |t| t.join();
+    const expected_sum: u128 = @as(u128, total) * @as(u128, total + 1) / 2;
+    try std.testing.expectEqual(expected_sum, sum);
+    try std.testing.expectEqual(@as(usize, 0), q.len());
+
+    // Bounded full-queue backpressure test
+    var small = MpscQueue(u32, 4).init();
+    try std.testing.expect(small.push(10));
+    try std.testing.expect(small.push(20));
+    try std.testing.expect(small.push(30));
+    try std.testing.expect(small.push(40));
+    try std.testing.expect(!small.push(50)); // Full!
+    try std.testing.expectEqual(@as(usize, 4), small.len());
+    try std.testing.expectEqual(@as(u32, 10), small.pop().?);
+    try std.testing.expect(small.push(50));
+}
+
+test "JobPool parallelFor covers exact ranges across small inline & large multi-threaded workloads" {
+    const pool = JobPool.create(4).?;
+    defer pool.destroy();
+
+    const N: usize = 4097;
+    var out: [N]u32 = @splat(0);
+
+    const fillFn = struct {
+        fn run(start: usize, end: usize, ctx: ?*anyopaque) callconv(.c) void {
+            const arr: [*]u32 = @ptrCast(@alignCast(ctx.?));
+            for (start..end) |i| {
+                arr[i] = @as(u32, @intCast(i * 3 + 7));
+            }
+        }
+    }.run;
+
+    // Large range with odd chunk size
+    pool.parallelFor(N, 64, fillFn, &out);
+    for (0..N) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i * 3 + 7)), out[i]);
+    }
+
+    // Small inline range & zero count
+    var tiny = [_]u32{ 0, 0, 0 };
+    pool.parallelFor(3, 16, fillFn, &tiny);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 7, 10, 13 }, &tiny);
+    pool.parallelFor(0, 16, fillFn, &tiny);
+
+    // Null pool C-ABI fallback executes inline cleanly
+    var fallback = [_]u32{ 0, 0, 0, 0 };
+    mf_job_pool_parallel_for(null, 4, 2, fillFn, &fallback);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 7, 10, 13, 16 }, &fallback);
 }

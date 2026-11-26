@@ -1,0 +1,681 @@
+const std = @import("std");
+const math = std.math;
+
+pub const Vec4 = @Vector(4, f32);
+pub const Vec16 = @Vector(16, u8);
+
+pub const Color4 = extern struct {
+    r: f32 = 0.0,
+    g: f32 = 0.0,
+    b: f32 = 0.0,
+    a: f32 = 1.0,
+
+    pub inline fn toVec(self: Color4) Vec4 {
+        return .{ self.r, self.g, self.b, self.a };
+    }
+
+    pub inline fn fromVec(v: Vec4) Color4 {
+        return .{ .r = v[0], .g = v[1], .b = v[2], .a = v[3] };
+    }
+};
+
+pub const Rect = extern struct {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    w: f32 = 0.0,
+    h: f32 = 0.0,
+};
+
+inline fn sanitizeUnit(x: f32) f32 {
+    if (!math.isFinite(x)) return 0.0;
+    return @min(1.0, @max(0.0, x));
+}
+
+inline fn sanitizeFiniteVec4(v: Vec4) Vec4 {
+    const max_f: Vec4 = @splat(math.floatMax(f32));
+    const zero: Vec4 = @splat(0.0);
+    const finite = @abs(v) <= max_f;
+    return @select(f32, finite, v, zero);
+}
+
+inline fn clampUnitVec4(v: Vec4) Vec4 {
+    const clean = sanitizeFiniteVec4(v);
+    const zero: Vec4 = @splat(0.0);
+    const one: Vec4 = @splat(1.0);
+    return @min(one, @max(zero, clean));
+}
+
+inline fn srgbChanToLinear(c: f32) f32 {
+    const x = sanitizeUnit(c);
+    return if (x <= 0.04045) x / 12.92 else math.pow(f32, (x + 0.055) / 1.055, 2.4);
+}
+
+inline fn linearChanToSrgb(c: f32) f32 {
+    const x = sanitizeUnit(c);
+    return if (x <= 0.0031308) x * 12.92 else 1.055 * math.pow(f32, x, 1.0 / 2.4) - 0.055;
+}
+
+/// Converts IEC 61966-2-1 sRGB RGBA to linear-light RGBA (alpha preserved and clamped to [0, 1]).
+pub fn srgbToLinear(c: Color4) Color4 {
+    return .{
+        .r = srgbChanToLinear(c.r),
+        .g = srgbChanToLinear(c.g),
+        .b = srgbChanToLinear(c.b),
+        .a = sanitizeUnit(c.a),
+    };
+}
+
+/// Converts linear-light RGBA to IEC 61966-2-1 sRGB RGBA (alpha preserved and clamped to [0, 1]).
+pub fn linearToSrgb(c: Color4) Color4 {
+    return .{
+        .r = linearChanToSrgb(c.r),
+        .g = linearChanToSrgb(c.g),
+        .b = linearChanToSrgb(c.b),
+        .a = sanitizeUnit(c.a),
+    };
+}
+
+/// Converts linear RGB + alpha to Björn Ottosson's Oklab (L, a, b, alpha).
+inline fn linearToOklabVec(lin: Color4) Vec4 {
+    const r = lin.r;
+    const g = lin.g;
+    const b = lin.b;
+
+    const l = @max(0.0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = @max(0.0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = @max(0.0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+
+    const l_ = math.cbrt(l);
+    const m_ = math.cbrt(m);
+    const s_ = math.cbrt(s);
+
+    return .{
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+        lin.a,
+    };
+}
+
+/// Converts Oklab (L, a, b, alpha) back to linear RGB + alpha.
+inline fn oklabVecToLinear(lab: Vec4) Color4 {
+    const L = lab[0];
+    const a = lab[1];
+    const b = lab[2];
+
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
+
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s = s_ * s_ * s_;
+
+    const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    const bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+
+    return .{
+        .r = sanitizeUnit(r),
+        .g = sanitizeUnit(g),
+        .b = sanitizeUnit(bl),
+        .a = sanitizeUnit(lab[3]),
+    };
+}
+
+/// Perceptually uniform Oklab interpolation between two sRGB RGBA colors (no muddy midtones).
+pub fn oklabLerp(a_srgb: Color4, b_srgb: Color4, t_in: f32) Color4 {
+    const t = sanitizeUnit(t_in);
+    const lab_a = linearToOklabVec(srgbToLinear(a_srgb));
+    const lab_b = linearToOklabVec(srgbToLinear(b_srgb));
+    const tv: Vec4 = @splat(t);
+    const lab_mix = lab_a + (lab_b - lab_a) * tv;
+    return linearToSrgb(oklabVecToLinear(lab_mix));
+}
+
+/// 4-wide NEON batch Porter-Duff SrcOver alpha blend (`dst[i] = src_premul + dst[i] * (1 - src.a)`).
+/// Processes 4 pixels per loop iteration to saturate Apple Silicon's 4x 128-bit NEON FP pipes.
+pub fn alphaBlendBatch(src: []const Color4, dst: []Color4, premultiply_src: bool) void {
+    const n = @min(src.len, dst.len);
+    if (n == 0) return;
+
+    const one: Vec4 = @splat(1.0);
+    const rgb_mask: Vec4 = .{ 1.0, 1.0, 1.0, 0.0 };
+    const a_mask: Vec4 = .{ 0.0, 0.0, 0.0, 1.0 };
+
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        inline for (0..4) |k| {
+            const sv = clampUnitVec4(src[i + k].toVec());
+            const dv = clampUnitVec4(dst[i + k].toVec());
+            const sa: Vec4 = @splat(sv[3]);
+            const s_eff = if (premultiply_src)
+                sv * (sa * rgb_mask + a_mask)
+            else
+                sv;
+            const inv_a = one - sa;
+            const res = clampUnitVec4(s_eff + dv * inv_a);
+            dst[i + k] = Color4.fromVec(res);
+        }
+    }
+    while (i < n) : (i += 1) {
+        const sv = clampUnitVec4(src[i].toVec());
+        const dv = clampUnitVec4(dst[i].toVec());
+        const sa: Vec4 = @splat(sv[3]);
+        const s_eff = if (premultiply_src)
+            sv * (sa * rgb_mask + a_mask)
+        else
+            sv;
+        const inv_a = one - sa;
+        dst[i] = Color4.fromVec(clampUnitVec4(s_eff + dv * inv_a));
+    }
+}
+
+/// 4-wide NEON batch premultiplication (`rgb *= a`) in-place.
+pub fn premultiplyBatch(colors: []Color4) void {
+    const rgb_mask: Vec4 = .{ 1.0, 1.0, 1.0, 0.0 };
+    const a_mask: Vec4 = .{ 0.0, 0.0, 0.0, 1.0 };
+    var i: usize = 0;
+    while (i + 4 <= colors.len) : (i += 4) {
+        inline for (0..4) |k| {
+            const v = clampUnitVec4(colors[i + k].toVec());
+            const av: Vec4 = @splat(v[3]);
+            colors[i + k] = Color4.fromVec(v * (av * rgb_mask + a_mask));
+        }
+    }
+    while (i < colors.len) : (i += 1) {
+        const v = clampUnitVec4(colors[i].toVec());
+        const av: Vec4 = @splat(v[3]);
+        colors[i] = Color4.fromVec(v * (av * rgb_mask + a_mask));
+    }
+}
+
+/// Tests `rects` against `clip` 4-at-a-time using `@Vector(4, f32)` NEON lanes.
+/// Writes `1` (visible) or `0` (culled) to `out_visible` (if provided) and returns visible count.
+pub fn cullRects(rects: []const Rect, clip: Rect, out_visible: ?[]u8) usize {
+    const n = rects.len;
+    if (n == 0) return 0;
+    if (!math.isFinite(clip.x) or !math.isFinite(clip.y) or
+        !math.isFinite(clip.w) or !math.isFinite(clip.h) or
+        clip.w <= 0.0 or clip.h <= 0.0)
+    {
+        if (out_visible) |vis| {
+            const m = @min(vis.len, n);
+            @memset(vis[0..m], 0);
+        }
+        return 0;
+    }
+
+    const cx0: Vec4 = @splat(clip.x);
+    const cy0: Vec4 = @splat(clip.y);
+    const cx1: Vec4 = @splat(clip.x + clip.w);
+    const cy1: Vec4 = @splat(clip.y + clip.h);
+    const zero: Vec4 = @splat(0.0);
+
+    var visible_total: usize = 0;
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const r0 = rects[i];
+        const r1 = rects[i + 1];
+        const r2 = rects[i + 2];
+        const r3 = rects[i + 3];
+
+        const vx: Vec4 = .{ r0.x, r1.x, r2.x, r3.x };
+        const vy: Vec4 = .{ r0.y, r1.y, r2.y, r3.y };
+        const vw: Vec4 = .{ r0.w, r1.w, r2.w, r3.w };
+        const vh: Vec4 = .{ r0.h, r1.h, r2.h, r3.h };
+        const vx2 = vx + vw;
+        const vy2 = vy + vh;
+
+        const m_pos = (vw > zero) & (vh > zero);
+        const m_x = (vx2 > cx0) & (vx < cx1);
+        const m_y = (vy2 > cy0) & (vy < cy1);
+        const mask = m_pos & m_x & m_y;
+
+        const ones: @Vector(4, u8) = @select(u8, mask, @as(@Vector(4, u8), @splat(1)), @as(@Vector(4, u8), @splat(0)));
+        if (out_visible) |vis| {
+            if (i + 4 <= vis.len) {
+                vis[i..][0..4].* = ones;
+            } else {
+                inline for (0..4) |k| {
+                    if (i + k < vis.len) vis[i + k] = ones[k];
+                }
+            }
+        }
+        visible_total += @as(usize, @reduce(.Add, ones));
+    }
+
+    const clip_x2 = clip.x + clip.w;
+    const clip_y2 = clip.y + clip.h;
+    while (i < n) : (i += 1) {
+        const r = rects[i];
+        const ok = r.w > 0.0 and r.h > 0.0 and
+            (r.x + r.w) > clip.x and r.x < clip_x2 and
+            (r.y + r.h) > clip.y and r.y < clip_y2;
+        if (out_visible) |vis| {
+            if (i < vis.len) vis[i] = if (ok) 1 else 0;
+        }
+        if (ok) visible_total += 1;
+    }
+
+    return visible_total;
+}
+
+/// 4-wide NEON AABB hit test scanning back-to-front (topmost widget wins).
+/// Returns the highest matching index in `0..rects.len-1`, or `-1` if no hit.
+pub fn hitTestFirst(rects: []const Rect, px: f32, py: f32) i32 {
+    if (rects.len == 0 or !math.isFinite(px) or !math.isFinite(py)) return -1;
+
+    const vpx: Vec4 = @splat(px);
+    const vpy: Vec4 = @splat(py);
+    const zero: Vec4 = @splat(0.0);
+
+    var i: usize = rects.len;
+    while (i >= 4) {
+        i -= 4;
+        const r0 = rects[i];
+        const r1 = rects[i + 1];
+        const r2 = rects[i + 2];
+        const r3 = rects[i + 3];
+
+        const vx: Vec4 = .{ r0.x, r1.x, r2.x, r3.x };
+        const vy: Vec4 = .{ r0.y, r1.y, r2.y, r3.y };
+        const vw: Vec4 = .{ r0.w, r1.w, r2.w, r3.w };
+        const vh: Vec4 = .{ r0.h, r1.h, r2.h, r3.h };
+
+        const hit = (vw > zero) & (vh > zero) &
+            (vpx >= vx) & (vpx <= vx + vw) &
+            (vpy >= vy) & (vpy <= vy + vh);
+
+        const bits: u4 = @bitCast(hit);
+        if (bits != 0) {
+            // Return highest set bit (topmost rect in [i..i+4))
+            const lane: usize = 3 - @as(usize, @clz(bits));
+            return @intCast(i + lane);
+        }
+    }
+
+    while (i > 0) {
+        i -= 1;
+        const r = rects[i];
+        if (r.w > 0.0 and r.h > 0.0 and
+            px >= r.x and px <= r.x + r.w and
+            py >= r.y and py <= r.y + r.h)
+        {
+            return @intCast(i);
+        }
+    }
+    return -1;
+}
+
+/// 8-wide unrolled NEON (2x `@Vector(4, f32)`) finite min/max scan for instant chart/sparkline scaling.
+/// Skips NaN/Inf lanes branchlessly; returns `false` if no finite samples exist.
+pub fn minmaxF32(data: []const f32) ?struct { min: f32, max: f32 } {
+    if (data.len == 0) return null;
+
+    const pos_inf: Vec4 = @splat(math.inf(f32));
+    const neg_inf: Vec4 = @splat(-math.inf(f32));
+    const max_f: Vec4 = @splat(math.floatMax(f32));
+
+    var vmin0 = pos_inf;
+    var vmax0 = neg_inf;
+    var vmin1 = pos_inf;
+    var vmax1 = neg_inf;
+
+    var i: usize = 0;
+    while (i + 8 <= data.len) : (i += 8) {
+        const v0: Vec4 = data[i..][0..4].*;
+        const v1: Vec4 = data[i + 4 ..][0..4].*;
+        const fin0 = @abs(v0) <= max_f;
+        const fin1 = @abs(v1) <= max_f;
+        vmin0 = @min(vmin0, @select(f32, fin0, v0, pos_inf));
+        vmax0 = @max(vmax0, @select(f32, fin0, v0, neg_inf));
+        vmin1 = @min(vmin1, @select(f32, fin1, v1, pos_inf));
+        vmax1 = @max(vmax1, @select(f32, fin1, v1, neg_inf));
+    }
+    while (i + 4 <= data.len) : (i += 4) {
+        const v0: Vec4 = data[i..][0..4].*;
+        const fin0 = @abs(v0) <= max_f;
+        vmin0 = @min(vmin0, @select(f32, fin0, v0, pos_inf));
+        vmax0 = @max(vmax0, @select(f32, fin0, v0, neg_inf));
+    }
+
+    var lo = @reduce(.Min, @min(vmin0, vmin1));
+    var hi = @reduce(.Max, @max(vmax0, vmax1));
+
+    while (i < data.len) : (i += 1) {
+        const v = data[i];
+        if (math.isFinite(v)) {
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+    }
+
+    if (!math.isFinite(lo) or !math.isFinite(hi)) return null;
+    return .{ .min = lo, .max = hi };
+}
+
+/// Vectorized 4-wide prefix-scan Exponential Moving Average (EMA) smoother.
+/// Computes `out[0] = in[0]`, `out[i] = (1 - alpha) * out[i-1] + alpha * in[i]`.
+pub fn emaSmooth(input: []const f32, output: []f32, alpha_in: f32) void {
+    const n = @min(input.len, output.len);
+    if (n == 0) return;
+
+    const alpha = sanitizeUnit(alpha_in);
+    const beta = 1.0 - alpha;
+    const first = if (math.isFinite(input[0])) input[0] else 0.0;
+    output[0] = first;
+    if (n == 1) return;
+
+    const av: Vec4 = @splat(alpha);
+    const b1 = beta;
+    const b2 = beta * beta;
+    const b3 = b2 * beta;
+    const b4 = b2 * b2;
+    const bv1: Vec4 = @splat(b1);
+    const bv2: Vec4 = @splat(b2);
+    const decay: Vec4 = .{ b1, b2, b3, b4 };
+    const zero: Vec4 = @splat(0.0);
+
+    var prev = first;
+    var i: usize = 1;
+    while (i + 4 <= n) : (i += 4) {
+        const raw: Vec4 = input[i..][0..4].*;
+        const x = sanitizeFiniteVec4(raw) * av;
+        // 4-lane parallel prefix recurrence:
+        // s1 = [x0, x1 + b*x0, x2 + b*x1, x3 + b*x2]
+        const x_shift1 = @shuffle(f32, x, zero, @Vector(4, i32){ -1, 0, 1, 2 });
+        const s1 = x + bv1 * x_shift1;
+        // s2 = [s1[0], s1[1], s1[2] + b^2*s1[0], s1[3] + b^2*s1[1]]
+        const s1_shift2 = @shuffle(f32, s1, zero, @Vector(4, i32){ -1, -1, 0, 1 });
+        const s2 = s1 + bv2 * s1_shift2;
+
+        const y = s2 + decay * @as(Vec4, @splat(prev));
+        output[i..][0..4].* = y;
+        prev = y[3];
+    }
+
+    while (i < n) : (i += 1) {
+        const x = if (math.isFinite(input[i])) input[i] else 0.0;
+        prev = beta * prev + alpha * x;
+        output[i] = prev;
+    }
+}
+
+/// 4-lane NEON dot product.
+pub fn dot4(a: *const [4]f32, b: *const [4]f32) f32 {
+    const va: Vec4 = a.*;
+    const vb: Vec4 = b.*;
+    return @reduce(.Add, va * vb);
+}
+
+/// Arbitrarily sized 8-wide unrolled NEON dot product.
+pub fn dotF32(a: []const f32, b: []const f32) f32 {
+    const n = @min(a.len, b.len);
+    var acc0: Vec4 = @splat(0.0);
+    var acc1: Vec4 = @splat(0.0);
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const a0: Vec4 = a[i..][0..4].*;
+        const b0: Vec4 = b[i..][0..4].*;
+        const a1: Vec4 = a[i + 4 ..][0..4].*;
+        const b1: Vec4 = b[i + 4 ..][0..4].*;
+        acc0 += a0 * b0;
+        acc1 += a1 * b1;
+    }
+    while (i + 4 <= n) : (i += 4) {
+        const a0: Vec4 = a[i..][0..4].*;
+        const b0: Vec4 = b[i..][0..4].*;
+        acc0 += a0 * b0;
+    }
+    var sum = @reduce(.Add, acc0 + acc1);
+    while (i < n) : (i += 1) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+/// 8-wide unrolled NEON batch linear interpolation: `out[i] = a[i] + (b[i] - a[i]) * t`.
+pub fn lerpBatch(a: []const f32, b: []const f32, out: []f32, t_in: f32) void {
+    const n = @min(a.len, @min(b.len, out.len));
+    if (n == 0) return;
+    const t = if (math.isFinite(t_in)) t_in else 0.0;
+    const tv: Vec4 = @splat(t);
+
+    var i: usize = 0;
+    while (i + 8 <= n) : (i += 8) {
+        const a0: Vec4 = a[i..][0..4].*;
+        const b0: Vec4 = b[i..][0..4].*;
+        const a1: Vec4 = a[i + 4 ..][0..4].*;
+        const b1: Vec4 = b[i + 4 ..][0..4].*;
+        out[i..][0..4].* = a0 + (b0 - a0) * tv;
+        out[i + 4 ..][0..4].* = a1 + (b1 - a1) * tv;
+    }
+    while (i + 4 <= n) : (i += 4) {
+        const a0: Vec4 = a[i..][0..4].*;
+        const b0: Vec4 = b[i..][0..4].*;
+        out[i..][0..4].* = a0 + (b0 - a0) * tv;
+    }
+    while (i < n) : (i += 1) {
+        out[i] = a[i] + (b[i] - a[i]) * t;
+    }
+}
+
+/// 16-byte `@Vector(16, u8)` ARM64 NEON ASCII fast check (32-byte unrolled with early exit).
+pub fn isAscii(bytes: []const u8) bool {
+    var i: usize = 0;
+    while (i + 32 <= bytes.len) : (i += 32) {
+        const v0: Vec16 = bytes[i..][0..16].*;
+        const v1: Vec16 = bytes[i + 16 ..][0..16].*;
+        if (@reduce(.Or, v0 | v1) >= 0x80) return false;
+    }
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const v: Vec16 = bytes[i..][0..16].*;
+        if (@reduce(.Or, v) >= 0x80) return false;
+    }
+    while (i < bytes.len) : (i += 1) {
+        if (bytes[i] >= 0x80) return false;
+    }
+    return true;
+}
+
+// =========================================================================
+// C-ABI Exports (mf_simd.h)
+// =========================================================================
+export fn mf_color_srgb_to_linear(srgb: Color4) Color4 {
+    return srgbToLinear(srgb);
+}
+
+export fn mf_color_linear_to_srgb(lin: Color4) Color4 {
+    return linearToSrgb(lin);
+}
+
+export fn mf_color_oklab_lerp(a: Color4, b: Color4, t: f32) Color4 {
+    return oklabLerp(a, b, t);
+}
+
+export fn mf_simd_alpha_blend_batch(src: ?[*]const Color4, dst: ?[*]Color4, count: usize, premultiply_src: bool) void {
+    const sp = src orelse return;
+    const dp = dst orelse return;
+    alphaBlendBatch(sp[0..count], dp[0..count], premultiply_src);
+}
+
+export fn mf_simd_premultiply_batch(colors: ?[*]Color4, count: usize) void {
+    const cp = colors orelse return;
+    premultiplyBatch(cp[0..count]);
+}
+
+export fn mf_simd_cull_rects(rects: ?[*]const Rect, count: usize, clip: Rect, out_visible: ?[*]u8) usize {
+    const rp = rects orelse return 0;
+    const vis_slice: ?[]u8 = if (out_visible) |vp| vp[0..count] else null;
+    return cullRects(rp[0..count], clip, vis_slice);
+}
+
+export fn mf_simd_hit_test_first(rects: ?[*]const Rect, count: usize, px: f32, py: f32) i32 {
+    const rp = rects orelse return -1;
+    return hitTestFirst(rp[0..count], px, py);
+}
+
+export fn mf_simd_minmax_f32(data: ?[*]const f32, count: usize, out_min: ?*f32, out_max: ?*f32) bool {
+    const dp = data orelse return false;
+    const res = minmaxF32(dp[0..count]) orelse return false;
+    if (out_min) |mn| mn.* = res.min;
+    if (out_max) |mx| mx.* = res.max;
+    return true;
+}
+
+export fn mf_simd_ema_smooth(input: ?[*]const f32, output: ?[*]f32, count: usize, alpha: f32) void {
+    const ip = input orelse return;
+    const op = output orelse return;
+    emaSmooth(ip[0..count], op[0..count], alpha);
+}
+
+export fn mf_simd_dot4(a: ?*const [4]f32, b: ?*const [4]f32) f32 {
+    const ap = a orelse return 0.0;
+    const bp = b orelse return 0.0;
+    return dot4(ap, bp);
+}
+
+export fn mf_simd_dot_f32(a: ?[*]const f32, b: ?[*]const f32, count: usize) f32 {
+    const ap = a orelse return 0.0;
+    const bp = b orelse return 0.0;
+    return dotF32(ap[0..count], bp[0..count]);
+}
+
+export fn mf_simd_lerp_batch(a: ?[*]const f32, b: ?[*]const f32, out: ?[*]f32, count: usize, t: f32) void {
+    const ap = a orelse return;
+    const bp = b orelse return;
+    const op = out orelse return;
+    lerpBatch(ap[0..count], bp[0..count], op[0..count], t);
+}
+
+export fn mf_simd_is_ascii(ptr: ?[*]const u8, len: usize) bool {
+    if (len == 0) return true;
+    const p = ptr orelse return true;
+    return isAscii(p[0..len]);
+}
+
+// =========================================================================
+// Zig Native Unit Tests
+// =========================================================================
+test "Oklab and sRGB round-trip accuracy and perceptual interpolation" {
+    const red = Color4{ .r = 1.0, .g = 0.0, .b = 0.0, .a = 1.0 };
+    const blue = Color4{ .r = 0.0, .g = 0.25, .b = 1.0, .a = 0.5 };
+    const sample = Color4{ .r = 0.72, .g = 0.31, .b = 0.89, .a = 0.8 };
+
+    const rt = linearToSrgb(srgbToLinear(sample));
+    try std.testing.expectApproxEqAbs(sample.r, rt.r, 1e-5);
+    try std.testing.expectApproxEqAbs(sample.g, rt.g, 1e-5);
+    try std.testing.expectApproxEqAbs(sample.b, rt.b, 1e-5);
+    try std.testing.expectApproxEqAbs(sample.a, rt.a, 1e-5);
+
+    const end0 = oklabLerp(red, blue, 0.0);
+    const end1 = oklabLerp(red, blue, 1.0);
+    try std.testing.expectApproxEqAbs(red.r, end0.r, 1e-3);
+    try std.testing.expectApproxEqAbs(blue.b, end1.b, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), end1.a, 1e-5);
+
+    const mid = oklabLerp(red, blue, 0.5);
+    try std.testing.expect(mid.r > 0.3 and mid.b > 0.3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), mid.a, 1e-5);
+
+    // NaN / Inf safety
+    const bad = Color4{ .r = math.nan(f32), .g = math.inf(f32), .b = -math.inf(f32), .a = math.nan(f32) };
+    const safe = oklabLerp(bad, blue, math.nan(f32));
+    try std.testing.expect(math.isFinite(safe.r) and math.isFinite(safe.g) and math.isFinite(safe.b) and math.isFinite(safe.a));
+}
+
+test "4-wide NEON alphaBlendBatch matches exact Porter-Duff SrcOver" {
+    var src: [11]Color4 = undefined;
+    var dst: [11]Color4 = undefined;
+    for (0..11) |i| {
+        src[i] = .{ .r = 0.8, .g = 0.2, .b = 0.4, .a = 0.5 };
+        dst[i] = .{ .r = 0.2, .g = 0.6, .b = 0.8, .a = 1.0 };
+    }
+    alphaBlendBatch(&src, &dst, true);
+    for (dst) |c| {
+        // out = src*0.5 + dst*0.5
+        try std.testing.expectApproxEqAbs(@as(f32, 0.5), c.r, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.4), c.g, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.6), c.b, 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), c.a, 1e-5);
+    }
+}
+
+test "NEON cullRects and hitTestFirst across SIMD + scalar tails" {
+    const clip = Rect{ .x = 10, .y = 10, .w = 100, .h = 100 };
+    const rects = [_]Rect{
+        .{ .x = 0, .y = 0, .w = 5, .h = 5 }, // outside left-top
+        .{ .x = 5, .y = 5, .w = 10, .h = 10 }, // overlaps corner
+        .{ .x = 20, .y = 20, .w = 30, .h = 30 }, // inside
+        .{ .x = 110, .y = 20, .w = 10, .h = 10 }, // touching right edge (outside)
+        .{ .x = 25, .y = 25, .w = 30, .h = 30 }, // inside & overlaps #2 (topmost!)
+        .{ .x = 50, .y = 50, .w = 0, .h = 10 }, // zero-width (culled)
+        .{ .x = 95, .y = 95, .w = 30, .h = 30 }, // overlaps bottom-right
+    };
+    var vis: [rects.len]u8 = undefined;
+    const count = cullRects(&rects, clip, &vis);
+    try std.testing.expectEqual(@as(usize, 4), count);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 1, 0, 1, 0, 1 }, &vis);
+
+    // Hit test at (30, 30) overlaps both index 2 and index 4 -> topmost (4) wins
+    try std.testing.expectEqual(@as(i32, 4), hitTestFirst(&rects, 30, 30));
+    try std.testing.expectEqual(@as(i32, 2), hitTestFirst(&rects, 22, 22));
+    try std.testing.expectEqual(@as(i32, 6), hitTestFirst(&rects, 100, 100));
+    try std.testing.expectEqual(@as(i32, -1), hitTestFirst(&rects, 500, 500));
+    try std.testing.expectEqual(@as(i32, -1), hitTestFirst(&rects, math.nan(f32), 30));
+}
+
+test "NEON minmaxF32, emaSmooth, dot4 and lerpBatch edge cases" {
+    const samples = [_]f32{ math.nan(f32), -4.5, 2.0, math.inf(f32), 99.25, 0.0, -12.75, 42.0, -math.inf(f32), 7.5, 3.0 };
+    const mm = minmaxF32(&samples).?;
+    try std.testing.expectApproxEqAbs(@as(f32, -12.75), mm.min, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 99.25), mm.max, 1e-6);
+
+    const all_nan = [_]f32{ math.nan(f32), math.inf(f32), -math.inf(f32) };
+    try std.testing.expect(minmaxF32(&all_nan) == null);
+    try std.testing.expect(minmaxF32(&[_]f32{}) == null);
+
+    // Compare NEON EMA against scalar recurrence across 37 samples
+    var inp: [37]f32 = undefined;
+    var out_simd: [37]f32 = undefined;
+    var out_scal: [37]f32 = undefined;
+    for (0..37) |i| inp[i] = @sin(@as(f32, @floatFromInt(i)) * 0.35) * 10.0;
+    const alpha: f32 = 0.25;
+    emaSmooth(&inp, &out_simd, alpha);
+    out_scal[0] = inp[0];
+    for (1..37) |i| out_scal[i] = (1.0 - alpha) * out_scal[i - 1] + alpha * inp[i];
+    for (0..37) |i| {
+        try std.testing.expectApproxEqAbs(out_scal[i], out_simd[i], 1e-4);
+    }
+
+    const va = [4]f32{ 1, 2, 3, 4 };
+    const vb = [4]f32{ 5, 6, 7, 8 };
+    try std.testing.expectApproxEqAbs(@as(f32, 70.0), dot4(&va, &vb), 1e-5);
+
+    var la = [_]f32{ 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 };
+    var lb = [_]f32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110 };
+    var lo: [11]f32 = undefined;
+    lerpBatch(&la, &lb, &lo, 0.5);
+    for (0..11) |i| {
+        try std.testing.expectApproxEqAbs(la[i] + 5.0, lo[i], 1e-5);
+    }
+}
+
+test "16-byte NEON isAscii handles unaligned, empty, and every byte offset" {
+    try std.testing.expect(isAscii(""));
+    const ascii = "MetalForge ARM64 NEON SIMD fast path 0123456789 !@#$%^&*()_+[]{}";
+    try std.testing.expect(isAscii(ascii));
+    // Unaligned slices
+    for (0..16) |off| {
+        try std.testing.expect(isAscii(ascii[off..]));
+    }
+    // Single non-ASCII byte at every position from 0..64
+    var buf: [65]u8 = @splat('A');
+    for (0..65) |pos| {
+        buf[pos] = 0x80;
+        try std.testing.expect(!isAscii(&buf));
+        buf[pos] = 'A';
+    }
+    try std.testing.expect(isAscii(&buf));
+}

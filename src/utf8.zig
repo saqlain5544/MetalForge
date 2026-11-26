@@ -1,4 +1,7 @@
 const std = @import("std");
+const simd = @import("simd.zig");
+
+const Vec16 = @Vector(16, u8);
 
 pub const ScriptInfo = extern struct {
     has_arabic: bool = false,
@@ -64,6 +67,11 @@ pub fn decodeOne(bytes: []const u8) Decoded {
     return .{ .cp = @as(u32, cp), .len = seq_len };
 }
 
+/// 16-byte `@Vector(16, u8)` ARM64 NEON ASCII fast check.
+pub fn isAsciiFast(bytes: []const u8) bool {
+    return simd.isAscii(bytes);
+}
+
 pub fn analyze(bytes: []const u8) ScriptInfo {
     var info = ScriptInfo{};
     var rtl_strong: u32 = 0;
@@ -71,7 +79,41 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
     var i: usize = 0;
     var prev_zwj = false;
 
+    const bit5: Vec16 = @splat(0x20);
+    const ch_a: Vec16 = @splat('a');
+    const ch_z: Vec16 = @splat('z');
+    const ones: Vec16 = @splat(1);
+    const zeros: Vec16 = @splat(0);
+
     while (i < bytes.len) {
+        // 16-byte ARM64 NEON fast path for pure ASCII spans
+        if (i + 16 <= bytes.len) {
+            const v: Vec16 = bytes[i..][0..16].*;
+            if (@reduce(.Or, v) < 0x80) {
+                const lower = v | bit5;
+                const is_alpha = (lower >= ch_a) & (lower <= ch_z);
+                const alpha_count: u32 = @reduce(.Add, @select(u8, is_alpha, ones, zeros));
+                ltr_strong += alpha_count;
+                info.codepoint_count += 16;
+                info.cluster_count += if (prev_zwj and info.cluster_count > 0) 15 else 16;
+                prev_zwj = false;
+                i += 16;
+                continue;
+            }
+        }
+
+        // Single-byte ASCII fast path for short tails or bytes before non-ASCII
+        const b0 = bytes[i];
+        if (b0 < 0x80) {
+            i += 1;
+            info.codepoint_count += 1;
+            const lo = b0 | 0x20;
+            if (lo >= 'a' and lo <= 'z') ltr_strong += 1;
+            if (!prev_zwj or info.cluster_count == 0) info.cluster_count += 1;
+            prev_zwj = false;
+            continue;
+        }
+
         const d = decodeOne(bytes[i..]);
         if (d.len == 0) break;
         i += d.len;
@@ -233,6 +275,12 @@ export fn mf_utf8_analyze(utf8: ?[*:0]const u8, byte_len: usize) ScriptInfo {
     return analyze(ptr[0..len]);
 }
 
+export fn mf_utf8_is_ascii(utf8: ?[*]const u8, byte_len: usize) bool {
+    if (byte_len == 0) return true;
+    const ptr = utf8 orelse return true;
+    return isAsciiFast(ptr[0..byte_len]);
+}
+
 export fn mf_utf8_prev_cluster(utf8: ?[*]const u8, byte_len: usize, byte_index: usize) usize {
     const ptr = utf8 orelse return 0;
     return prevCluster(ptr[0..byte_len], byte_index);
@@ -313,4 +361,63 @@ test "Regression: truncateClusters & bidiIsolate never split UTF-8/clusters on s
     // prevCluster from inside a multi-byte combining mark returns start of the whole cluster
     const ba_kasra = "بِ"; // 4 bytes: ba(2) + kasra(2)
     try std.testing.expectEqual(@as(usize, 0), prevCluster(ba_kasra, 3));
+}
+
+fn analyzeScalarRef(bytes: []const u8) ScriptInfo {
+    var info = ScriptInfo{};
+    var rtl_strong: u32 = 0;
+    var ltr_strong: u32 = 0;
+    var i: usize = 0;
+    var prev_zwj = false;
+    while (i < bytes.len) {
+        const d = decodeOne(bytes[i..]);
+        if (d.len == 0) break;
+        i += d.len;
+        info.codepoint_count += 1;
+        if (isArabic(d.cp)) info.has_arabic = true;
+        if (isRtl(d.cp)) {
+            info.has_rtl = true;
+            if (!isArabicMark(d.cp)) rtl_strong += 1;
+        } else if (isLtrStrong(d.cp)) {
+            ltr_strong += 1;
+        }
+        if (isCombining(d.cp)) info.has_combining_marks = true;
+        if (isEmoji(d.cp)) info.has_emoji = true;
+        const is_ext = isCombining(d.cp) or prev_zwj;
+        if (!is_ext or info.cluster_count == 0) info.cluster_count += 1;
+        prev_zwj = (d.cp == 0x200D);
+    }
+    info.rtl_dominant = rtl_strong > 0 and rtl_strong >= ltr_strong;
+    return info;
+}
+
+test "NEON 16-byte UTF-8 analyze matches scalar reference across ASCII, Arabic, Hebrew, CJK, Emoji+ZWJ & invalid UTF-8" {
+    const cases = [_][]const u8{
+        "",
+        "A",
+        "0123456789ABCDEF",
+        "MetalForge ARM64 NEON 16-byte ASCII fast path! 1234567890 @#$%^&*()",
+        "بِالْعَمَلِ مع MetalForge 120Hz ProMotion Renderer",
+        "שָׁלוֹם עוֹלָם Hebrew with Niqqud and English 12345678901234567890",
+        "日本語と中文のテキスト 12345678901234567890 ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "Family: 👨‍👩‍👧‍👦 Coder: 👩🏽‍💻 Sparkle: ✨ ASCII tail 0123456789abcdef",
+        "👨\xE2\x80\x8DABCDEFGHIJKLMNOPQRST", // ZWJ immediately followed by 20 ASCII bytes!
+        "cafe\xCC\x81 + long ascii padding 0123456789abcdef0123456789abcdef",
+        "\xFF\xFE\xC0\xAF invalid UTF-8 followed by 32 ASCII bytes: 0123456789abcdef",
+    };
+
+    for (cases) |s| {
+        const expected = analyzeScalarRef(s);
+        const actual = analyze(s);
+        try std.testing.expectEqual(expected, actual);
+    }
+
+    // Verify all 128 ASCII byte values across multiple alignments
+    var all_ascii: [128]u8 = undefined;
+    for (0..128) |b| all_ascii[b] = @intCast(b);
+    for (0..17) |off| {
+        try std.testing.expect(isAsciiFast(all_ascii[off..]));
+        try std.testing.expectEqual(analyzeScalarRef(all_ascii[off..]), analyze(all_ascii[off..]));
+    }
+    try std.testing.expect(!isAsciiFast("hello 🚀 world"));
 }

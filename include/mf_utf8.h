@@ -26,8 +26,9 @@ bool mf_cp_is_rtl(uint32_t cp);
 bool mf_cp_is_combining(uint32_t cp);
 bool mf_cp_is_emoji(uint32_t cp);
 
-/* Full UTF-8 script & BiDi analysis */
+/* Full UTF-8 script & BiDi analysis (NEON 16-byte ASCII accelerated) */
 MfScriptInfo mf_utf8_analyze(const char *utf8, size_t byte_len);
+bool         mf_utf8_is_ascii(const char *utf8, size_t byte_len);
 
 /* Grapheme/cluster-safe cursor navigation (never splits multi-byte UTF-8, Harakat, or ZWJ Emoji) */
 size_t mf_utf8_prev_cluster(const char *utf8, size_t byte_len, size_t byte_index);
