@@ -2,6 +2,7 @@
 #import "mf_math.h"
 #import "mf_utf8.h"
 #import "mf_audio.h"
+#import <QuartzCore/QuartzCore.h>
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -10,6 +11,9 @@
 #define MF_UI_WIDGET_HASH_MASK (MF_UI_WIDGET_HASH_SIZE - 1u)
 #define MF_UI_HASH_EMPTY       ((int16_t)-1)
 #define MF_CMD_MAX_MATCHES     128
+#define MF_UI_MAX_CODE_EDITORS 8
+#define MF_UI_CODE_LINE_CAP    2048
+#define MF_UI_CODE_CLIP_CAP    4096
 
 static inline float mf_ui_clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -151,6 +155,18 @@ typedef struct {
 } MfInternalScrollSlot;
 
 typedef struct {
+    uint64_t   id;
+    MfSpring1D caret_x;
+    MfSpring1D caret_y;
+    float      blink_t;
+    size_t     last_cursor_byte;
+    float      max_seen_line_w;
+    uint32_t   last_frame;
+    bool       caret_inited;
+    bool       used;
+} MfCodeEditorSlot;
+
+typedef struct {
     simd_float4 viewport;
     simd_float4 clipViewport;
     float       scrollX;
@@ -164,7 +180,46 @@ typedef struct {
     float       barHoverH;
     bool        draggingV;
     bool        draggingH;
+    bool        usesRoundedClip;
 } MfActiveScrollFrame;
+
+void mf_ui_flex_measure_text(uint32_t node_id,
+                             float avail_w,
+                             float avail_h,
+                             void *ctx,
+                             float *out_w,
+                             float *out_h) {
+    (void)node_id;
+    (void)avail_h;
+    if (!out_w || !out_h) return;
+    const MfFlexTextMeasureCtx *m = (const MfFlexTextMeasureCtx *)ctx;
+    if (!m || !m->text || !*m->text) {
+        *out_w = m ? (m->pad_x * 2.0f) : 0.0f;
+        *out_h = m ? (m->pad_y * 2.0f) : 0.0f;
+        return;
+    }
+    float sz = m->size > 1.0f ? m->size : 13.0f;
+    float tw = 0.0f;
+    if (m->gfx) {
+        tw = [m->gfx measureTextWidth:m->text font:m->font size:sz bold:(m->bold ? YES : NO)];
+    } else {
+        tw = (float)strlen(m->text) * sz * 0.58f;
+    }
+    float lineH = ceilf(sz * 1.38f);
+    float padX2 = fmaxf(0.0f, m->pad_x) * 2.0f;
+    float padY2 = fmaxf(0.0f, m->pad_y) * 2.0f;
+    float totalW = tw + padX2;
+    if (avail_w > 0.0f && totalW > avail_w) {
+        float innerAvail = fmaxf(sz, avail_w - padX2);
+        float lines = ceilf(tw / innerAvail);
+        if (lines < 1.0f) lines = 1.0f;
+        *out_w = avail_w;
+        *out_h = lines * lineH + padY2;
+    } else {
+        *out_w = ceilf(totalW);
+        *out_h = lineH + padY2;
+    }
+}
 
 /* Internal delegate helper for native NSMenu dropdowns */
 @interface MFDropdownTarget : NSObject
@@ -184,11 +239,18 @@ typedef struct {
     int                  _stateCount;
     uint32_t             _uiFrameCounter;
 
-    /* Internal scroll-view pool for callers passing state:NULL */
+    /* Internal scroll-view & code-editor pools (zero per-frame heap allocations) */
     MfInternalScrollSlot _scrollPool[MF_UI_MAX_SCROLL_STATES];
+    MfCodeEditorSlot     _codePool[MF_UI_MAX_CODE_EDITORS];
+    MfDiagnostic         _codeDiags[MF_TEXTBUF_MAX_DIAGNOSTICS];
+    char                 _codeLineBuf[MF_UI_CODE_LINE_CAP];
+    char                 _codeClipBuf[MF_UI_CODE_CLIP_CAP];
     MfActiveScrollFrame  _scrollStack[MF_MAX_CLIP_STACK];
     int                  _scrollDepth;
     float                _scrollThumbGrabOffset;
+
+    /* Embedded reusable zero-alloc 2-pass CSS Flexbox tree */
+    MfFlexTree _flexTree;
 
     MfToast _toasts[MF_UI_MAX_TOASTS];
 
@@ -200,6 +262,7 @@ typedef struct {
     BOOL _dragConsumedRelease;
     uint64_t _activeDragId;
     uint64_t _focusedInputId;
+    uint64_t _focusedCodeEditorId;
     NSEvent *_lastKeyEvent;
 
     float _scrollDeltaX;
@@ -225,6 +288,7 @@ typedef struct {
 
 - (BOOL)needsAnimation { return _needsAnim; }
 - (MfA11yTree *)a11yTree { return &_a11y; }
+- (MfFlexTree *)flexTree { return &_flexTree; }
 - (float)scrollDeltaX { return _scrollDeltaX; }
 - (float)scrollDeltaY { return _scrollDeltaY; }
 
@@ -249,6 +313,8 @@ typedef struct {
         for (uint32_t i = 0; i < MF_UI_WIDGET_HASH_SIZE; i++) {
             _stateHash[i] = MF_UI_HASH_EMPTY;
         }
+        mf_flex_init(&_flexTree);
+        mf_flex_set_backing_scale(&_flexTree, gfx ? gfx.backingScale : 2.0f);
         mf_a11y_init(&_a11y);
         [self syncOsAccessibilityPrefs];
         gfx.view.a11yTree = &_a11y;
@@ -494,8 +560,9 @@ typedef struct {
 - (void)endFrame {
     /* Safety unwind if caller forgot endScrollArea */
     while (_scrollDepth > 0) {
-        _scrollDepth--;
-        [_gfx popClipRect];
+        MfActiveScrollFrame f = _scrollStack[--_scrollDepth];
+        if (f.usesRoundedClip) [_gfx popRoundedClipRect];
+        else [_gfx popClipRect];
     }
 
     [self drawToasts];
@@ -557,8 +624,13 @@ typedef struct {
     _lastKeyEvent = event;
     uint16_t kc = event.keyCode;
     NSEventModifierFlags mods = event.modifierFlags;
-    if (kc == 48) { /* Tab / Shift+Tab keyboard accessibility traversal */
+    if (kc == 48) { /* Tab / Shift+Tab keyboard accessibility traversal (unless Code Editor owns focus) */
+        if (_focusedInputId != 0 && _focusedInputId == _focusedCodeEditorId) {
+            _needsAnim = YES;
+            return;
+        }
         _focusedInputId = 0;
+        _focusedCodeEditorId = 0;
         uint64_t nid = (mods & NSEventModifierFlagShift) ? mf_a11y_focus_prev(&_a11y) : mf_a11y_focus_next(&_a11y);
         int idx = mf_a11y_find_by_id(&_a11y, nid);
         if (idx >= 0 && _a11y.prefs.voiceover_enabled) mf_a11y_announce(_a11y.nodes[idx].label);
@@ -1398,34 +1470,39 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         ps.p99_ms = ps.avg_ms;
     }
 
-    /* Soft elevation shadow + Frosted Glass panel */
+    /* Dual-Kawase backdrop blur submits on overlay layer, so keep HUD content on overlay too */
+    BOOL useBlur = !_highContrast;
+    BOOL hudOv = useBlur ? YES : _overlayMode;
+
+    /* Soft elevation shadow */
     MfRectStyle sh = {
-        .fill = simd_make_float4(0.01f, 0.02f, 0.06f, _theme.dark ? 0.48f : 0.20f),
+        .fill = simd_make_float4(0.01f, 0.02f, 0.06f, _theme.dark ? 0.50f : 0.22f),
         .secondary = simd_make_float4(0), .border = simd_make_float4(0),
         .radius = 12.0f, .border_width = 0.0f, .softness = 1.0f,
-        .mode = MF_MAT_SHADOW, .extra = simd_make_float4(12.0f, 0, 0, 0)
+        .mode = MF_MAT_SHADOW, .extra = simd_make_float4(14.0f, 0, 0, 0)
     };
-    [_gfx drawRect:simd_make_float4(r.x, r.y + 4.0f, r.z, r.w) style:sh clip:mf_no_clip() overlay:_overlayMode];
+    [_gfx drawRect:simd_make_float4(r.x, r.y + 4.0f, r.z, r.w) style:sh clip:mf_no_clip() overlay:hudOv];
 
-    simd_float4 glassFill = _theme.dark
-        ? mf_rgba(0x0B1220, _highContrast ? 0.96f : 0.86f)
-        : mf_rgba(0xFFFFFF, _highContrast ? 0.98f : 0.88f);
-    simd_float4 glassBord = _highContrast
-        ? _theme.border
-        : (_theme.dark ? simd_make_float4(1, 1, 1, 0.14f) : simd_make_float4(0.06f, 0.09f, 0.16f, 0.12f));
-    MfRectStyle gs = {
-        .fill = glassFill, .secondary = glassFill, .border = glassBord,
-        .radius = 12.0f, .border_width = [self borderW:1.0f], .softness = 0.85f,
-        .mode = MF_SDF_FROSTED_GLASS, .extra = simd_make_float4(0)
-    };
-    [_gfx drawRect:r style:gs clip:mf_no_clip() overlay:_overlayMode];
+    /* Real-time Dual-Kawase GPU Backdrop Blur (opaque high-contrast fallback when highContrast == YES) */
+    if (useBlur) {
+        simd_float4 blurTint = _theme.dark ? mf_rgba(0x09101E, 0.64f) : mf_rgba(0xFFFFFF, 0.72f);
+        [_gfx drawBackdropBlurRect:r radius:12.0f tint:blurTint blurStrength:1.9f];
+        if (!_theme.dark) {
+            [_gfx drawRoundedRect:r fill:simd_make_float4(0)
+                           border:simd_make_float4(0.06f, 0.09f, 0.16f, 0.14f)
+                           radius:12.0f borderWidth:1.0f clip:mf_no_clip() overlay:YES];
+        }
+    } else {
+        [_gfx drawRoundedRect:r fill:_theme.surface border:_theme.border
+                       radius:12.0f borderWidth:[self borderW:1.5f] clip:mf_no_clip() overlay:hudOv];
+    }
 
-    [_gfx pushClipRect:r];
+    [_gfx pushRoundedClipRect:r radius:12.0f];
 
     float pad = 12.0f;
     float xL = r.x + pad;
     float xR = r.x + r.z - pad;
-    float y  = r.y + 16.0f;
+    float y  = r.y + 15.0f;
 
     /* FPS health color */
     simd_float4 fpsCol = (ps.fps >= 95.0f || ps.avg_ms <= 9.0f) ? _theme.success
@@ -1434,17 +1511,17 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     /* Header: status LED + label + live FPS */
     [_gfx drawRoundedRect:simd_make_float4(xL, y - 4.0f, 7.0f, 7.0f)
                      fill:fpsCol border:simd_make_float4(0) radius:3.5f borderWidth:0.0f
-                     clip:mf_no_clip() overlay:_overlayMode];
+                     clip:mf_no_clip() overlay:hudOv];
     [_gfx drawText:"METALFORGE PROFILER" x:(xL + 12.0f) y:y align:MF_ALIGN_LEFT
               font:MF_FONT_MONO size:[self scaledFont:10.0f] bold:YES color:_theme.text_muted
-             alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+             alpha:1.0f clip:mf_no_clip() overlay:hudOv];
 
     char fpsBuf[32];
     snprintf(fpsBuf, sizeof(fpsBuf), "%.0f FPS", ps.fps);
     [_gfx drawText:fpsBuf x:xR y:y align:MF_ALIGN_RIGHT
               font:MF_FONT_MONO size:[self scaledFont:12.5f] bold:YES color:fpsCol
-             alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
-    y += 18.0f;
+             alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+    y += 17.0f;
 
     /* Row 2: CPU Encode ms + Apple Silicon GPU ms + 120Hz budget bar */
     char cpuGpuBuf[80];
@@ -1452,8 +1529,8 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
              st.lastCpuEncodeMs, st.lastGpuMs);
     [_gfx drawText:cpuGpuBuf x:xL y:y align:MF_ALIGN_LEFT
               font:MF_FONT_MONO size:[self scaledFont:10.5f] bold:YES color:_theme.text_primary
-             alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
-    y += 11.0f;
+             alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+    y += 10.5f;
 
     /* 8.33ms (120Hz) stacked budget bar */
     float barW = fmaxf(20.0f, r.z - pad * 2.0f);
@@ -1463,19 +1540,19 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     if (cpuFrac + gpuFrac > 1.0f) gpuFrac = fmaxf(0.0f, 1.0f - cpuFrac);
 
     [_gfx drawRoundedRect:simd_make_float4(xL, y, barW, 5.0f) fill:_theme.pill border:simd_make_float4(0)
-                   radius:2.5f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+                   radius:2.5f borderWidth:0.0f clip:mf_no_clip() overlay:hudOv];
     if (cpuFrac > 0.005f) {
         [_gfx drawRoundedRect:simd_make_float4(xL, y, fmaxf(3.0f, barW * cpuFrac), 5.0f)
                          fill:_theme.accent border:simd_make_float4(0) radius:2.5f borderWidth:0.0f
-                         clip:mf_no_clip() overlay:_overlayMode];
+                         clip:mf_no_clip() overlay:hudOv];
     }
     if (gpuFrac > 0.005f) {
         float gx = xL + barW * cpuFrac;
         [_gfx drawRoundedRect:simd_make_float4(gx, y, fmaxf(3.0f, barW * gpuFrac), 5.0f)
                          fill:_theme.success border:simd_make_float4(0) radius:2.5f borderWidth:0.0f
-                         clip:mf_no_clip() overlay:_overlayMode];
+                         clip:mf_no_clip() overlay:hudOv];
     }
-    y += 15.0f;
+    y += 14.0f;
 
     /* Row 3: Frame-time percentiles P50 / P95 / P99 */
     if (y + 10.0f <= r.y + r.w) {
@@ -1484,40 +1561,51 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
                  ps.p50_ms, ps.p95_ms, ps.p99_ms);
         [_gfx drawText:pctBuf x:xL y:y align:MF_ALIGN_LEFT
                   font:MF_FONT_MONO size:[self scaledFont:10.0f] bold:NO color:_theme.text_muted
-                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
-        y += 15.0f;
+                 alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+        y += 14.0f;
     }
 
-    /* Row 4: Draw calls, culled primitives & SDF count */
+    /* Row 4: Draw calls (total + instanced Glyph Atlas), culled primitives & SDF count */
     if (y + 10.0f <= r.y + r.w) {
         char pipeBuf[96];
         uint32_t totalSdf = st.sdfCount + st.overlaySdfCount;
-        snprintf(pipeBuf, sizeof(pipeBuf), "Draws %u · Culled %u · SDF %u",
-                 st.drawCalls, st.culledCount, totalSdf);
+        snprintf(pipeBuf, sizeof(pipeBuf), "Draws %u (Atlas %u) · Cull %u · SDF %u",
+                 st.drawCalls, st.atlasDrawCalls, st.culledCount, totalSdf);
         [_gfx drawText:pipeBuf x:xL y:y align:MF_ALIGN_LEFT
-                  font:MF_FONT_MONO size:[self scaledFont:10.0f] bold:NO color:_theme.text_primary
-                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
-        y += 15.0f;
+                  font:MF_FONT_MONO size:[self scaledFont:9.8f] bold:NO color:_theme.text_primary
+                 alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+        y += 14.0f;
     }
 
-    /* Row 5: CoreText Cache Hit % & FrameArena Peak */
+    /* Row 5: v3 Glyph Atlas occupancy & glyph count + FrameArena peak */
+    if (y + 10.0f <= r.y + r.w) {
+        char arenaBuf[24];
+        mf_ui_format_bytes(st.frameArenaPeak, arenaBuf, sizeof(arenaBuf));
+        char atlasBuf[96];
+        snprintf(atlasBuf, sizeof(atlasBuf), "Atlas %u gl (%.1f%%) · Arena %s",
+                 st.atlasGlyphCount, st.atlasOccupancy * 100.0f, arenaBuf);
+        [_gfx drawText:atlasBuf x:xL y:y align:MF_ALIGN_LEFT
+                  font:MF_FONT_MONO size:[self scaledFont:9.8f] bold:NO color:_theme.accent
+                 alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+        y += 14.0f;
+    }
+
+    /* Row 6: CoreText fallback cache + instanced glyph count */
     if (y + 10.0f <= r.y + r.w) {
         uint64_t lookups = st.textCacheHits + st.textCacheMisses;
         float hitPct = (lookups > 0) ? (100.0f * (float)st.textCacheHits / (float)lookups) : 100.0f;
-        char arenaBuf[24];
-        mf_ui_format_bytes(st.frameArenaPeak, arenaBuf, sizeof(arenaBuf));
         char cacheBuf[96];
-        snprintf(cacheBuf, sizeof(cacheBuf), "Text %.1f%% (%u/%u) · Arena %s",
-                 hitPct, st.textCacheUsed, st.textCacheCap, arenaBuf);
+        snprintf(cacheBuf, sizeof(cacheBuf), "Text %.1f%% (%u/%u) · %u inst",
+                 hitPct, st.textCacheUsed, st.textCacheCap, st.atlasGlyphInstances);
         [_gfx drawText:cacheBuf x:xL y:y align:MF_ALIGN_LEFT
-                  font:MF_FONT_MONO size:[self scaledFont:10.0f] bold:NO color:_theme.text_muted
-                 alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
-        y += 14.0f;
+                  font:MF_FONT_MONO size:[self scaledFont:9.8f] bold:NO color:_theme.text_muted
+                 alpha:1.0f clip:mf_no_clip() overlay:hudOv];
+        y += 13.0f;
     }
 
     /* Optional compact frame-time history sparkline when HUD has sufficient height */
     float remH = (r.y + r.w - 8.0f) - y;
-    if (remH >= 24.0f && profiler && profiler->count >= 2) {
+    if (remH >= 22.0f && profiler && profiler->count >= 2) {
         float hist[48];
         uint32_t take = profiler->count < 48u ? profiler->count : 48u;
         uint32_t start = (profiler->head + MF_PROFILER_HISTORY - take) % MF_PROFILER_HISTORY;
@@ -1533,33 +1621,41 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         float refY = gy + gh - (8.333f / vmax) * gh;
         [_gfx drawLineFrom:simd_make_float2(gx, refY) to:simd_make_float2(gx + gw, refY)
                      color:simd_make_float4(_theme.warning.x, _theme.warning.y, _theme.warning.z, 0.45f)
-                 thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:_overlayMode];
+                 thickness:1.0f dashed:3.0f flowSpeed:0.0f overlay:hudOv];
 
         float stepX = gw / (float)(take - 1u);
         simd_float2 prev = simd_make_float2(gx, gy + gh - (hist[0] / vmax) * gh);
         for (uint32_t i = 1; i < take; i++) {
             simd_float2 cur = simd_make_float2(gx + stepX * (float)i, gy + gh - (hist[i] / vmax) * gh);
             [_gfx drawLineFrom:prev to:cur color:_theme.accent thickness:1.6f
-                        dashed:0.0f flowSpeed:0.0f overlay:_overlayMode];
+                        dashed:0.0f flowSpeed:0.0f overlay:hudOv];
             prev = cur;
         }
     }
 
-    [_gfx popClipRect];
+    [_gfx popRoundedClipRect];
 
-    char a11ySummary[96];
-    snprintf(a11ySummary, sizeof(a11ySummary), "%.0f FPS, GPU %.2f ms, CPU encode %.2f ms",
-             ps.fps, st.lastGpuMs, st.lastCpuEncodeMs);
+    char a11ySummary[128];
+    snprintf(a11ySummary, sizeof(a11ySummary), "%.0f FPS, GPU %.2f ms, %u draws, %u atlas glyphs",
+             ps.fps, st.lastGpuMs, st.drawCalls, st.atlasGlyphCount);
     uint64_t hudId = mf_fnv1a(&r, sizeof(r), 0x9EF40D11ULL);
     [self registerA11yId:hudId role:MF_A11Y_STATIC_TEXT rect:r label:"Performance Profiler HUD"
                valueText:a11ySummary num:ps.fps min:0.0f max:240.0f checked:NO selected:NO];
 }
 
 /* =========================================================================
- * 11. Hardware-Clipped Scroll Area (MfScrollView + Metal Scissor + Scrollbars)
+ * 11. Hardware-Clipped Scroll Area (MfScrollView + Metal Scissor + SDF Rounded Clip)
  * ========================================================================= */
 - (MfScrollAreaInfo)beginScrollArea:(const char *)wid
                                rect:(simd_float4)viewport
+                        contentSize:(simd_float2)contentSize
+                              state:(MfScrollView *)state {
+    return [self beginScrollArea:wid rect:viewport cornerRadius:0.0f contentSize:contentSize state:state];
+}
+
+- (MfScrollAreaInfo)beginScrollArea:(const char *)wid
+                               rect:(simd_float4)viewport
+                       cornerRadius:(float)radius
                         contentSize:(simd_float2)contentSize
                               state:(MfScrollView *)state {
     const char *safeWid = wid ? wid : "scroll_area";
@@ -1715,27 +1811,33 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     st->hover_t += (targetBarHov - st->hover_t) * fminf(1.0f, _dt * 22.0f);
     if (fabsf(st->hover_t - prevBarHov) > 0.002f) _needsAnim = YES;
 
-    /* Push Metal hardware scissor clip & track active scroll frame */
+    /* Push Metal hardware scissor (+ optional SDF rounded-corner clip) & track active scroll frame */
     simd_float4 effClip = viewport;
     if (_scrollDepth > 0) {
         effClip = mf_ui_rect_intersect(_scrollStack[_scrollDepth - 1].clipViewport, viewport);
     }
-    [_gfx pushClipRect:viewport];
+    bool useRounded = (radius > 0.01f);
+    if (useRounded) {
+        [_gfx pushRoundedClipRect:viewport radius:radius];
+    } else {
+        [_gfx pushClipRect:viewport];
+    }
     if (_scrollDepth < MF_MAX_CLIP_STACK) {
         _scrollStack[_scrollDepth++] = (MfActiveScrollFrame){
-            .viewport     = viewport,
-            .clipViewport = effClip,
-            .scrollX      = sv->x,
-            .scrollY      = sv->y,
-            .maxScrollX   = maxX,
-            .maxScrollY   = maxY,
-            .contentW     = sv->content_w,
-            .contentH     = sv->content_h,
-            .barAlpha     = mf_ui_clamp01(st->value),
-            .barHoverV    = (hovBarV || draggingV) ? st->hover_t : 0.0f,
-            .barHoverH    = (hovBarH || draggingH) ? st->hover_t : 0.0f,
-            .draggingV    = draggingV ? true : false,
-            .draggingH    = draggingH ? true : false
+            .viewport        = viewport,
+            .clipViewport    = effClip,
+            .scrollX         = sv->x,
+            .scrollY         = sv->y,
+            .maxScrollX      = maxX,
+            .maxScrollY      = maxY,
+            .contentW        = sv->content_w,
+            .contentH        = sv->content_h,
+            .barAlpha        = mf_ui_clamp01(st->value),
+            .barHoverV       = (hovBarV || draggingV) ? st->hover_t : 0.0f,
+            .barHoverH       = (hovBarH || draggingH) ? st->hover_t : 0.0f,
+            .draggingV       = draggingV ? true : false,
+            .draggingH       = draggingH ? true : false,
+            .usesRoundedClip = useRounded
         };
     }
 
@@ -1824,7 +1926,8 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         }
     }
 
-    [_gfx popClipRect];
+    if (f.usesRoundedClip) [_gfx popRoundedClipRect];
+    else [_gfx popClipRect];
 }
 
 /* =========================================================================
@@ -2208,7 +2311,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
                valueText:(state && state->query.length > 0 ? state->query.text : NULL)
                      num:(float)matchCount min:0.0f max:(float)count checked:NO selected:YES];
 
-    /* Soft shadow + Frosted Glass shell */
+    /* Soft shadow + Real-Time Dual-Kawase GPU Backdrop Blur shell (opaque fallback for highContrast) */
     MfRectStyle sh = {
         .fill = simd_make_float4(0.01f, 0.02f, 0.06f, (_theme.dark ? 0.58f : 0.24f) * a),
         .secondary = simd_make_float4(0), .border = simd_make_float4(0),
@@ -2217,18 +2320,19 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     };
     [_gfx drawRect:simd_make_float4(pr.x, pr.y + 8.0f, pr.z, pr.w) style:sh clip:mf_no_clip() overlay:YES];
 
-    simd_float4 glassBg = _theme.dark
-        ? mf_rgba(0x0F172A, (_highContrast ? 0.98f : 0.92f) * a)
-        : mf_rgba(0xFFFFFF, (_highContrast ? 0.99f : 0.94f) * a);
-    simd_float4 glassBd = _highContrast
-        ? _theme.accent
-        : (_theme.dark ? simd_make_float4(1, 1, 1, 0.16f * a) : simd_make_float4(0.06f, 0.09f, 0.16f, 0.14f * a));
-    MfRectStyle gs = {
-        .fill = glassBg, .secondary = glassBg, .border = glassBd,
-        .radius = 14.0f, .border_width = [self borderW:1.0f], .softness = 0.85f,
-        .mode = MF_SDF_FROSTED_GLASS, .extra = simd_make_float4(0)
-    };
-    [_gfx drawRect:pr style:gs clip:mf_no_clip() overlay:YES];
+    if (!_highContrast) {
+        simd_float4 blurTint = _theme.dark ? mf_rgba(0x0B1222, 0.64f) : mf_rgba(0xF8FAFC, 0.72f);
+        [_gfx drawBackdropBlurRect:pr radius:14.0f tint:blurTint blurStrength:2.1f];
+        if (!_theme.dark) {
+            [_gfx drawRoundedRect:pr fill:simd_make_float4(0)
+                           border:simd_make_float4(0.06f, 0.09f, 0.16f, 0.14f * a)
+                           radius:14.0f borderWidth:1.0f clip:mf_no_clip() overlay:YES];
+        }
+    } else {
+        simd_float4 hcBg = simd_make_float4(_theme.surface.x, _theme.surface.y, _theme.surface.z, a);
+        [_gfx drawRoundedRect:pr fill:hcBg border:_theme.accent
+                       radius:14.0f borderWidth:[self borderW:1.5f] clip:mf_no_clip() overlay:YES];
+    }
 
     /* Integrated search input row */
     [_gfx drawText:"⌘" x:(pr.x + 22.0f) y:(pr.y + headerH * 0.5f) align:MF_ALIGN_CENTER
@@ -2468,10 +2572,17 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         *open = NO;
         _mouseJustPressed = NO;
     }
-    MfRectStyle ds = { .fill = _theme.surface_elevated, .secondary = _theme.surface,
-                       .border = _theme.border, .radius = 0.0f, .border_width = 1.0f,
-                       .softness = 0.8f, .mode = MF_MAT_GLASS, .extra = simd_make_float4(0) };
-    [_gfx drawRect:dr style:ds clip:mf_no_clip() overlay:YES];
+    if (!_highContrast) {
+        simd_float4 blurTint = _theme.dark ? mf_rgba(0x0B1324, 0.68f) : mf_rgba(0xF8FAFC, 0.76f);
+        [_gfx drawBackdropBlurRect:dr radius:0.0f tint:blurTint blurStrength:2.2f];
+        float edgeX = fromRight ? dr.x : (dr.x + dr.z - 1.0f);
+        [_gfx drawRoundedRect:simd_make_float4(edgeX, 0.0f, 1.0f, vpH)
+                         fill:_theme.border border:simd_make_float4(0)
+                       radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
+    } else {
+        [_gfx drawRoundedRect:dr fill:_theme.surface border:_theme.border
+                       radius:0.0f borderWidth:[self borderW:1.5f] clip:mf_no_clip() overlay:YES];
+    }
     return dx;
 }
 
@@ -2503,8 +2614,25 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         *open = NO;
         _mouseJustPressed = NO;
     }
-    [_gfx drawElevatedCard:mr fill:_theme.surface_elevated border:_theme.border
-                    radius:14.0f elevation:16.0f dark:_theme.dark clip:mf_no_clip() overlay:YES];
+    if (!_highContrast) {
+        MfRectStyle sh = {
+            .fill = simd_make_float4(0.01f, 0.02f, 0.06f, (_theme.dark ? 0.56f : 0.24f) * a),
+            .secondary = simd_make_float4(0), .border = simd_make_float4(0),
+            .radius = 14.0f, .border_width = 0.0f, .softness = 1.0f,
+            .mode = MF_MAT_SHADOW, .extra = simd_make_float4(18.0f, 0, 0, 0)
+        };
+        [_gfx drawRect:simd_make_float4(mr.x, mr.y + 6.0f, mr.z, mr.w) style:sh clip:mf_no_clip() overlay:YES];
+        simd_float4 blurTint = _theme.dark ? mf_rgba(0x0E172A, 0.66f) : mf_rgba(0xFFFFFF, 0.74f);
+        [_gfx drawBackdropBlurRect:mr radius:14.0f tint:blurTint blurStrength:2.0f];
+        if (!_theme.dark) {
+            [_gfx drawRoundedRect:mr fill:simd_make_float4(0)
+                           border:simd_make_float4(0.06f, 0.09f, 0.16f, 0.14f * a)
+                           radius:14.0f borderWidth:1.0f clip:mf_no_clip() overlay:YES];
+        }
+    } else {
+        [_gfx drawElevatedCard:mr fill:_theme.surface border:_theme.accent
+                        radius:14.0f elevation:16.0f dark:_theme.dark clip:mf_no_clip() overlay:YES];
+    }
     if (title && *title) {
         [_gfx drawText:title x:(mr.x + 20.0f) y:(mr.y + 24.0f) align:MF_ALIGN_LEFT
                   font:MF_FONT_SANS size:15.0f bold:YES color:_theme.text_primary alpha:a
@@ -2516,6 +2644,1125 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 
 - (void)endModal {
     [self popOverlayMode];
+}
+
+/* =========================================================================
+ * 16. Declarative 2-Pass Zero-Alloc Flexbox Integration (MfFlexTree)
+ * ========================================================================= */
+- (void)flexReset {
+    mf_flex_reset(&_flexTree);
+    mf_flex_set_backing_scale(&_flexTree, _gfx ? _gfx.backingScale : 2.0f);
+}
+
+- (uint32_t)flexAddNode:(const MfFlexStyle *)style parent:(uint32_t)parentId {
+    return mf_flex_add_node(&_flexTree, parentId, style);
+}
+
+- (void)flexSolveRoot:(uint32_t)rootId width:(float)width height:(float)height {
+    float scale = _gfx ? _gfx.backingScale : 2.0f;
+    mf_flex_solve_ex(&_flexTree, rootId, 0.0f, 0.0f, width, height, scale);
+}
+
+- (void)flexSolveRoot:(uint32_t)rootId origin:(simd_float2)origin width:(float)width height:(float)height {
+    float scale = _gfx ? _gfx.backingScale : 2.0f;
+    mf_flex_solve_ex(&_flexTree, rootId, origin.x, origin.y, width, height, scale);
+}
+
+- (simd_float4)flexRectForNode:(uint32_t)nodeId {
+    MfRect r = mf_flex_get_rect(&_flexTree, nodeId);
+    return simd_make_float4(r.x, r.y, r.w, r.h);
+}
+
+/* =========================================================================
+ * 17. Context-Scoped Chord Keymap Helper & Pending Chord Indicator Pill
+ * ========================================================================= */
+static MfKeyStroke mf_ui_keystroke_from_event(NSEvent *event) {
+    MfKeyStroke ks = { .keycode = MF_KEY_NONE, .modifiers = MF_MOD_NONE };
+    if (!event) return ks;
+
+    NSEventModifierFlags mods = event.modifierFlags;
+    if (mods & NSEventModifierFlagShift)   ks.modifiers |= MF_MOD_SHIFT;
+    if (mods & NSEventModifierFlagControl) ks.modifiers |= MF_MOD_CTRL;
+    if (mods & NSEventModifierFlagOption)  ks.modifiers |= MF_MOD_ALT;
+    if (mods & NSEventModifierFlagCommand) ks.modifiers |= MF_MOD_CMD;
+
+    uint16_t kc = event.keyCode;
+    switch (kc) {
+        case 36:  case 76: ks.keycode = MF_KEY_ENTER;     return ks;
+        case 53:           ks.keycode = MF_KEY_ESCAPE;    return ks;
+        case 48:           ks.keycode = MF_KEY_TAB;       return ks;
+        case 51:           ks.keycode = MF_KEY_BACKSPACE; return ks;
+        case 117:          ks.keycode = MF_KEY_DELETE;    return ks;
+        case 49:           ks.keycode = MF_KEY_SPACE;     return ks;
+        case 126:          ks.keycode = MF_KEY_UP;        return ks;
+        case 125:          ks.keycode = MF_KEY_DOWN;      return ks;
+        case 123:          ks.keycode = MF_KEY_LEFT;      return ks;
+        case 124:          ks.keycode = MF_KEY_RIGHT;     return ks;
+        case 115:          ks.keycode = MF_KEY_HOME;      return ks;
+        case 119:          ks.keycode = MF_KEY_END;       return ks;
+        case 116:          ks.keycode = MF_KEY_PAGE_UP;   return ks;
+        case 121:          ks.keycode = MF_KEY_PAGE_DOWN; return ks;
+        case 122:          ks.keycode = MF_KEY_F1;        return ks;
+        case 120:          ks.keycode = MF_KEY_F2;        return ks;
+        case 99:           ks.keycode = MF_KEY_F3;        return ks;
+        case 118:          ks.keycode = MF_KEY_F4;        return ks;
+        case 96:           ks.keycode = MF_KEY_F5;        return ks;
+        case 97:           ks.keycode = MF_KEY_F6;        return ks;
+        case 98:           ks.keycode = MF_KEY_F7;        return ks;
+        case 100:          ks.keycode = MF_KEY_F8;        return ks;
+        case 101:          ks.keycode = MF_KEY_F9;        return ks;
+        case 109:          ks.keycode = MF_KEY_F10;       return ks;
+        case 103:          ks.keycode = MF_KEY_F11;       return ks;
+        case 111:          ks.keycode = MF_KEY_F12;       return ks;
+        default: break;
+    }
+
+    NSString *chars = event.charactersIgnoringModifiers;
+    if (chars.length > 0) {
+        unichar ch = [chars characterAtIndex:0];
+        if (ch >= 'a' && ch <= 'z') ch = (unichar)(ch - 'a' + 'A');
+        if (ch >= 0x20 && ch <= 0x7E) {
+            ks.keycode = (uint16_t)ch;
+        }
+    }
+    return ks;
+}
+
+- (MfKeymapMatch)dispatchKeymap:(MfKeymap *)keymap
+                        context:(const char *)context
+                      outAction:(uint32_t *)outAction {
+    if (outAction) *outAction = 0;
+    if (!keymap || !_lastKeyEvent) return MF_KEYMAP_NO_MATCH;
+
+    MfKeyStroke stroke = mf_ui_keystroke_from_event(_lastKeyEvent);
+    if (stroke.keycode == MF_KEY_NONE) return MF_KEYMAP_NO_MATCH;
+
+    uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
+    uint32_t action = 0;
+    MfKeymapMatch res = mf_keymap_dispatch(keymap, context ? context : "global", stroke, nowMs, &action);
+    if (res == MF_KEYMAP_MATCHED) {
+        if (outAction) *outAction = action;
+        _lastKeyEvent = nil;
+        _needsAnim = YES;
+    } else if (res == MF_KEYMAP_PENDING_CHORD) {
+        _lastKeyEvent = nil;
+        _needsAnim = YES;
+    }
+    return res;
+}
+
+- (void)chordIndicator:(const MfKeymap *)keymap {
+    if (!keymap || !_gfx) return;
+    float cx = _gfx.viewportWidth * 0.5f;
+    float by = _gfx.viewportHeight - 46.0f;
+    [self chordIndicator:keymap at:simd_make_float2(cx, by)];
+}
+
+- (void)chordIndicator:(const MfKeymap *)keymap at:(simd_float2)origin {
+    if (!keymap || !_gfx) return;
+    uint64_t nowMs = (uint64_t)(CACurrentMediaTime() * 1000.0);
+    if (!mf_keymap_is_pending(keymap, nowMs)) return;
+
+    _needsAnim = YES;
+
+    char strokeBuf[32];
+    size_t slen = mf_keymap_format_stroke(keymap->pending_stroke, strokeBuf, sizeof(strokeBuf));
+    if (slen == 0) snprintf(strokeBuf, sizeof(strokeBuf), "…");
+
+    char badgeText[48];
+    snprintf(badgeText, sizeof(badgeText), "%s …", strokeBuf);
+    const char *hintText = "chord pending";
+
+    float badgeW = [_gfx measureTextWidth:badgeText font:MF_FONT_MONO size:[self scaledFont:12.0f] bold:YES] + 16.0f;
+    float hintW  = [_gfx measureTextWidth:hintText  font:MF_FONT_SANS size:[self scaledFont:11.0f] bold:NO];
+    float pillW  = badgeW + hintW + 34.0f;
+    float pillH  = 32.0f;
+    float px     = fmaxf(12.0f, fminf(_gfx.viewportWidth - pillW - 12.0f, origin.x - pillW * 0.5f));
+    float py     = fmaxf(12.0f, fminf(_gfx.viewportHeight - pillH - 12.0f, origin.y));
+    simd_float4 pr = simd_make_float4(px, py, pillW, pillH);
+
+    /* Soft shadow + Dual-Kawase backdrop blur pill */
+    MfRectStyle sh = {
+        .fill = simd_make_float4(0.01f, 0.02f, 0.06f, _theme.dark ? 0.48f : 0.20f),
+        .secondary = simd_make_float4(0), .border = simd_make_float4(0),
+        .radius = pillH * 0.5f, .border_width = 0.0f, .softness = 1.0f,
+        .mode = MF_MAT_SHADOW, .extra = simd_make_float4(10.0f, 0, 0, 0)
+    };
+    [_gfx drawRect:simd_make_float4(px, py + 3.0f, pillW, pillH) style:sh clip:mf_no_clip() overlay:YES];
+
+    if (!_highContrast) {
+        simd_float4 tint = _theme.dark ? mf_rgba(0x0B1222, 0.68f) : mf_rgba(0xFFFFFF, 0.78f);
+        [_gfx drawBackdropBlurRect:pr radius:(pillH * 0.5f) tint:tint blurStrength:1.8f];
+        [_gfx drawRoundedRect:pr fill:simd_make_float4(0)
+                       border:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.55f)
+                       radius:(pillH * 0.5f) borderWidth:1.0f clip:mf_no_clip() overlay:YES];
+    } else {
+        [_gfx drawRoundedRect:pr fill:_theme.surface border:_theme.accent
+                       radius:(pillH * 0.5f) borderWidth:[self borderW:1.5f] clip:mf_no_clip() overlay:YES];
+    }
+
+    /* Key badge chip inside pill */
+    simd_float4 chipR = simd_make_float4(px + 6.0f, py + 5.0f, badgeW, pillH - 10.0f);
+    [_gfx drawRoundedRect:chipR
+                     fill:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, _theme.dark ? 0.26f : 0.16f)
+                   border:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.55f)
+                   radius:((pillH - 10.0f) * 0.5f) borderWidth:0.8f clip:mf_no_clip() overlay:YES];
+    [_gfx drawText:badgeText x:(chipR.x + chipR.z * 0.5f) y:(chipR.y + chipR.w * 0.5f)
+             align:MF_ALIGN_CENTER font:MF_FONT_MONO size:[self scaledFont:12.0f] bold:YES
+             color:_theme.accent alpha:1.0f clip:mf_no_clip() overlay:YES];
+    [_gfx drawText:hintText x:(chipR.x + chipR.z + 9.0f) y:(py + pillH * 0.5f)
+             align:MF_ALIGN_LEFT font:MF_FONT_SANS size:[self scaledFont:11.0f] bold:NO
+             color:_theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
+
+    /* Timeout countdown hairline along bottom edge */
+    uint64_t timeout = keymap->chord_timeout_ms > 0 ? keymap->chord_timeout_ms : MF_KEYMAP_DEFAULT_TIMEOUT_MS;
+    uint64_t elapsed = (nowMs >= keymap->pending_since_ms) ? (nowMs - keymap->pending_since_ms) : 0;
+    float rem = mf_ui_clamp01(1.0f - (float)elapsed / (float)timeout);
+    float barW = (pillW - 28.0f) * rem;
+    if (barW > 2.0f) {
+        [_gfx drawRoundedRect:simd_make_float4(px + 14.0f, py + pillH - 3.0f, barW, 2.0f)
+                         fill:_theme.accent border:simd_make_float4(0)
+                       radius:1.0f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
+    }
+}
+
+/* =========================================================================
+ * 18. Native 120Hz GPU Code Editor Widget (MfTextBuffer + Syntax + Squiggles)
+ * ========================================================================= */
+static simd_float4 mf_code_token_color(MfTokenKind kind, BOOL dark, BOOL highContrast, BOOL *outBold) {
+    if (outBold) *outBold = NO;
+    if (dark) {
+        switch (kind) {
+            case MF_TOK_KEYWORD:     if (outBold) *outBold = YES; return mf_rgba(0xC084FC, 1.0f);
+            case MF_TOK_TYPE:        return mf_rgba(0x38BDF8, 1.0f);
+            case MF_TOK_STRING:      return mf_rgba(0x4ADE80, 1.0f);
+            case MF_TOK_NUMBER:      return mf_rgba(0xFB923C, 1.0f);
+            case MF_TOK_COMMENT:     return mf_rgba(highContrast ? 0x94A3B8 : 0x64748B, 1.0f);
+            case MF_TOK_PREPROC:     return mf_rgba(0xF472B6, 1.0f);
+            case MF_TOK_FUNCTION:    return mf_rgba(0x60A5FA, 1.0f);
+            case MF_TOK_OPERATOR:    return mf_rgba(0x94A3B8, 1.0f);
+            case MF_TOK_PUNCTUATION: return mf_rgba(0x94A3B8, 1.0f);
+            case MF_TOK_HEADING:     if (outBold) *outBold = YES; return mf_rgba(0x38BDF8, 1.0f);
+            case MF_TOK_EMPHASIS:    if (outBold) *outBold = YES; return mf_rgba(0xFBBF24, 1.0f);
+            case MF_TOK_PLAIN:
+            default:                 return mf_rgba(0xE2E8F0, 1.0f);
+        }
+    } else {
+        switch (kind) {
+            case MF_TOK_KEYWORD:     if (outBold) *outBold = YES; return mf_rgba(0x7C3AED, 1.0f);
+            case MF_TOK_TYPE:        return mf_rgba(0x0284C7, 1.0f);
+            case MF_TOK_STRING:      return mf_rgba(0x15803D, 1.0f);
+            case MF_TOK_NUMBER:      return mf_rgba(0xC2410C, 1.0f);
+            case MF_TOK_COMMENT:     return mf_rgba(highContrast ? 0x475569 : 0x64748B, 1.0f);
+            case MF_TOK_PREPROC:     return mf_rgba(0xBE185D, 1.0f);
+            case MF_TOK_FUNCTION:    return mf_rgba(0x1D4ED8, 1.0f);
+            case MF_TOK_OPERATOR:    return mf_rgba(0x475569, 1.0f);
+            case MF_TOK_PUNCTUATION: return mf_rgba(0x64748B, 1.0f);
+            case MF_TOK_HEADING:     if (outBold) *outBold = YES; return mf_rgba(0x0369A1, 1.0f);
+            case MF_TOK_EMPHASIS:    if (outBold) *outBold = YES; return mf_rgba(0xB45309, 1.0f);
+            case MF_TOK_PLAIN:
+            default:                 return mf_rgba(0x1E293B, 1.0f);
+        }
+    }
+}
+
+static float mf_code_byte_to_x(MFMetalContext *gfx,
+                               const char *line,
+                               size_t lineLen,
+                               size_t targetByte,
+                               float fontSize,
+                               float charW,
+                               uint8_t tabSize,
+                               uint32_t *outVisualCol) {
+    if (targetByte > lineLen) targetByte = lineLen;
+    uint32_t vcol = 0;
+    float x = 0.0f;
+    size_t i = 0;
+    while (i < targetByte) {
+        unsigned char c = (unsigned char)line[i];
+        if (c == '\t') {
+            uint32_t step = (uint32_t)tabSize - (vcol % (uint32_t)tabSize);
+            vcol += step;
+            x += (float)step * charW;
+            i++;
+        } else if (c == '\r') {
+            i++;
+        } else if (c >= 0x20u && c < 0x80u) {
+            vcol++;
+            x += charW;
+            i++;
+        } else if (c < 0x20u) {
+            vcol++;
+            x += charW;
+            i++;
+        } else {
+            size_t next = mf_utf8_next_cluster(line, lineLen, i);
+            if (next <= i) next = i + 1;
+            if (next > targetByte) next = targetByte;
+            size_t clen = next - i;
+            if (gfx && clen < 64) {
+                char tmp[64];
+                memcpy(tmp, line + i, clen);
+                tmp[clen] = '\0';
+                x += [gfx measureTextWidth:tmp font:MF_FONT_MONO size:fontSize bold:NO];
+            } else {
+                x += charW;
+            }
+            vcol++;
+            i = next;
+        }
+    }
+    if (outVisualCol) *outVisualCol = vcol;
+    return x;
+}
+
+static float mf_code_col_to_x(MFMetalContext *gfx,
+                              const char *line,
+                              size_t lineLen,
+                              uint32_t targetCol,
+                              float fontSize,
+                              float charW,
+                              uint8_t tabSize) {
+    uint32_t col = 0;
+    size_t i = 0;
+    while (i < lineLen && col < targetCol) {
+        unsigned char c = (unsigned char)line[i];
+        if (c < 0x80u) {
+            i++;
+        } else {
+            size_t next = mf_utf8_next_cluster(line, lineLen, i);
+            i = (next > i) ? next : (i + 1);
+        }
+        col++;
+    }
+    float x = mf_code_byte_to_x(gfx, line, lineLen, i, fontSize, charW, tabSize, NULL);
+    if (col < targetCol) {
+        x += (float)(targetCol - col) * charW;
+    }
+    return x;
+}
+
+static size_t mf_code_x_to_byte(MFMetalContext *gfx,
+                                const char *line,
+                                size_t lineLen,
+                                float relX,
+                                float fontSize,
+                                float charW,
+                                uint8_t tabSize) {
+    if (relX <= 0.0f || lineLen == 0) return 0;
+    uint32_t vcol = 0;
+    float x = 0.0f;
+    size_t i = 0;
+    while (i < lineLen) {
+        unsigned char c = (unsigned char)line[i];
+        size_t next = i + 1;
+        float adv = charW;
+        if (c == '\t') {
+            uint32_t step = (uint32_t)tabSize - (vcol % (uint32_t)tabSize);
+            adv = (float)step * charW;
+            vcol += step;
+        } else if (c == '\r') {
+            adv = 0.0f;
+        } else if (c >= 0x80u) {
+            next = mf_utf8_next_cluster(line, lineLen, i);
+            if (next <= i) next = i + 1;
+            size_t clen = next - i;
+            if (gfx && clen < 64) {
+                char tmp[64];
+                memcpy(tmp, line + i, clen);
+                tmp[clen] = '\0';
+                adv = [gfx measureTextWidth:tmp font:MF_FONT_MONO size:fontSize bold:NO];
+            }
+            vcol++;
+        } else {
+            vcol++;
+        }
+        if (relX < x + adv * 0.5f) {
+            return i;
+        }
+        x += adv;
+        i = next;
+    }
+    return lineLen;
+}
+
+static uint32_t mf_code_line_cluster_count(const char *line, size_t lineLen) {
+    uint32_t count = 0;
+    size_t i = 0;
+    while (i < lineLen) {
+        unsigned char c = (unsigned char)line[i];
+        if (c < 0x80u) {
+            i++;
+        } else {
+            size_t next = mf_utf8_next_cluster(line, lineLen, i);
+            i = (next > i) ? next : (i + 1);
+        }
+        count++;
+    }
+    return count;
+}
+
+static void mf_code_draw_token_span(MFMetalContext *gfx,
+                                    const char *tokPtr,
+                                    size_t tokLen,
+                                    float startX,
+                                    float rowMidY,
+                                    float fontSize,
+                                    float charW,
+                                    uint8_t tabSize,
+                                    uint32_t startVCol,
+                                    BOOL bold,
+                                    simd_float4 color,
+                                    simd_float4 clip,
+                                    BOOL overlay) {
+    if (!gfx || !tokPtr || tokLen == 0) return;
+
+    char chunk[512];
+    size_t outN = 0;
+    float penX = startX;
+    uint32_t vcol = startVCol;
+    float chunkStartX = startX;
+
+    for (size_t i = 0; i < tokLen; ) {
+        unsigned char c = (unsigned char)tokPtr[i];
+        if (c == '\r') {
+            i++;
+            continue;
+        }
+        if (c == '\t') {
+            uint32_t step = (uint32_t)tabSize - (vcol % (uint32_t)tabSize);
+            if (outN + step >= sizeof(chunk) - 1) {
+                chunk[outN] = '\0';
+                [gfx drawText:chunk x:chunkStartX y:rowMidY align:MF_ALIGN_LEFT
+                         font:MF_FONT_MONO size:fontSize bold:bold color:color
+                        alpha:1.0f clip:clip overlay:overlay];
+                outN = 0;
+                chunkStartX = penX;
+            }
+            for (uint32_t s = 0; s < step && outN < sizeof(chunk) - 1; s++) {
+                chunk[outN++] = ' ';
+            }
+            vcol += step;
+            penX += (float)step * charW;
+            i++;
+        } else if (c < 0x20u || c == 0x7Fu) {
+            if (outN + 1 >= sizeof(chunk) - 1) {
+                chunk[outN] = '\0';
+                [gfx drawText:chunk x:chunkStartX y:rowMidY align:MF_ALIGN_LEFT
+                         font:MF_FONT_MONO size:fontSize bold:bold color:color
+                        alpha:1.0f clip:clip overlay:overlay];
+                outN = 0;
+                chunkStartX = penX;
+            }
+            chunk[outN++] = ' ';
+            vcol++;
+            penX += charW;
+            i++;
+        } else if (c < 0x80u) {
+            if (outN + 1 >= sizeof(chunk) - 1) {
+                chunk[outN] = '\0';
+                [gfx drawText:chunk x:chunkStartX y:rowMidY align:MF_ALIGN_LEFT
+                         font:MF_FONT_MONO size:fontSize bold:bold color:color
+                        alpha:1.0f clip:clip overlay:overlay];
+                outN = 0;
+                chunkStartX = penX;
+            }
+            chunk[outN++] = (char)c;
+            vcol++;
+            penX += charW;
+            i++;
+        } else {
+            size_t next = mf_utf8_next_cluster(tokPtr, tokLen, i);
+            if (next <= i) next = i + 1;
+            size_t clen = next - i;
+            if (outN + clen >= sizeof(chunk) - 1) {
+                chunk[outN] = '\0';
+                [gfx drawText:chunk x:chunkStartX y:rowMidY align:MF_ALIGN_LEFT
+                         font:MF_FONT_MONO size:fontSize bold:bold color:color
+                        alpha:1.0f clip:clip overlay:overlay];
+                outN = 0;
+                chunkStartX = penX;
+            }
+            if (clen < sizeof(chunk) - 1) {
+                memcpy(chunk + outN, tokPtr + i, clen);
+                outN += clen;
+                char tmp[64];
+                if (clen < sizeof(tmp)) {
+                    memcpy(tmp, tokPtr + i, clen);
+                    tmp[clen] = '\0';
+                    penX += [gfx measureTextWidth:tmp font:MF_FONT_MONO size:fontSize bold:bold];
+                } else {
+                    penX += charW;
+                }
+            }
+            vcol++;
+            i = next;
+        }
+    }
+
+    if (outN > 0) {
+        chunk[outN] = '\0';
+        [gfx drawText:chunk x:chunkStartX y:rowMidY align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:fontSize bold:bold color:color
+                alpha:1.0f clip:clip overlay:overlay];
+    }
+}
+
+- (MfCodeEditorSlot *)_codeEditorSlotForHash:(uint64_t)h {
+    int empty = -1;
+    int oldestIdx = 0;
+    uint32_t oldestFrame = UINT32_MAX;
+    for (int i = 0; i < MF_UI_MAX_CODE_EDITORS; i++) {
+        if (_codePool[i].used && _codePool[i].id == h) {
+            _codePool[i].last_frame = _uiFrameCounter;
+            return &_codePool[i];
+        }
+        if (!_codePool[i].used && empty < 0) empty = i;
+        if (_codePool[i].used && _codePool[i].last_frame < oldestFrame) {
+            oldestFrame = _codePool[i].last_frame;
+            oldestIdx = i;
+        }
+    }
+    int slot = empty >= 0 ? empty : oldestIdx;
+    memset(&_codePool[slot], 0, sizeof(_codePool[slot]));
+    _codePool[slot].id = h;
+    _codePool[slot].last_frame = _uiFrameCounter;
+    _codePool[slot].used = true;
+    return &_codePool[slot];
+}
+
+- (MfCodeEditorResult)_codeEditorImpl:(const char *)wid
+                                 rect:(simd_float4)r
+                               buffer:(MfTextBuffer *)buffer
+                               config:(MfCodeEditorConfig)cfg
+                               scroll:(MfScrollView *)scroll
+                              focused:(BOOL *)focusedPtr {
+    MfCodeEditorResult res;
+    memset(&res, 0, sizeof(res));
+    res.hovered_diag_idx = -1;
+    if (!buffer || r.z < 40.0f || r.w < 32.0f) return res;
+
+    const char *safeWid = wid ? wid : "code_editor";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0xC0DEED17ULL);
+    MfCodeEditorSlot *ed = [self _codeEditorSlotForHash:h];
+
+    float fontSize = [self scaledFont:(cfg.font_size > 1.0f ? cfg.font_size : 13.0f)];
+    float lineH = (cfg.line_height > 1.0f) ? [self scaledFont:cfg.line_height] : ceilf(fontSize * 1.55f);
+    if (lineH < fontSize + 4.0f) lineH = ceilf(fontSize + 4.0f);
+    float cornerRad = (cfg.corner_radius > 0.0f) ? cfg.corner_radius : 10.0f;
+    uint8_t tabSize = cfg.tab_size;
+    if (tabSize == 0) tabSize = 4;
+    if (tabSize < 2) tabSize = 2;
+    if (tabSize > 8) tabSize = 8;
+
+    float charW = [_gfx measureTextWidth:"M" font:MF_FONT_MONO size:fontSize bold:NO];
+    if (charW < 4.0f) charW = fontSize * 0.6f;
+
+    /* Programmatic focus request if caller passed *focused == YES and nothing else is focused */
+    if (focusedPtr && *focusedPtr && _focusedInputId == 0 && !_mouseJustPressed) {
+        _focusedInputId = h;
+        _focusedCodeEditorId = h;
+    }
+
+    uint32_t lineCount = mf_textbuf_line_count(buffer);
+    if (lineCount == 0) lineCount = 1;
+
+    uint32_t digits = 3;
+    for (uint32_t tmp = lineCount; tmp >= 1000u; tmp /= 10u) digits++;
+    float gutterW = cfg.show_gutter ? floorf(16.0f + (float)digits * charW + 14.0f) : 0.0f;
+    float textPadX = 12.0f;
+    float textPadY = 8.0f;
+
+    simd_float4 innerRect = simd_make_float4(r.x + 1.0f, r.y + 1.0f, fmaxf(1.0f, r.z - 2.0f), fmaxf(1.0f, r.w - 2.0f));
+    float innerRad = fmaxf(0.0f, cornerRad - 1.0f);
+    simd_float4 codeRect = simd_make_float4(innerRect.x + gutterW, innerRect.y,
+                                            fmaxf(1.0f, innerRect.z - gutterW), innerRect.w);
+    float codeOriginX = codeRect.x + textPadX;
+
+    BOOL hovOuter = [self hitTestRect:r];
+    BOOL hovCode  = [self hitTestRect:codeRect];
+    res.hovered = hovOuter ? true : false;
+    if (hovCode) {
+        _anyHover = YES;
+        if (_desiredCursor == MF_CURSOR_ARROW) _desiredCursor = MF_CURSOR_IBEAM;
+    }
+
+    /* Handle focus activation & blur */
+    if (_mouseJustPressed && (!_overlayActivePrev || _overlayMode)) {
+        if (hovOuter) {
+            _focusedInputId = h;
+            _focusedCodeEditorId = h;
+            ed->blink_t = 0.0f;
+        } else if (_focusedInputId == h) {
+            _focusedInputId = 0;
+            if (_focusedCodeEditorId == h) _focusedCodeEditorId = 0;
+        }
+    }
+    if (mf_a11y_consume_activation(&_a11y, h)) {
+        _focusedInputId = h;
+        _focusedCodeEditorId = h;
+        ed->blink_t = 0.0f;
+    }
+    BOOL isFocused = (_focusedInputId == h);
+    if (isFocused) _focusedCodeEditorId = h;
+
+    /* Prepare ScrollArea bounds (O(1) height + high-water visible width) */
+    float totalH = (float)lineCount * lineH + textPadY * 2.0f;
+    float estContentW = fmaxf(innerRect.z, gutterW + textPadX * 2.0f + ed->max_seen_line_w + 48.0f);
+
+    /* Outer card shell + focus border */
+    simd_float4 editorBg = _theme.dark ? mf_rgba(0x0B1120, 1.0f) : mf_rgba(0xFAFBFD, 1.0f);
+    simd_float4 gutterBg = _theme.dark ? mf_rgba(0x080D19, 1.0f) : mf_rgba(0xF1F5F9, 1.0f);
+    simd_float4 cardBord = isFocused ? _theme.accent : (hovOuter ? _theme.text_muted : _theme.border);
+    [_gfx drawRoundedRect:r fill:editorBg border:cardBord
+                   radius:cornerRad borderWidth:[self borderW:(isFocused ? 1.5f : 1.0f)]
+                     clip:mf_no_clip() overlay:_overlayMode];
+
+    char scrollWid[96];
+    snprintf(scrollWid, sizeof(scrollWid), "%s#scroll", safeWid);
+    MfScrollAreaInfo sa = [self beginScrollArea:scrollWid
+                                           rect:innerRect
+                                   cornerRadius:innerRad
+                                    contentSize:simd_make_float2(estContentW, totalH)
+                                          state:scroll];
+
+    /* Pointer click-to-place cursor, shift-click & drag-to-select */
+    BOOL clickInCode = hovCode && _mouseJustPressed && !sa.is_scrolling;
+    if (clickInCode) {
+        BOOL shiftHeld = (([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0);
+        float docY = (float)_mouse.y - (innerRect.y + textPadY) + sa.scroll_y;
+        int32_t clickLine = (int32_t)floorf(docY / lineH);
+        if (clickLine < 0) clickLine = 0;
+        if ((uint32_t)clickLine >= lineCount) clickLine = (int32_t)(lineCount - 1u);
+
+        size_t lStart = 0, lLen = 0;
+        if (mf_textbuf_line_range(buffer, (uint32_t)clickLine, &lStart, &lLen)) {
+            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)clickLine, _codeLineBuf, sizeof(_codeLineBuf));
+            float relX = (float)_mouse.x - codeOriginX + sa.scroll_x;
+            size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
+            mf_textbuf_set_cursor(buffer, lStart + relByte, shiftHeld ? true : false);
+            mf_textbuf_break_undo_group(buffer);
+            _activeDragId = h;
+            ed->blink_t = 0.0f;
+            _needsAnim = YES;
+        }
+    } else if (_activeDragId == h && _mouseDown) {
+        float docY = (float)_mouse.y - (innerRect.y + textPadY) + sa.scroll_y;
+        int32_t dragLine = (int32_t)floorf(docY / lineH);
+        if (dragLine < 0) dragLine = 0;
+        if ((uint32_t)dragLine >= lineCount) dragLine = (int32_t)(lineCount - 1u);
+
+        size_t lStart = 0, lLen = 0;
+        if (mf_textbuf_line_range(buffer, (uint32_t)dragLine, &lStart, &lLen)) {
+            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, _codeLineBuf, sizeof(_codeLineBuf));
+            float relX = (float)_mouse.x - codeOriginX + sa.scroll_x;
+            size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
+            mf_textbuf_set_cursor(buffer, lStart + relByte, true);
+            ed->blink_t = 0.0f;
+            _needsAnim = YES;
+        }
+    }
+
+    /* Full keyboard editing & navigation when focused */
+    BOOL changed = NO;
+    BOOL cursorMovedByKey = NO;
+    if (isFocused && _lastKeyEvent) {
+        uint16_t kc = _lastKeyEvent.keyCode;
+        NSEventModifierFlags mods = _lastKeyEvent.modifierFlags;
+        BOOL cmd   = ((mods & NSEventModifierFlagCommand) != 0);
+        BOOL shift = ((mods & NSEventModifierFlagShift)   != 0);
+        BOOL opt   = ((mods & NSEventModifierFlagOption)  != 0);
+        BOOL ctrl  = ((mods & NSEventModifierFlagControl) != 0);
+        NSString *charsIgnore = [_lastKeyEvent.charactersIgnoringModifiers lowercaseString];
+        BOOL handled = YES;
+
+        if (cmd && [charsIgnore isEqualToString:@"a"]) {
+            mf_textbuf_navigate(buffer, MF_NAV_SELECT_ALL, false);
+        } else if (cmd && [charsIgnore isEqualToString:@"c"]) {
+            if (mf_textbuf_has_selection(buffer)) {
+                size_t clen = mf_textbuf_copy_selection(buffer, _codeClipBuf, sizeof(_codeClipBuf));
+                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+            } else {
+                MfTextBufferState stCur = mf_textbuf_state(buffer);
+                size_t clen = mf_textbuf_copy_line(buffer, stCur.cursor_line, _codeClipBuf, sizeof(_codeClipBuf));
+                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+            }
+        } else if (cmd && [charsIgnore isEqualToString:@"x"]) {
+            if (!cfg.read_only && mf_textbuf_has_selection(buffer)) {
+                size_t clen = mf_textbuf_copy_selection(buffer, _codeClipBuf, sizeof(_codeClipBuf));
+                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+                if (mf_textbuf_delete_selection(buffer)) {
+                    changed = YES;
+                    cursorMovedByKey = YES;
+                }
+            }
+        } else if (cmd && [charsIgnore isEqualToString:@"v"]) {
+            if (!cfg.read_only) {
+                size_t clen = mf_clipboard_get(_codeClipBuf, sizeof(_codeClipBuf));
+                if (clen > 0) {
+                    mf_textbuf_break_undo_group(buffer);
+                    if (mf_textbuf_insert(buffer, _codeClipBuf, clen)) {
+                        changed = YES;
+                        cursorMovedByKey = YES;
+                    }
+                    mf_textbuf_break_undo_group(buffer);
+                }
+            }
+        } else if (cmd && [charsIgnore isEqualToString:@"z"]) {
+            if (!cfg.read_only) {
+                bool ok = shift ? mf_textbuf_redo(buffer) : mf_textbuf_undo(buffer);
+                if (ok) {
+                    changed = YES;
+                    cursorMovedByKey = YES;
+                }
+            }
+        } else if (kc == 123) { /* Left */
+            MfNavAction act = cmd ? MF_NAV_LINE_START : (opt ? MF_NAV_WORD_LEFT : MF_NAV_LEFT);
+            mf_textbuf_navigate(buffer, act, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 124) { /* Right */
+            MfNavAction act = cmd ? MF_NAV_LINE_END : (opt ? MF_NAV_WORD_RIGHT : MF_NAV_RIGHT);
+            mf_textbuf_navigate(buffer, act, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 126) { /* Up */
+            mf_textbuf_navigate(buffer, cmd ? MF_NAV_DOC_START : MF_NAV_UP, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 125) { /* Down */
+            mf_textbuf_navigate(buffer, cmd ? MF_NAV_DOC_END : MF_NAV_DOWN, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 115) { /* Home */
+            mf_textbuf_navigate(buffer, cmd ? MF_NAV_DOC_START : MF_NAV_LINE_START, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 119) { /* End */
+            mf_textbuf_navigate(buffer, cmd ? MF_NAV_DOC_END : MF_NAV_LINE_END, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 116 || kc == 121) { /* PageUp / PageDown */
+            uint32_t pageLines = (uint32_t)fmaxf(1.0f, floorf(innerRect.w / lineH) - 1.0f);
+            MfTextBufferState stCur = mf_textbuf_state(buffer);
+            uint32_t newLine = (kc == 116)
+                ? (stCur.cursor_line > pageLines ? (stCur.cursor_line - pageLines) : 0u)
+                : (stCur.cursor_line + pageLines < stCur.line_count ? (stCur.cursor_line + pageLines) : (stCur.line_count > 0 ? stCur.line_count - 1u : 0u));
+            size_t newByte = mf_textbuf_line_col_to_byte(buffer, newLine, stCur.preferred_col);
+            mf_textbuf_set_cursor(buffer, newByte, shift ? true : false);
+            cursorMovedByKey = YES;
+        } else if (kc == 51) { /* Backspace */
+            if (!cfg.read_only && mf_textbuf_backspace(buffer)) {
+                changed = YES;
+                cursorMovedByKey = YES;
+                if (_soundEnabled) mf_audio_play(MF_SFX_LINEAR, 0.92f, 0.0f);
+            }
+        } else if (kc == 117) { /* Forward Delete */
+            if (!cfg.read_only && mf_textbuf_delete_forward(buffer)) {
+                changed = YES;
+                cursorMovedByKey = YES;
+            }
+        } else if (kc == 36 || kc == 76) { /* Return / Keypad Enter */
+            if (!cfg.read_only) {
+                char nlBuf[72];
+                size_t nlLen = 0;
+                nlBuf[nlLen++] = '\n';
+                if (cfg.auto_indent) {
+                    MfTextBufferState stCur = mf_textbuf_state(buffer);
+                    size_t copied = mf_textbuf_copy_line(buffer, stCur.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+                    size_t lStart = 0, lLen = 0;
+                    size_t maxScan = copied;
+                    if (mf_textbuf_line_range(buffer, stCur.cursor_line, &lStart, &lLen) && stCur.cursor_byte >= lStart) {
+                        size_t curInLine = stCur.cursor_byte - lStart;
+                        if (curInLine < maxScan) maxScan = curInLine;
+                    }
+                    for (size_t ii = 0; ii < maxScan && nlLen < 64; ii++) {
+                        if (_codeLineBuf[ii] == ' ' || _codeLineBuf[ii] == '\t') {
+                            nlBuf[nlLen++] = _codeLineBuf[ii];
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                mf_textbuf_break_undo_group(buffer);
+                if (mf_textbuf_insert(buffer, nlBuf, nlLen)) {
+                    changed = YES;
+                    cursorMovedByKey = YES;
+                    if (_soundEnabled) mf_audio_play(MF_SFX_TACTILE, 0.96f, 0.0f);
+                }
+                mf_textbuf_break_undo_group(buffer);
+            }
+        } else if (kc == 48) { /* Tab */
+            if (!cfg.read_only && !cmd && !ctrl) {
+                const char spaces[9] = "        ";
+                mf_textbuf_break_undo_group(buffer);
+                if (mf_textbuf_insert(buffer, spaces, (size_t)tabSize)) {
+                    changed = YES;
+                    cursorMovedByKey = YES;
+                }
+                mf_textbuf_break_undo_group(buffer);
+            }
+        } else if (kc == 53) { /* Escape */
+            if (mf_textbuf_has_selection(buffer)) {
+                mf_textbuf_set_cursor(buffer, mf_textbuf_cursor_byte(buffer), false);
+            } else {
+                isFocused = NO;
+                _focusedInputId = 0;
+                if (_focusedCodeEditorId == h) _focusedCodeEditorId = 0;
+            }
+        } else if (!cmd && !ctrl && !cfg.read_only) {
+            NSString *chars = _lastKeyEvent.characters;
+            if (chars.length > 0) {
+                unichar ch0 = [chars characterAtIndex:0];
+                BOOL isFnKey = (ch0 >= 0xF700 && ch0 <= 0xF8FF) || ch0 == 0x7F;
+                if (!isFnKey) {
+                    const char *u8 = [chars UTF8String];
+                    if (u8 && (unsigned char)u8[0] >= 0x20u) {
+                        if (mf_textbuf_insert(buffer, u8, strlen(u8))) {
+                            changed = YES;
+                            cursorMovedByKey = YES;
+                            if (_soundEnabled) mf_audio_play(MF_SFX_TACTILE, 1.0f, 0.0f);
+                        }
+                    } else {
+                        handled = NO;
+                    }
+                } else {
+                    handled = NO;
+                }
+            } else {
+                handled = NO;
+            }
+        } else {
+            handled = NO;
+        }
+
+        if (handled) {
+            ed->blink_t = 0.0f;
+            _lastKeyEvent = nil;
+            _needsAnim = YES;
+        }
+    }
+
+    /* Refresh document state after any edits */
+    MfTextBufferState stBuf = mf_textbuf_state(buffer);
+    lineCount = stBuf.line_count > 0 ? stBuf.line_count : 1u;
+
+    /* Auto-scroll caret into view after keyboard move/edit */
+    if (cursorMovedByKey && scroll) {
+        float caretTopY = textPadY + (float)stBuf.cursor_line * lineH;
+        float caretBotY = caretTopY + lineH;
+        float targetSY = scroll->y;
+        if (caretTopY < scroll->y + 4.0f) {
+            targetSY = fmaxf(0.0f, caretTopY - textPadY);
+        } else if (caretBotY > scroll->y + innerRect.w - 4.0f) {
+            targetSY = fmaxf(0.0f, caretBotY - innerRect.w + textPadY);
+        }
+        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+        size_t curLStart = 0, curLLen = 0;
+        size_t curByteInLine = 0;
+        if (mf_textbuf_line_range(buffer, stBuf.cursor_line, &curLStart, &curLLen) && stBuf.cursor_byte >= curLStart) {
+            curByteInLine = stBuf.cursor_byte - curLStart;
+            if (curByteInLine > curLineLen) curByteInLine = curLineLen;
+        }
+        float caretDocX = mf_code_byte_to_x(_gfx, _codeLineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
+        float targetSX = scroll->x;
+        float visCodeW = fmaxf(20.0f, codeRect.z - textPadX * 2.0f);
+        if (caretDocX < scroll->x + 12.0f) {
+            targetSX = fmaxf(0.0f, caretDocX - 24.0f);
+        } else if (caretDocX > scroll->x + visCodeW - 12.0f) {
+            targetSX = fmaxf(0.0f, caretDocX - visCodeW + 32.0f);
+        }
+        if (fabsf(targetSY - scroll->y) > 0.5f || fabsf(targetSX - scroll->x) > 0.5f) {
+            mf_scroll_view_scroll_to(scroll, targetSX, targetSY, !_reducedMotion);
+            _needsAnim = YES;
+        }
+    }
+
+    /* O(1) visible-line windowing via mf_layout_virtual_range */
+    MfVirtualRange vr = mf_layout_virtual_range(innerRect.w, sa.scroll_y - textPadY, lineH, lineCount, 2u);
+    uint32_t visFirst = vr.first_idx;
+    uint32_t visLast  = vr.last_idx;
+    if (visFirst > lineCount) visFirst = lineCount;
+    if (visLast  > lineCount) visLast  = lineCount;
+
+    /* Query selection, bracket match & diagnostics once per frame */
+    size_t selStartByte = 0, selEndByte = 0;
+    bool hasSel = mf_textbuf_selection_range(buffer, &selStartByte, &selEndByte);
+    uint32_t selStartLine = 0, selStartCol = 0, selEndLine = 0, selEndCol = 0;
+    if (hasSel) {
+        mf_textbuf_byte_to_line_col(buffer, selStartByte, &selStartLine, &selStartCol);
+        mf_textbuf_byte_to_line_col(buffer, selEndByte, &selEndLine, &selEndCol);
+    }
+
+    MfBracketMatch bmatch = mf_textbuf_match_bracket(buffer, stBuf.cursor_byte);
+    uint32_t bOpenLine = 0, bOpenCol = 0, bCloseLine = 0, bCloseCol = 0;
+    if (bmatch.found) {
+        mf_textbuf_byte_to_line_col(buffer, (size_t)bmatch.open_byte, &bOpenLine, &bOpenCol);
+        mf_textbuf_byte_to_line_col(buffer, (size_t)bmatch.close_byte, &bCloseLine, &bCloseCol);
+    }
+
+    uint32_t diagCount = mf_textbuf_get_diagnostics(buffer, _codeDiags, MF_TEXTBUF_MAX_DIAGNOSTICS);
+
+    /* Cross-line block comment / fenced code block pre-scan (bounded O(1) lookback for C/ObjC & Markdown) */
+    bool inBlockComment = false;
+    if ((cfg.lang == MF_LANG_C_OBJC || cfg.lang == MF_LANG_MARKDOWN) && visFirst > 0) {
+        uint32_t scanStart = (visFirst > 128u) ? (visFirst - 128u) : 0u;
+        MfSyntaxToken dummyToks[64];
+        for (uint32_t sl = scanStart; sl < visFirst; sl++) {
+            size_t slLen = mf_textbuf_copy_line(buffer, sl, _codeLineBuf, sizeof(_codeLineBuf));
+            bool nextBlk = inBlockComment;
+            mf_syntax_tokenize_line(cfg.lang, _codeLineBuf, slLen, inBlockComment, dummyToks, 64u, &nextBlk);
+            inBlockComment = nextBlk;
+        }
+    }
+
+    /* Gutter background + crisp vertical divider */
+    if (cfg.show_gutter && gutterW > 1.0f) {
+        [_gfx drawRoundedRect:simd_make_float4(innerRect.x, innerRect.y, gutterW, innerRect.w)
+                         fill:gutterBg border:simd_make_float4(0)
+                       radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawRoundedRect:simd_make_float4(innerRect.x + gutterW - 1.0f, innerRect.y, 1.0f, innerRect.w)
+                         fill:simd_make_float4(_theme.border.x, _theme.border.y, _theme.border.z, _theme.dark ? 0.85f : 0.90f)
+                       border:simd_make_float4(0)
+                       radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    /* Render ONLY visible lines [visFirst, visLast) */
+    MfSyntaxToken tokens[256];
+    float maxVisLineW = 0.0f;
+    float codeClipRight = codeRect.x + codeRect.z;
+
+    for (uint32_t ln = visFirst; ln < visLast; ln++) {
+        float rowY = innerRect.y + textPadY + (float)ln * lineH - sa.scroll_y;
+        float rowMidY = rowY + lineH * 0.5f;
+        BOOL isActiveLine = (ln == stBuf.cursor_line);
+
+        size_t lineLen = mf_textbuf_copy_line(buffer, ln, _codeLineBuf, sizeof(_codeLineBuf));
+        uint32_t endVCol = 0;
+        float linePxW = mf_code_byte_to_x(_gfx, _codeLineBuf, lineLen, lineLen, fontSize, charW, tabSize, &endVCol);
+        if (linePxW > maxVisLineW) maxVisLineW = linePxW;
+
+        /* Active line highlight across code + subtle gutter highlight */
+        if (isActiveLine) {
+            simd_float4 actBg = _theme.dark
+                ? simd_make_float4(1.0f, 1.0f, 1.0f, 0.048f)
+                : simd_make_float4(0.06f, 0.12f, 0.24f, 0.045f);
+            [_gfx drawRoundedRect:simd_make_float4(codeRect.x, rowY, codeRect.z, lineH)
+                             fill:actBg border:simd_make_float4(0)
+                           radius:0.0f borderWidth:0.0f clip:codeRect overlay:_overlayMode];
+            if (cfg.show_gutter) {
+                simd_float4 gAct = _theme.dark
+                    ? simd_make_float4(1.0f, 1.0f, 1.0f, 0.035f)
+                    : simd_make_float4(0.06f, 0.12f, 0.24f, 0.04f);
+                [_gfx drawRoundedRect:simd_make_float4(innerRect.x, rowY, gutterW - 1.0f, lineH)
+                                 fill:gAct border:simd_make_float4(0)
+                               radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+            }
+        }
+
+        /* Multi-line selection highlight rectangle */
+        if (hasSel && ln >= selStartLine && ln <= selEndLine) {
+            uint32_t sCol = (ln == selStartLine) ? selStartCol : 0u;
+            uint32_t eCol = (ln == selEndLine) ? selEndCol : (mf_code_line_cluster_count(_codeLineBuf, lineLen) + 1u);
+            if (eCol > sCol) {
+                float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, sCol, fontSize, charW, tabSize);
+                float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, eCol, fontSize, charW, tabSize);
+                float sw = fmaxf(charW * 0.6f, sx1 - sx0);
+                simd_float4 selFill = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z,
+                                                       _theme.dark ? 0.30f : 0.22f);
+                [_gfx drawRoundedRect:simd_make_float4(sx0, rowY + 1.0f, sw, lineH - 2.0f)
+                                 fill:selFill border:simd_make_float4(0)
+                               radius:3.0f borderWidth:0.0f clip:codeRect overlay:_overlayMode];
+            }
+        }
+
+        /* Matching bracket highlights */
+        if (bmatch.found) {
+            for (int bSide = 0; bSide < 2; bSide++) {
+                uint32_t bl = (bSide == 0) ? bOpenLine : bCloseLine;
+                uint32_t bc = (bSide == 0) ? bOpenCol  : bCloseCol;
+                if (bl == ln) {
+                    float bx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, bc, fontSize, charW, tabSize);
+                    float bx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, bc + 1u, fontSize, charW, tabSize);
+                    float bw = fmaxf(charW, bx1 - bx0);
+                    simd_float4 brFill = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z,
+                                                          _theme.dark ? 0.24f : 0.16f);
+                    simd_float4 brBord = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.72f);
+                    [_gfx drawRoundedRect:simd_make_float4(bx0 - 0.5f, rowY + 1.5f, bw + 1.0f, lineH - 3.0f)
+                                     fill:brFill border:brBord
+                                   radius:3.0f borderWidth:1.0f clip:codeRect overlay:_overlayMode];
+                }
+            }
+        }
+
+        /* Syntax-highlighted token rendering via Single-Draw-Call Glyph Atlas */
+        bool nextBlockComment = inBlockComment;
+        uint32_t tokCount = mf_syntax_tokenize_line(cfg.lang, _codeLineBuf, lineLen,
+                                                    inBlockComment, tokens, 256u, &nextBlockComment);
+        inBlockComment = nextBlockComment;
+
+        for (uint32_t ti = 0; ti < tokCount; ti++) {
+            const MfSyntaxToken *tk = &tokens[ti];
+            if (tk->len_bytes == 0 || tk->start_byte >= lineLen) continue;
+            size_t tLen = tk->len_bytes;
+            if (tk->start_byte + tLen > lineLen) tLen = lineLen - tk->start_byte;
+
+            uint32_t startVCol = 0;
+            float tx = codeOriginX - sa.scroll_x +
+                       mf_code_byte_to_x(_gfx, _codeLineBuf, lineLen, tk->start_byte, fontSize, charW, tabSize, &startVCol);
+            if (tx > codeClipRight + 8.0f) break;
+
+            float approxEndX = tx + (float)tLen * charW * (float)tabSize;
+            if (approxEndX < codeRect.x - 16.0f) continue;
+
+            BOOL tokBold = NO;
+            simd_float4 tokCol = mf_code_token_color((MfTokenKind)tk->kind, _theme.dark ? YES : NO, _highContrast, &tokBold);
+            mf_code_draw_token_span(_gfx, _codeLineBuf + tk->start_byte, tLen,
+                                    tx, rowMidY, fontSize, charW, tabSize, startVCol,
+                                    tokBold, tokCol, codeRect, _overlayMode);
+        }
+
+        /* Wavy GPU Diagnostic Squiggles (MF_MAT_SQUIGGLE) + Gutter Marker + Hover Tooltip */
+        int lineMaxSeverity = -1;
+        for (uint32_t di = 0; di < diagCount; di++) {
+            const MfDiagnostic *dg = &_codeDiags[di];
+            if (dg->line != ln) continue;
+            if ((int)dg->severity > lineMaxSeverity) lineMaxSeverity = (int)dg->severity;
+
+            uint32_t sCol = dg->start_col;
+            uint32_t eCol = (dg->end_col > dg->start_col) ? dg->end_col : (dg->start_col + 1u);
+            float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, sCol, fontSize, charW, tabSize);
+            float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, eCol, fontSize, charW, tabSize);
+            float sqW = fmaxf(charW, sx1 - sx0);
+
+            simd_float4 sqCol = _theme.danger;
+            const char *sevPrefix = "Error";
+            if (dg->severity == MF_DIAG_WARNING) {
+                sqCol = _theme.warning;
+                sevPrefix = "Warning";
+            } else if (dg->severity == MF_DIAG_INFO) {
+                sqCol = _theme.dark ? mf_rgba(0x38BDF8, 1.0f) : mf_rgba(0x0284C7, 1.0f);
+                sevPrefix = "Info";
+            }
+
+            MfRectStyle sqStyle = {
+                .fill = sqCol,
+                .secondary = simd_make_float4(0),
+                .border = simd_make_float4(0),
+                .radius = 0.0f,
+                .border_width = 0.0f,
+                .softness = 0.8f,
+                .mode = MF_MAT_SQUIGGLE,
+                .extra = simd_make_float4(6.0f, 1.35f, 1.25f, 0.0f)
+            };
+            float sqY = rowY + lineH - 4.5f;
+            [_gfx drawRect:simd_make_float4(sx0, sqY, sqW, 5.0f)
+                     style:sqStyle clip:codeRect overlay:_overlayMode];
+
+            simd_float4 diagHit = mf_ui_rect_intersect(simd_make_float4(sx0, rowY, sqW, lineH), codeRect);
+            if (diagHit.z > 0.5f && diagHit.w > 0.5f && [self hitTestRect:diagHit]) {
+                res.hovered_diag_idx = (int32_t)di;
+                char tipBuf[160];
+                if (dg->msg[0] != '\0') {
+                    snprintf(tipBuf, sizeof(tipBuf), "%s: %s", sevPrefix, dg->msg);
+                } else {
+                    snprintf(tipBuf, sizeof(tipBuf), "%s on line %u", sevPrefix, ln + 1u);
+                }
+                [self setTooltip:tipBuf forRect:diagHit];
+            }
+        }
+
+        /* Crisp right-aligned gutter line number + optional diagnostic indicator dot */
+        if (cfg.show_gutter && gutterW > 1.0f) {
+            if (lineMaxSeverity >= 0) {
+                simd_float4 dotCol = (lineMaxSeverity == (int)MF_DIAG_ERROR) ? _theme.danger
+                                   : ((lineMaxSeverity == (int)MF_DIAG_WARNING) ? _theme.warning
+                                      : (_theme.dark ? mf_rgba(0x38BDF8, 1.0f) : mf_rgba(0x0284C7, 1.0f)));
+                [_gfx drawRoundedRect:simd_make_float4(innerRect.x + 6.0f, rowMidY - 3.0f, 6.0f, 6.0f)
+                                 fill:dotCol border:simd_make_float4(0)
+                               radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
+            }
+            char numBuf[16];
+            snprintf(numBuf, sizeof(numBuf), "%u", ln + 1u);
+            simd_float4 numCol = isActiveLine ? _theme.text_primary : _theme.text_muted;
+            [_gfx drawText:numBuf x:(innerRect.x + gutterW - 10.0f) y:rowMidY align:MF_ALIGN_RIGHT
+                      font:MF_FONT_MONO size:[self scaledFont:(fontSize * 0.88f)] bold:isActiveLine
+                     color:numCol alpha:(isActiveLine ? 1.0f : 0.78f)
+                      clip:mf_no_clip() overlay:_overlayMode];
+        }
+    }
+
+    if (maxVisLineW > ed->max_seen_line_w) ed->max_seen_line_w = maxVisLineW;
+
+    /* Document-space spring-animated caret (rigid lockstep on scroll, silky spring on typing/nav) */
+    if (isFocused) {
+        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+        size_t curLStart = 0, curLLen = 0;
+        size_t curByteInLine = 0;
+        if (mf_textbuf_line_range(buffer, stBuf.cursor_line, &curLStart, &curLLen) && stBuf.cursor_byte >= curLStart) {
+            curByteInLine = stBuf.cursor_byte - curLStart;
+            if (curByteInLine > curLineLen) curByteInLine = curLineLen;
+        }
+        float targetDocX = mf_code_byte_to_x(_gfx, _codeLineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
+        float targetDocY = (float)stBuf.cursor_line * lineH;
+
+        if (!ed->caret_inited || _reducedMotion) {
+            ed->caret_x = (MfSpring1D){ targetDocX, 0.0f };
+            ed->caret_y = (MfSpring1D){ targetDocY, 0.0f };
+            ed->caret_inited = true;
+        } else {
+            mf_spring_step(&ed->caret_x, targetDocX, mf_spring_stiff(), _dt);
+            mf_spring_step(&ed->caret_y, targetDocY, mf_spring_stiff(), _dt);
+        }
+        if (stBuf.cursor_byte != ed->last_cursor_byte) {
+            ed->last_cursor_byte = stBuf.cursor_byte;
+            ed->blink_t = 0.0f;
+        }
+        ed->blink_t += _dt;
+        float blink = (sinf(ed->blink_t * 6.0f) > -0.25f) ? 1.0f : 0.16f;
+        float cx = codeOriginX - sa.scroll_x + ed->caret_x.x;
+        float cy = innerRect.y + textPadY - sa.scroll_y + ed->caret_y.x + 2.0f;
+        [_gfx drawRoundedRect:simd_make_float4(cx, cy, 2.0f, fmaxf(6.0f, lineH - 4.0f))
+                         fill:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, blink)
+                       border:simd_make_float4(0)
+                       radius:1.0f borderWidth:0.0f clip:codeRect overlay:_overlayMode];
+        _needsAnim = YES;
+    }
+
+    [self endScrollArea];
+    [self drawFocusRingForId:h rect:r radius:cornerRad];
+
+    /* VoiceOver A11y registration */
+    char a11yVal[80];
+    snprintf(a11yVal, sizeof(a11yVal), "Line %u, Column %u of %u lines",
+             stBuf.cursor_line + 1u, stBuf.cursor_col + 1u, lineCount);
+    [self registerA11yId:h role:MF_A11Y_TEXT_FIELD rect:r label:"Code Editor"
+               valueText:a11yVal num:(float)(stBuf.cursor_line + 1u)
+                     min:1.0f max:(float)lineCount checked:NO selected:isFocused];
+
+    res.changed       = changed ? true : false;
+    res.focused       = isFocused ? true : false;
+    res.cursor_line   = stBuf.cursor_line;
+    res.cursor_col    = stBuf.cursor_col;
+    res.line_count    = lineCount;
+    res.visible_first = visFirst;
+    res.visible_last  = visLast;
+    res.has_selection = hasSel;
+    if (focusedPtr) *focusedPtr = isFocused;
+    return res;
+}
+
+- (MfCodeEditorResult)codeEditor:(const char *)wid
+                            rect:(simd_float4)rect
+                          buffer:(MfTextBuffer *)buffer
+                          config:(const MfCodeEditorConfig *)config
+                          scroll:(MfScrollView *)scroll {
+    MfCodeEditorConfig cfg = config ? *config : mf_code_editor_config_default(MF_LANG_PLAIN);
+    return [self _codeEditorImpl:wid rect:rect buffer:buffer config:cfg scroll:scroll focused:NULL];
+}
+
+- (MfCodeEditorResult)codeEditor:(const char *)wid
+                            rect:(simd_float4)rect
+                          buffer:(MfTextBuffer *)buffer
+                            lang:(MfSyntaxLang)lang
+                          scroll:(MfScrollView *)scroll
+                         focused:(BOOL *)focused {
+    MfCodeEditorConfig cfg = mf_code_editor_config_default(lang);
+    return [self _codeEditorImpl:wid rect:rect buffer:buffer config:cfg scroll:scroll focused:focused];
 }
 
 @end

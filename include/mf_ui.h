@@ -5,6 +5,9 @@
 #include "mf_anim.h"
 #include "mf_a11y.h"
 #include "mf_layout.h"
+#include "mf_flexbox.h"
+#include "mf_reactive.h"
+#include "mf_text_buffer.h"
 #include "mf_platform.h"
 #include "mf_simd.h"
 #include "mf_telemetry.h"
@@ -14,7 +17,7 @@
 #endif
 
 /* =========================================================================
- * MetalForge Immediate-Mode Native UI Theme & Widget Toolkit (v2.0)
+ * MetalForge Immediate-Mode Native UI Theme & Widget Toolkit (v3.0)
  * ========================================================================= */
 typedef struct {
     bool dark;
@@ -134,6 +137,69 @@ typedef struct {
     bool             was_open;
 } MfCommandPaletteState;
 
+/* Context-Scoped Chord Keymap dispatch result alias */
+typedef MfKeymapDispatchResult MfKeymapMatch;
+
+/* Native 120Hz GPU Code Editor configuration & per-frame result (zero per-frame allocs) */
+typedef struct {
+    MfSyntaxLang lang;          /* Syntax highlighting language (PLAIN, ZIG, C_OBJC, JSON, MARKDOWN) */
+    float        font_size;     /* Monospace font size in logical points (<= 0 => 13.0f) */
+    float        line_height;   /* Line row height in logical points (<= 0 => font_size * 1.55f) */
+    float        corner_radius; /* Card & clip corner radius (<= 0 => 10.0f) */
+    uint8_t      tab_size;      /* Spaces inserted per Tab key (0 => 4, clamped 2..8) */
+    bool         show_gutter;   /* Render right-aligned line-number gutter + divider */
+    bool         read_only;     /* Disable text edits while allowing scroll/selection/copy */
+    bool         auto_indent;   /* Preserve leading indentation on Return */
+} MfCodeEditorConfig;
+
+typedef struct {
+    bool     changed;           /* True if document text was modified this frame */
+    bool     focused;           /* True if this code editor currently owns keyboard focus */
+    bool     hovered;           /* True if pointer hovers the editor viewport */
+    uint32_t cursor_line;       /* 0-based active line index */
+    uint32_t cursor_col;        /* 0-based active column (UTF-8 cluster offset) */
+    uint32_t line_count;        /* Total lines in document */
+    uint32_t visible_first;     /* First visible line rendered */
+    uint32_t visible_last;      /* Exclusive last visible line rendered */
+    bool     has_selection;     /* True if a text selection is active */
+    int32_t  hovered_diag_idx;  /* Hovered diagnostic index, or -1 if none */
+} MfCodeEditorResult;
+
+static inline MfCodeEditorConfig mf_code_editor_config_default(MfSyntaxLang lang) {
+    return (MfCodeEditorConfig){
+        .lang          = lang,
+        .font_size     = 13.0f,
+        .line_height   = 20.5f,
+        .corner_radius = 10.0f,
+        .tab_size      = 4,
+        .show_gutter   = true,
+        .read_only     = false,
+        .auto_indent   = true
+    };
+}
+
+/* Built-in CoreText measurement context for MfFlexTree leaf nodes (zero heap allocs) */
+typedef struct {
+#if defined(__OBJC__) && __has_feature(objc_arc)
+    __unsafe_unretained MFMetalContext *gfx;
+#else
+    MFMetalContext *gfx;
+#endif
+    const char *text;
+    MfFontKind  font;
+    float       size;
+    bool        bold;
+    float       pad_x;          /* Extra horizontal padding per side (logical points) */
+    float       pad_y;          /* Extra vertical padding per side (logical points) */
+} MfFlexTextMeasureCtx;
+
+void mf_ui_flex_measure_text(uint32_t node_id,
+                             float avail_w,
+                             float avail_h,
+                             void *ctx,
+                             float *out_w,
+                             float *out_h);
+
 @interface MFUICtx : NSObject
 
 @property (nonatomic, weak) MFMetalContext *gfx;
@@ -146,6 +212,7 @@ typedef struct {
 @property (nonatomic, assign) float fontScale;
 @property (nonatomic, readonly) BOOL needsAnimation;
 @property (nonatomic, readonly) MfA11yTree *a11yTree;
+@property (nonatomic, readonly) MfFlexTree *flexTree;
 @property (nonatomic, readonly) float scrollDeltaX;
 @property (nonatomic, readonly) float scrollDeltaY;
 
@@ -200,12 +267,44 @@ typedef struct {
 - (void)drawToasts;
 - (void)drawActiveTooltip;
 
-/* Hardware-Clipped Scroll Area (MfScrollView inertia + rubber-band + overlay scrollbars) */
+/* Hardware-Clipped Scroll Area (MfScrollView inertia + rubber-band + overlay scrollbars + SDF rounded clip) */
 - (MfScrollAreaInfo)beginScrollArea:(const char *)wid
                                rect:(simd_float4)viewport
                         contentSize:(simd_float2)contentSize
                               state:(MfScrollView *)state;
+- (MfScrollAreaInfo)beginScrollArea:(const char *)wid
+                               rect:(simd_float4)viewport
+                       cornerRadius:(float)radius
+                        contentSize:(simd_float2)contentSize
+                              state:(MfScrollView *)state;
 - (void)endScrollArea;
+
+/* Native 120Hz GPU Code Editor (MfTextBuffer + Syntax Highlighting + Squiggles + Rounded Clip) */
+- (MfCodeEditorResult)codeEditor:(const char *)wid
+                            rect:(simd_float4)rect
+                          buffer:(MfTextBuffer *)buffer
+                          config:(const MfCodeEditorConfig *)config
+                          scroll:(MfScrollView *)scroll;
+- (MfCodeEditorResult)codeEditor:(const char *)wid
+                            rect:(simd_float4)rect
+                          buffer:(MfTextBuffer *)buffer
+                            lang:(MfSyntaxLang)lang
+                          scroll:(MfScrollView *)scroll
+                         focused:(BOOL *)focused;
+
+/* Declarative 2-Pass Zero-Alloc Flexbox Layout Integration (backed by embedded MfFlexTree) */
+- (void)flexReset;
+- (uint32_t)flexAddNode:(const MfFlexStyle *)style parent:(uint32_t)parentId;
+- (void)flexSolveRoot:(uint32_t)rootId width:(float)width height:(float)height;
+- (void)flexSolveRoot:(uint32_t)rootId origin:(simd_float2)origin width:(float)width height:(float)height;
+- (simd_float4)flexRectForNode:(uint32_t)nodeId;
+
+/* Context-Scoped Chord Keymap Dispatch & Pending Chord Indicator Pill */
+- (MfKeymapMatch)dispatchKeymap:(MfKeymap *)keymap
+                        context:(const char *)context
+                      outAction:(uint32_t *)outAction;
+- (void)chordIndicator:(const MfKeymap *)keymap;
+- (void)chordIndicator:(const MfKeymap *)keymap at:(simd_float2)origin;
 
 /* O(1) Virtualized List Widget (100,000+ rows in O(visible_rows), zero heap allocations) */
 - (MfVirtualListInfo)beginVirtualList:(const char *)wid
