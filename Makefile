@@ -7,7 +7,7 @@ FRAMEWORKS  = -framework Cocoa -framework Metal -framework MetalKit -framework Q
 
 BUILD_DIR   = build
 OBJC_OBJS   = $(BUILD_DIR)/mf_shaders_inc.o $(BUILD_DIR)/mf_audio_mac.o \
-              $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_ui.o
+              $(BUILD_DIR)/mf_platform.o $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_ui.o
 ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
 SHOWCASE    = zig-out/bin/MetalForgeShowcase
@@ -19,7 +19,7 @@ all: lib showcase
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(ZIG_LIB): src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig src/concurrent.zig src/comptime_kit.zig src/audio.zig build.zig
+$(ZIG_LIB): src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig src/concurrent.zig src/comptime_kit.zig src/a11y.zig src/layout.zig src/audio.zig build.zig
 	$(ZIG) build -Doptimize=ReleaseFast
 
 $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUILD_DIR)
@@ -27,6 +27,9 @@ $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUI
 
 $(BUILD_DIR)/mf_audio_mac.o: src/mf_audio_mac.c include/mf_audio.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/mf_platform.o: src/mf_platform.m include/mf_a11y.h include/mf_platform.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
 $(BUILD_DIR)/mf_metal.o: src/mf_metal.m include/mf_metal.h include/mf_anim.h include/mf_math.h include/mf_utf8.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@

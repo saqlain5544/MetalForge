@@ -3,6 +3,8 @@
 
 #import "mf_metal.h"
 #include "mf_anim.h"
+#include "mf_a11y.h"
+#include "mf_platform.h"
 
 /* =========================================================================
  * MetalForge Immediate-Mode Native UI Theme & Widget Toolkit
@@ -71,7 +73,15 @@ typedef struct {
 @property (nonatomic, assign) MfTheme theme;
 @property (nonatomic, assign) BOOL overlayMode;
 @property (nonatomic, assign) BOOL soundEnabled;
+@property (nonatomic, assign) BOOL hapticsEnabled;
+@property (nonatomic, assign) BOOL reducedMotion;
+@property (nonatomic, assign) BOOL highContrast;
+@property (nonatomic, assign) float fontScale;
 @property (nonatomic, readonly) BOOL needsAnimation;
+@property (nonatomic, readonly) MfA11yTree *a11yTree;
+
+- (void)syncOsAccessibilityPrefs;
+- (void)announce:(const char *)utf8;
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)gfx;
 

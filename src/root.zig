@@ -4,6 +4,8 @@ pub const utf8 = @import("utf8.zig");
 pub const memory = @import("memory.zig");
 pub const concurrent = @import("concurrent.zig");
 pub const comptime_kit = @import("comptime_kit.zig");
+pub const a11y = @import("a11y.zig");
+pub const layout = @import("layout.zig");
 pub const audio = @import("audio.zig");
 
 comptime {
@@ -13,6 +15,8 @@ comptime {
     _ = memory;
     _ = concurrent;
     _ = comptime_kit;
+    _ = a11y;
+    _ = layout;
     _ = audio;
 }
 

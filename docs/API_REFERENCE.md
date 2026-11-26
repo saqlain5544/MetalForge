@@ -37,7 +37,19 @@
 | `mf_spring_batch_step` / `comptime_kit.stepSpringBatch` | 4-wide ARM64 NEON SIMD `@Vector(4, f32)` analytical spring batch stepper |
 | `comptime_kit.contrastRatio` | Compile-time WCAG luminance & contrast enforcement |
 
-## 4. Adaptive Math & Memory (`include/mf_math.h` / `src/math.zig`)
+## 4. Accessibility, Declarative Layout & macOS Platform (`mf_a11y.h`, `mf_layout.h`, `mf_platform.h`)
+
+| Symbol (C-ABI / Zig) | Purpose |
+|---|---|
+| `mf_a11y_init/begin_frame/push_node/focus_next/focus_prev/hit_test` / `a11y.Tree` | Bounded 256-node VoiceOver tree & keyboard focus traversal |
+| `mf_a11y_query_os_prefs`, `mf_a11y_announce` | OS Reduced Motion / High Contrast / VoiceOver query & live screen-reader announcements |
+| `mf_rect_split_*`, `mf_layout_hstack`, `mf_layout_vstack`, `mf_layout_grid_cell` | Declarative zero-allocation Flexbox & Grid layout |
+| `layout.UndoStack(T, cap)` | Comptime-generic bounded Undo/Redo command snapshot ring |
+| `mf_clipboard_set`, `mf_clipboard_get` | Full UTF-8 macOS `NSPasteboard` clipboard |
+| `mf_haptic_perform` | Force Touch Trackpad tactile feedback (`GENERIC`, `ALIGNMENT`, `LEVEL_CHANGE`) |
+| `mf_os_is_dark_mode`, `mf_file_write_atomic`, `mf_dialog_open_file`, `mf_dialog_save_file` | System appearance sync, crash-safe atomic persistence, native Open/Save panels |
+
+## 5. Adaptive Math & Memory (`include/mf_math.h` / `src/math.zig`)
 
 | Symbol (C-ABI / Zig) | Purpose |
 |---|---|

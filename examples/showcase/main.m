@@ -241,16 +241,31 @@ static const uint32_t kAccents[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
     [ctx drawRipplePool:&_ripples overlay:YES];
     [ctx drawParticlePool:&_particles overlay:YES];
 
-    /* 5. Slide-Over Drawer */
+    /* 5. Slide-Over Drawer (with Live Accessibility Controls!) */
     float dx = [_ui beginDrawer:"main_drawer" open:&_drawerOpen width:280.0f fromRight:NO];
     if (dx > -280.0f) {
         [ctx drawText:"MetalForge Drawer" x:(dx + 18.0f) y:28.0f align:MF_ALIGN_LEFT
                  font:MF_FONT_ROUNDED size:15.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
                  clip:mf_no_clip() overlay:YES];
-        if ([_ui button:"Trigger Success Toast" rect:simd_make_float4(dx + 18.0f, 62.0f, 244.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
-            [_ui pushToast:"Saved to GPU pipeline!" accentHex:0x10B981 duration:2.5f];
+        BOOL rm = _ui.reducedMotion;
+        if ([_ui toggle:"Reduced Motion" id:"a11y_rm" rect:simd_make_float4(dx + 18.0f, 58.0f, 244.0f, 28.0f) value:&rm]) {
+            _ui.reducedMotion = rm;
+            [_ui announce:(rm ? "Reduced motion enabled" : "Reduced motion disabled")];
         }
-        if ([_ui button:"Close Drawer" rect:simd_make_float4(dx + 18.0f, 106.0f, 244.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
+        BOOL hc = _ui.highContrast;
+        if ([_ui toggle:"High Contrast" id:"a11y_hc" rect:simd_make_float4(dx + 18.0f, 94.0f, 244.0f, 28.0f) value:&hc]) {
+            _ui.highContrast = hc;
+            [_ui announce:(hc ? "High contrast enabled" : "High contrast disabled")];
+        }
+        BOOL hap = _ui.hapticsEnabled;
+        if ([_ui toggle:"Trackpad Haptics" id:"a11y_hap" rect:simd_make_float4(dx + 18.0f, 130.0f, 244.0f, 28.0f) value:&hap]) {
+            _ui.hapticsEnabled = hap;
+        }
+        if ([_ui button:"Trigger Success Toast" rect:simd_make_float4(dx + 18.0f, 174.0f, 244.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
+            [_ui pushToast:"Saved to GPU pipeline!" accentHex:0x10B981 duration:2.5f];
+            [_ui announce:"Saved to GPU pipeline"];
+        }
+        if ([_ui button:"Close Drawer" rect:simd_make_float4(dx + 18.0f, 218.0f, 244.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
             _drawerOpen = NO;
         }
         [_ui endDrawer];
@@ -335,6 +350,8 @@ static const uint32_t kAccents[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
     _dark = YES;
     _drawerOpen = YES;
     _accentIdx = 2;
+    _ui.highContrast = YES;
+    mf_a11y_focus_next(_ui.a11yTree);
     for (int i = 0; i < 30; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:0.6 + (double)i * 0.016];
     BOOL ok2 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"showcase_dark_drawer.png"]
                                        width:1080 height:620 dt:(1.0f / 60.0f) time:1.1];

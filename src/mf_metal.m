@@ -10,6 +10,7 @@
 
 extern const uint8_t mf_metal_shaders_start[];
 extern const uint8_t mf_metal_shaders_end[];
+extern NSArray<NSAccessibilityElement *> *mf_a11y_build_elements(NSView *hostView, MfA11yTree *tree);
 
 typedef struct {
     simd_float2 viewport_size;
@@ -99,6 +100,26 @@ typedef struct {
 - (void)mouseMoved:(NSEvent *)event   { [self.metalContext _handleMouseMoved:event]; }
 - (void)scrollWheel:(NSEvent *)event  { [self.metalContext _handleScroll:event]; }
 - (void)keyDown:(NSEvent *)event      { [self.metalContext _handleKeyDown:event]; }
+
+/* Native macOS VoiceOver / NSAccessibility Bridge */
+- (BOOL)isAccessibilityElement { return NO; }
+- (NSAccessibilityRole)accessibilityRole { return NSAccessibilityGroupRole; }
+- (NSArray *)accessibilityChildren {
+    return mf_a11y_build_elements(self, self.a11yTree);
+}
+- (id)accessibilityHitTest:(NSPoint)screenPoint {
+    if (!self.window || !self.a11yTree) return [super accessibilityHitTest:screenPoint];
+    NSPoint wp = [self.window convertPointFromScreen:screenPoint];
+    NSPoint vp = [self convertPoint:wp fromView:nil];
+    float lx = (float)vp.x;
+    float ly = (float)(self.bounds.size.height - vp.y);
+    int idx = mf_a11y_hit_test(self.a11yTree, lx, ly);
+    if (idx >= 0) {
+        NSArray *children = [self accessibilityChildren];
+        if ((NSUInteger)idx < children.count) return children[(NSUInteger)idx];
+    }
+    return self;
+}
 
 @end
 

@@ -6,6 +6,7 @@
 #import <MetalKit/MetalKit.h>
 #import <simd/simd.h>
 #include "mf_anim.h"
+#include "mf_a11y.h"
 
 /* =========================================================================
  * MetalForge GPU Material Modes for SDF Rectangles
@@ -71,9 +72,10 @@ static inline simd_float4 mf_no_clip(void) {
 - (void)metalContext:(MFMetalContext *)ctx keyDownWithEvent:(NSEvent *)event;
 @end
 
-/* Interactive MTKView subclass forwarding pointer, scroll, and keyboard events to MFMetalContext */
+/* Interactive MTKView subclass forwarding pointer, scroll, keyboard & VoiceOver accessibility */
 @interface MFMetalView : MTKView
 @property (nonatomic, weak) MFMetalContext *metalContext;
+@property (nonatomic, assign) MfA11yTree *a11yTree;
 @end
 
 @interface MFMetalContext : NSObject <MTKViewDelegate>

@@ -6,6 +6,9 @@
 #include "mf_utf8.h"
 #include "mf_memory.h"
 #include "mf_concurrent.h"
+#include "mf_a11y.h"
+#include "mf_layout.h"
+#include "mf_platform.h"
 #include "mf_audio.h"
 
 #ifdef __OBJC__
@@ -14,7 +17,7 @@
 #endif
 
 #define METALFORGE_VERSION_MAJOR 1
-#define METALFORGE_VERSION_MINOR 1
+#define METALFORGE_VERSION_MINOR 2
 #define METALFORGE_VERSION_PATCH 0
 
 #endif /* METALFORGE_H */

@@ -83,17 +83,76 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     BOOL _hasTooltip;
 
     BOOL _savedOverlay;
+    MfA11yTree _a11y;
 }
 
 - (BOOL)needsAnimation { return _needsAnim; }
+- (MfA11yTree *)a11yTree { return &_a11y; }
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)gfx {
     if ((self = [super init])) {
         _gfx = gfx;
         _theme = mf_theme_light(0x0284C7);
         _soundEnabled = YES;
+        _hapticsEnabled = YES;
+        _fontScale = 1.0f;
+        mf_a11y_init(&_a11y);
+        [self syncOsAccessibilityPrefs];
+        gfx.view.a11yTree = &_a11y;
     }
     return self;
+}
+
+- (void)syncOsAccessibilityPrefs {
+    MfA11yPrefs p = mf_a11y_query_os_prefs();
+    _reducedMotion = p.reduced_motion ? YES : NO;
+    _highContrast  = p.high_contrast ? YES : NO;
+    _a11y.prefs = p;
+}
+
+- (void)announce:(const char *)utf8 {
+    mf_a11y_announce(utf8);
+}
+
+- (void)registerA11yId:(uint64_t)wid role:(MfA11yRole)role rect:(simd_float4)r
+                 label:(const char *)lbl valueText:(const char *)vtxt
+                   num:(float)num min:(float)minV max:(float)maxV
+               checked:(BOOL)chk selected:(BOOL)sel {
+    MfA11yNode n;
+    memset(&n, 0, sizeof(n));
+    n.id = wid;
+    n.role = role;
+    n.x = r.x; n.y = r.y; n.w = r.z; n.h = r.w;
+    if (lbl) snprintf(n.label, sizeof(n.label), "%s", lbl);
+    if (vtxt) snprintf(n.value_text, sizeof(n.value_text), "%s", vtxt);
+    n.numeric_value = num;
+    n.min_value = minV;
+    n.max_value = maxV;
+    n.focusable = (role != MF_A11Y_STATIC_TEXT && role != MF_A11Y_GROUP && role != MF_A11Y_PROGRESS);
+    n.checked = chk ? true : false;
+    n.selected = sel ? true : false;
+    mf_a11y_push_node(&_a11y, &n);
+}
+
+- (void)drawFocusRingForId:(uint64_t)wid rect:(simd_float4)r radius:(float)rad {
+    if (!_a11y.keyboard_nav_active || _a11y.focused_id != wid) return;
+    float pad = _highContrast ? 3.5f : 2.5f;
+    float bw  = _highContrast ? 2.8f : 2.0f;
+    simd_float4 fr = simd_make_float4(r.x - pad, r.y - pad, r.z + pad * 2.0f, r.w + pad * 2.0f);
+    simd_float4 ringCol = _highContrast
+        ? (_theme.dark ? mf_rgba(0xFACC15, 1.0f) : mf_rgba(0x0369A1, 1.0f))
+        : simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.92f);
+    [_gfx drawRoundedRect:fr fill:simd_make_float4(0) border:ringCol
+                   radius:(rad + pad) borderWidth:bw clip:mf_no_clip() overlay:_overlayMode];
+}
+
+- (float)scaledFont:(float)basePt {
+    float sc = _fontScale > 0.5f ? fminf(_fontScale, 1.6f) : 1.0f;
+    return basePt * sc;
+}
+
+- (float)borderW:(float)baseW {
+    return _highContrast ? fmaxf(1.5f, baseW * 1.5f) : baseW;
 }
 
 - (MfWidgetAnimState *)stateForId:(const char *)str initVal:(float)initVal {
@@ -114,7 +173,17 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     _anyHover = NO;
     _hasTooltip = NO;
     _overlayMode = NO;
+    mf_a11y_begin_frame(&_a11y);
+    _a11y.prefs.reduced_motion = _reducedMotion ? true : false;
+    _a11y.prefs.high_contrast  = _highContrast ? true : false;
+    _a11y.prefs.font_scale     = _fontScale;
     _gfx.clearColor = _theme.bg;
+
+    /* High-contrast theme boost when enabled */
+    if (_highContrast) {
+        _theme.border = _theme.dark ? mf_rgba(0x64748B, 1.0f) : mf_rgba(0x334155, 1.0f);
+        _theme.text_muted = _theme.dark ? mf_rgba(0xCBD5E1, 1.0f) : mf_rgba(0x334155, 1.0f);
+    }
 
     /* Advance toasts */
     for (int i = 0; i < MF_UI_MAX_TOASTS; i++) {
@@ -122,7 +191,11 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         if (!t->active) continue;
         t->age += _dt;
         float targetSlide = (t->age < t->duration - 0.25f) ? 1.0f : 0.0f;
-        mf_spring_step(&t->slide, targetSlide, mf_spring_snappy(), _dt);
+        if (_reducedMotion) {
+            t->slide.x = targetSlide; t->slide.v = 0.0f;
+        } else {
+            mf_spring_step(&t->slide, targetSlide, mf_spring_snappy(), _dt);
+        }
         if (t->age >= t->duration) {
             t->active = false;
         } else {
@@ -147,6 +220,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     _mouse = pt;
     _mouseDown = YES;
     _mouseJustPressed = YES;
+    _a11y.keyboard_nav_active = false;
 }
 
 - (void)onMouseDraggedAt:(NSPoint)pt {
@@ -166,6 +240,31 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 
 - (void)onKeyDown:(NSEvent *)event {
     _lastKeyEvent = event;
+    uint16_t kc = event.keyCode;
+    NSEventModifierFlags mods = event.modifierFlags;
+    if (kc == 48) { /* Tab / Shift+Tab keyboard accessibility traversal */
+        _focusedInputId = 0;
+        uint64_t nid = (mods & NSEventModifierFlagShift) ? mf_a11y_focus_prev(&_a11y) : mf_a11y_focus_next(&_a11y);
+        int idx = mf_a11y_find_by_id(&_a11y, nid);
+        if (idx >= 0 && _a11y.prefs.voiceover_enabled) mf_a11y_announce(_a11y.nodes[idx].label);
+        _needsAnim = YES;
+        return;
+    }
+    if (_focusedInputId == 0) {
+        if (kc == 49 || kc == 36) { /* Space / Return activates focused widget */
+            mf_a11y_trigger_focused(&_a11y);
+            _needsAnim = YES;
+        } else if (kc == 123) { /* Left Arrow */
+            mf_a11y_step_focused(&_a11y, -1);
+            _needsAnim = YES;
+        } else if (kc == 124) { /* Right Arrow */
+            mf_a11y_step_focused(&_a11y, 1);
+            _needsAnim = YES;
+        } else if (kc == 53) { /* Escape clears focus ring */
+            mf_a11y_clear_focus(&_a11y);
+            _needsAnim = YES;
+        }
+    }
 }
 
 /* =========================================================================
@@ -173,17 +272,25 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
  * ========================================================================= */
 - (BOOL)button:(const char *)label rect:(simd_float4)r variant:(MfButtonVariant)var {
     MfWidgetAnimState *st = [self stateForId:label initVal:0.0f];
+    [self registerA11yId:st->id role:MF_A11Y_BUTTON rect:r label:label valueText:NULL
+                     num:0 min:0 max:0 checked:NO selected:NO];
     BOOL hov = ptInRect(_mouse, r);
     if (hov) _anyHover = YES;
     BOOL pressed = hov && _mouseDown;
-    BOOL clicked = hov && _mouseJustReleased;
+    BOOL kbdAct  = mf_a11y_consume_activation(&_a11y, st->id);
+    BOOL clicked = (hov && _mouseJustReleased) || kbdAct;
 
     float prevH = st->hover_t, prevP = st->press_t;
-    mf_spring_critical_step(&st->hover_t, &st->vel, hov ? 1.0f : 0.0f, 26.0f, _dt);
-    st->press_t += ((pressed ? 1.0f : 0.0f) - st->press_t) * fminf(1.0f, _dt * 30.0f);
+    if (_reducedMotion) {
+        st->hover_t = hov ? 1.0f : 0.0f; st->vel = 0.0f;
+        st->press_t = pressed ? 1.0f : 0.0f;
+    } else {
+        mf_spring_critical_step(&st->hover_t, &st->vel, hov ? 1.0f : 0.0f, 26.0f, _dt);
+        st->press_t += ((pressed ? 1.0f : 0.0f) - st->press_t) * fminf(1.0f, _dt * 30.0f);
+    }
     if (fabsf(st->hover_t - prevH) > 0.002f || fabsf(st->press_t - prevP) > 0.002f) _needsAnim = YES;
 
-    float shrink = st->press_t * 1.2f;
+    float shrink = _reducedMotion ? 0.0f : (st->press_t * 1.2f);
     simd_float4 dr = simd_make_float4(r.x + shrink, r.y + shrink, r.z - shrink * 2.0f, r.w - shrink * 2.0f);
 
     simd_float4 fill = _theme.surface;
@@ -196,7 +303,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     if (var == MF_BTN_PRIMARY) {
         fill = lerp4(_theme.accent, simd_make_float4(_theme.accent.x * 1.12f, _theme.accent.y * 1.12f, _theme.accent.z * 1.12f, 1.0f), st->hover_t);
         sec  = simd_make_float4(fill.x * 0.86f, fill.y * 0.86f, fill.z * 0.86f, 1.0f);
-        bord = simd_make_float4(1, 1, 1, 0.14f);
+        bord = simd_make_float4(1, 1, 1, _highContrast ? 0.45f : 0.14f);
         txt  = mf_rgba(0xFFFFFF, 1.0f);
         mode = MF_MAT_GRADIENT_V;
     } else if (var == MF_BTN_DANGER) {
@@ -213,41 +320,49 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     }
 
     MfRectStyle rs = { .fill = fill, .secondary = sec, .border = bord,
-                       .radius = rad, .border_width = (var == MF_BTN_GHOST ? 0.0f : 1.0f),
+                       .radius = rad, .border_width = (var == MF_BTN_GHOST ? 0.0f : [self borderW:1.0f]),
                        .softness = 0.85f, .mode = mode, .extra = simd_make_float4(0) };
     [_gfx drawRect:dr style:rs clip:mf_no_clip() overlay:_overlayMode];
     [_gfx drawText:label x:(dr.x + dr.z * 0.5f) y:(dr.y + dr.w * 0.5f) align:MF_ALIGN_CENTER
-              font:MF_FONT_SANS size:12.5f bold:YES color:txt alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+              font:MF_FONT_SANS size:[self scaledFont:12.5f] bold:YES color:txt alpha:1.0f clip:mf_no_clip() overlay:_overlayMode];
+    [self drawFocusRingForId:st->id rect:dr radius:rad];
 
-    if (clicked && _soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.0f, 0.0f);
+    if (clicked) {
+        if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.0f, 0.0f);
+        if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_GENERIC);
+    }
     return clicked;
 }
 
 /* =========================================================================
- * 2. macOS-Style Spring Toggle Switch
+ * 2. macOS-Style Spring Toggle Switch (VoiceOver + Keyboard Accessible)
  * ========================================================================= */
 - (BOOL)toggle:(const char *)label id:(const char *)wid rect:(simd_float4)r value:(BOOL *)val {
     BOOL cur = val ? *val : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(cur ? 1.0f : 0.0f)];
+    [self registerA11yId:st->id role:MF_A11Y_TOGGLE rect:r label:label valueText:(cur ? "On" : "Off")
+                     num:(cur ? 1.0f : 0.0f) min:0 max:1 checked:cur selected:NO];
     BOOL hov = ptInRect(_mouse, r);
     if (hov) _anyHover = YES;
 
     BOOL changed = NO;
-    if (hov && _mouseJustReleased && val) {
+    if (((hov && _mouseJustReleased) || mf_a11y_consume_activation(&_a11y, st->id)) && val) {
         *val = !(*val);
         cur = *val;
         changed = YES;
         if (_soundEnabled) mf_audio_play(cur ? MF_SFX_TOGGLE_ON : MF_SFX_TOGGLE_OFF, 1.0f, 0.0f);
+        if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
     }
 
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, cur ? 1.0f : 0.0f, 28.0f, _dt);
+    if (_reducedMotion) { st->value = cur ? 1.0f : 0.0f; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, cur ? 1.0f : 0.0f, 28.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
     float t = fmaxf(0.0f, fminf(1.0f, st->value));
 
     if (label && *label) {
         [_gfx drawText:label x:r.x y:(r.y + r.w * 0.5f) align:MF_ALIGN_LEFT
-                  font:MF_FONT_SANS size:12.5f bold:NO color:_theme.text_primary alpha:1.0f
+                  font:MF_FONT_SANS size:[self scaledFont:12.5f] bold:NO color:_theme.text_primary alpha:1.0f
                   clip:mf_no_clip() overlay:_overlayMode];
     }
 
@@ -257,7 +372,7 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     simd_float4 trackCol = lerp4(_theme.pill, _theme.accent, t);
     simd_float4 trackBord = lerp4(_theme.border, _theme.accent, t);
     [_gfx drawRoundedRect:simd_make_float4(sx, sy, swW, swH) fill:trackCol border:trackBord
-                   radius:12.0f borderWidth:1.0f clip:mf_no_clip() overlay:_overlayMode];
+                   radius:12.0f borderWidth:[self borderW:1.0f] clip:mf_no_clip() overlay:_overlayMode];
 
     float knobR = 18.0f;
     float kx = sx + 3.0f + t * (swW - knobR - 6.0f);
@@ -265,11 +380,12 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     [_gfx drawElevatedCard:simd_make_float4(kx, ky, knobR, knobR) fill:mf_rgba(0xFFFFFF, 1.0f)
                     border:simd_make_float4(0, 0, 0, 0.08f) radius:9.0f elevation:3.0f
                       dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
+    [self drawFocusRingForId:st->id rect:simd_make_float4(sx, sy, swW, swH) radius:12.0f];
     return changed;
 }
 
 /* =========================================================================
- * 3. Continuous Spring Slider with Live Value Readout
+ * 3. Continuous Spring Slider (Mouse Drag + Arrow Key Step + VoiceOver)
  * ========================================================================= */
 - (BOOL)slider:(const char *)label id:(const char *)wid rect:(simd_float4)r
          value:(float *)val min:(float)minV max:(float)maxV format:(const char *)fmt {
@@ -291,27 +407,39 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         float nv = minV + norm * (maxV - minV);
         if (fabsf(nv - *val) > 1e-4f) { *val = nv; changed = YES; }
     }
+    int32_t kstep = mf_a11y_consume_step(&_a11y, h);
+    if (kstep != 0) {
+        float nv = fmaxf(minV, fminf(maxV, *val + (maxV - minV) * 0.05f * (float)kstep));
+        if (fabsf(nv - *val) > 1e-4f) {
+            *val = nv; changed = YES;
+            if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_LEVEL_CHANGE);
+        }
+    }
+
+    char vbuf[32];
+    snprintf(vbuf, sizeof(vbuf), fmt ? fmt : "%.2f", *val);
+    [self registerA11yId:h role:MF_A11Y_SLIDER rect:r label:label valueText:vbuf
+                     num:*val min:minV max:maxV checked:NO selected:NO];
 
     float targetNorm = (*val - minV) / (maxV - minV);
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, targetNorm, 36.0f, _dt);
+    if (_reducedMotion) { st->value = targetNorm; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, targetNorm, 36.0f, _dt);
     if (fabsf(st->value - prev) > 0.0005f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
     float norm = fmaxf(0.0f, fminf(1.0f, st->value));
 
     if (label && *label) {
         [_gfx drawText:label x:r.x y:(r.y + 8.0f) align:MF_ALIGN_LEFT
-                  font:MF_FONT_SANS size:12.0f bold:NO color:_theme.text_muted alpha:1.0f
+                  font:MF_FONT_SANS size:[self scaledFont:12.0f] bold:NO color:_theme.text_muted alpha:1.0f
                   clip:mf_no_clip() overlay:_overlayMode];
     }
-    char vbuf[32];
-    snprintf(vbuf, sizeof(vbuf), fmt ? fmt : "%.2f", *val);
     [_gfx drawText:vbuf x:(r.x + r.z) y:(r.y + 8.0f) align:MF_ALIGN_RIGHT
-              font:MF_FONT_MONO size:11.5f bold:YES color:_theme.text_primary alpha:1.0f
+              font:MF_FONT_MONO size:[self scaledFont:11.5f] bold:YES color:_theme.text_primary alpha:1.0f
               clip:mf_no_clip() overlay:_overlayMode];
 
     /* Track + Active Fill */
     [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - 3.0f, r.z, 6.0f) fill:_theme.pill border:_theme.border
-                   radius:3.0f borderWidth:0.5f clip:mf_no_clip() overlay:_overlayMode];
+                   radius:3.0f borderWidth:[self borderW:0.5f] clip:mf_no_clip() overlay:_overlayMode];
     float fillW = fmaxf(6.0f, r.z * norm);
     [_gfx drawRoundedRect:simd_make_float4(r.x, trackY - 3.0f, fillW, 6.0f) fill:_theme.accent border:simd_make_float4(0)
                    radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:_overlayMode];
@@ -323,11 +451,12 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     [_gfx drawElevatedCard:simd_make_float4(tx, ty, thumbD, thumbD) fill:mf_rgba(0xFFFFFF, 1.0f)
                     border:_theme.accent radius:(thumbD * 0.5f) elevation:4.0f
                       dark:_theme.dark clip:mf_no_clip() overlay:_overlayMode];
+    [self drawFocusRingForId:h rect:simd_make_float4(r.x, trackY - 9.0f, r.z, 18.0f) radius:9.0f];
     return changed;
 }
 
 /* =========================================================================
- * 4. Segmented Control with Spring-Sliding Active Pill
+ * 4. Segmented Control (Spring Pill + Arrow Key Step + VoiceOver)
  * ========================================================================= */
 - (BOOL)segmentedControl:(const char *)wid rect:(simd_float4)r
                   labels:(const char *const *)labels count:(int)count selected:(int *)selected {
@@ -337,6 +466,8 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
     if (sel >= count) sel = count - 1;
 
     MfWidgetAnimState *st = [self stateForId:wid initVal:(float)sel];
+    [self registerA11yId:st->id role:MF_A11Y_TAB rect:r label:labels[sel] valueText:labels[sel]
+                     num:(float)sel min:0 max:(float)(count - 1) checked:NO selected:YES];
     float segW = (r.z - 6.0f) / (float)count;
 
     BOOL changed = NO;
@@ -346,16 +477,25 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
             _anyHover = YES;
             if (_mouseJustReleased && i != sel) {
                 *selected = i; sel = i; changed = YES;
-                if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.08f, 0.0f);
             }
         }
     }
+    int32_t kstep = mf_a11y_consume_step(&_a11y, st->id);
+    if (kstep != 0) {
+        int ns = (sel + kstep + count) % count;
+        if (ns != sel) { *selected = ns; sel = ns; changed = YES; }
+    }
+    if (changed) {
+        if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.08f, 0.0f);
+        if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
+    }
 
     float prev = st->value;
-    mf_spring_critical_step(&st->value, &st->vel, (float)sel, 32.0f, _dt);
+    if (_reducedMotion) { st->value = (float)sel; st->vel = 0.0f; }
+    else mf_spring_critical_step(&st->value, &st->vel, (float)sel, 32.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
 
-    [_gfx drawRoundedRect:r fill:_theme.pill border:_theme.border radius:9.0f borderWidth:1.0f
+    [_gfx drawRoundedRect:r fill:_theme.pill border:_theme.border radius:9.0f borderWidth:[self borderW:1.0f]
                      clip:mf_no_clip() overlay:_overlayMode];
 
     simd_float4 pillR = simd_make_float4(r.x + 3.0f + st->value * segW, r.y + 3.0f, segW, r.w - 6.0f);
@@ -366,10 +506,11 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         float cx = r.x + 3.0f + segW * ((float)i + 0.5f);
         BOOL active = (i == sel);
         [_gfx drawText:labels[i] x:cx y:(r.y + r.w * 0.5f) align:MF_ALIGN_CENTER
-                  font:MF_FONT_SANS size:12.0f bold:YES
+                  font:MF_FONT_SANS size:[self scaledFont:12.0f] bold:YES
                  color:(active ? mf_rgba(0xFFFFFF, 1.0f) : _theme.text_muted) alpha:1.0f
                   clip:mf_no_clip() overlay:_overlayMode];
     }
+    [self drawFocusRingForId:st->id rect:r radius:9.0f];
     return changed;
 }
 
@@ -412,20 +553,23 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
  * ========================================================================= */
 - (BOOL)dropdownButton:(const char *)label id:(const char *)wid rect:(simd_float4)r
                  items:(NSArray<NSString *> *)items selectedIndex:(int *)selectedIdx inView:(NSView *)view {
-    (void)wid;
+    uint64_t h = mf_fnv1a(wid, strlen(wid), 0);
+    [self registerA11yId:h role:MF_A11Y_POPUP_BUTTON rect:r label:label valueText:label
+                     num:0 min:0 max:0 checked:NO selected:NO];
     BOOL hov = ptInRect(_mouse, r);
     if (hov) _anyHover = YES;
 
     [_gfx drawRoundedRect:r fill:(hov ? _theme.pill : _theme.surface)
                    border:(hov ? _theme.accent : _theme.border)
-                   radius:7.5f borderWidth:1.0f clip:mf_no_clip() overlay:_overlayMode];
+                   radius:7.5f borderWidth:[self borderW:1.0f] clip:mf_no_clip() overlay:_overlayMode];
     [_gfx drawTextClipped:label x:(r.x + 10.0f) y:(r.y + r.w * 0.5f) maxWidth:(r.z - 28.0f)
-                     font:MF_FONT_SANS size:12.0f bold:YES color:_theme.text_primary alpha:1.0f overlay:_overlayMode];
+                     font:MF_FONT_SANS size:[self scaledFont:12.0f] bold:YES color:_theme.text_primary alpha:1.0f overlay:_overlayMode];
     [_gfx drawText:"▾" x:(r.x + r.z - 13.0f) y:(r.y + r.w * 0.5f - 0.5f) align:MF_ALIGN_CENTER
               font:MF_FONT_SANS size:15.5f bold:NO color:_theme.text_muted alpha:1.0f
               clip:mf_no_clip() overlay:_overlayMode];
+    [self drawFocusRingForId:h rect:r radius:7.5f];
 
-    if (hov && _mouseJustReleased && view && items.count > 0) {
+    if (((hov && _mouseJustReleased) || mf_a11y_consume_activation(&_a11y, h)) && view && items.count > 0) {
         MFDropdownTarget *tgt = [[MFDropdownTarget alloc] init];
         tgt.chosenIndex = -1;
         NSMenu *menu = [[NSMenu alloc] init];
@@ -465,6 +609,8 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 - (BOOL)textInput:(const char *)placeholder id:(const char *)wid rect:(simd_float4)r state:(MfTextInputState *)st {
     if (!st) return NO;
     uint64_t h = mf_fnv1a(wid, strlen(wid), 0);
+    [self registerA11yId:h role:MF_A11Y_TEXT_FIELD rect:r label:(placeholder ?: "Text Field")
+               valueText:(st->length > 0 ? st->text : "") num:0 min:0 max:0 checked:NO selected:st->focused];
     BOOL hov = ptInRect(_mouse, r);
     if (hov) _anyHover = YES;
 
@@ -472,11 +618,35 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
         if (hov) { _focusedInputId = h; st->focused = true; st->blink_t = 0.0f; }
         else if (_focusedInputId == h) { _focusedInputId = 0; st->focused = false; }
     }
+    if (mf_a11y_consume_activation(&_a11y, h)) {
+        _focusedInputId = h; st->focused = true; st->blink_t = 0.0f;
+    }
 
     BOOL changed = NO;
     if (st->focused && _lastKeyEvent) {
         uint16_t kc = _lastKeyEvent.keyCode;
-        if (kc == 51) { /* Backspace — Zig grapheme/Harakat cluster-safe! */
+        BOOL cmd = ((_lastKeyEvent.modifierFlags & NSEventModifierFlagCommand) != 0);
+        NSString *charsIgnore = _lastKeyEvent.charactersIgnoringModifiers;
+        if (cmd && [charsIgnore isEqualToString:@"c"]) {
+            mf_clipboard_set(st->text);
+        } else if (cmd && [charsIgnore isEqualToString:@"x"]) {
+            mf_clipboard_set(st->text);
+            st->text[0] = '\0'; st->length = 0; st->cursor = 0; changed = YES;
+        } else if (cmd && [charsIgnore isEqualToString:@"v"]) {
+            char clip[256];
+            size_t clen = mf_clipboard_get(clip, sizeof(clip));
+            if (clen > 0) {
+                size_t space = sizeof(st->text) - 1 - (size_t)st->length;
+                size_t copy = clen < space ? clen : space;
+                memcpy(st->text + st->length, clip, copy);
+                st->length += (int)copy;
+                st->text[st->length] = '\0';
+                st->cursor = st->length;
+                changed = YES;
+            }
+        } else if (cmd && [charsIgnore isEqualToString:@"a"]) {
+            st->text[0] = '\0'; st->length = 0; st->cursor = 0; changed = YES;
+        } else if (kc == 51) { /* Backspace — Zig grapheme/Harakat cluster-safe! */
             if (st->length > 0) {
                 st->length = (int)mf_utf8_prev_cluster(st->text, (size_t)st->length, (size_t)st->length);
                 st->text[st->length] = '\0';
@@ -547,18 +717,19 @@ MfTheme mf_theme_dark(uint32_t accent_hex) {
 
 - (void)progressBar:(simd_float4)r progress:(float)p01 shimmer:(BOOL)shimmer color:(simd_float4)col {
     p01 = fmaxf(0.0f, fminf(1.0f, p01));
+    BOOL effShimmer = shimmer && !_reducedMotion;
     float rad = r.w * 0.5f;
-    [_gfx drawRoundedRect:r fill:_theme.pill border:_theme.border radius:rad borderWidth:0.5f
+    [_gfx drawRoundedRect:r fill:_theme.pill border:_theme.border radius:rad borderWidth:[self borderW:0.5f]
                      clip:mf_no_clip() overlay:_overlayMode];
     if (p01 > 0.005f) {
         simd_float4 fr = simd_make_float4(r.x, r.y, fmaxf(r.w, r.z * p01), r.w);
         MfRectStyle st = {
             .fill = col, .secondary = col, .border = simd_make_float4(0),
             .radius = rad, .border_width = 0.0f, .softness = 0.8f,
-            .mode = shimmer ? MF_MAT_SHIMMER : MF_MAT_FLAT, .extra = simd_make_float4(0)
+            .mode = effShimmer ? MF_MAT_SHIMMER : MF_MAT_FLAT, .extra = simd_make_float4(0)
         };
         [_gfx drawRect:fr style:st clip:r overlay:_overlayMode];
-        if (shimmer) _needsAnim = YES;
+        if (effShimmer) _needsAnim = YES;
     }
 }
 

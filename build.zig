@@ -37,6 +37,7 @@ pub fn build(b: *std.Build) void {
         "-Iinclude",
         "src/mf_shaders_inc.S",
         "src/mf_audio_mac.c",
+        "src/mf_platform.m",
         "src/mf_metal.m",
         "src/mf_ui.m",
         "examples/showcase/main.m",
