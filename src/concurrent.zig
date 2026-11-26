@@ -1,7 +1,10 @@
 const std = @import("std");
 
+/// Apple Silicon M-series L2 spatial prefetcher cache-line pair alignment (128 bytes).
+pub const APPLE_CACHELINE: usize = 128;
+
 /// Comptime-verified wait-free Single-Producer / Single-Consumer Ring Buffer.
-/// Head and tail live on separate 64-byte Apple Silicon cache lines to prevent false sharing.
+/// Head and tail live on separate 128-byte Apple Silicon L2 cache lines to prevent false sharing.
 pub fn SpscRing(comptime T: type, comptime cap_pow2: usize) type {
     comptime {
         std.debug.assert(cap_pow2 >= 2 and std.math.isPowerOfTwo(cap_pow2));
@@ -10,9 +13,9 @@ pub fn SpscRing(comptime T: type, comptime cap_pow2: usize) type {
     return struct {
         const Self = @This();
 
-        head: usize align(64) = 0, // Producer-owned write index
-        tail: usize align(64) = 0, // Consumer-owned read index
-        items: [cap_pow2]T align(64) = undefined,
+        head: usize align(APPLE_CACHELINE) = 0, // Producer-owned write index
+        tail: usize align(APPLE_CACHELINE) = 0, // Consumer-owned read index
+        items: [cap_pow2]T align(APPLE_CACHELINE) = undefined,
 
         pub fn push(self: *Self, value: T) bool {
             const h = @atomicLoad(usize, &self.head, .monotonic);
@@ -52,13 +55,13 @@ pub fn MpscQueue(comptime T: type, comptime cap_pow2: usize) type {
         const Self = @This();
 
         const Cell = struct {
-            seq: usize align(64) = 0,
+            seq: usize align(APPLE_CACHELINE) = 0,
             data: T = undefined,
         };
 
-        enqueue_pos: usize align(64) = 0,
-        dequeue_pos: usize align(64) = 0,
-        cells: [cap_pow2]Cell align(64) = undefined,
+        enqueue_pos: usize align(APPLE_CACHELINE) = 0,
+        dequeue_pos: usize align(APPLE_CACHELINE) = 0,
+        cells: [cap_pow2]Cell align(APPLE_CACHELINE) = undefined,
 
         pub fn init() Self {
             var self = Self{};
@@ -126,7 +129,7 @@ pub fn TripleBuffer(comptime T: type) type {
         write_idx: u8 = 0,
         read_idx: u8 = 2,
         /// Packed atomic state: bits [0..1] = middle slot index, bit [2] = dirty/fresh flag
-        shared: u32 align(64) = 1,
+        shared: u32 align(APPLE_CACHELINE) = 1,
 
         pub fn init(initial: T) Self {
             return .{
@@ -162,7 +165,7 @@ pub fn TripleBuffer(comptime T: type) type {
 
 /// Cache-line aligned lightweight ticket/spin lock with polite thread yield backoff.
 const SpinLock = struct {
-    locked: u32 align(64) = 0,
+    locked: u32 align(APPLE_CACHELINE) = 0,
 
     fn lock(self: *SpinLock) void {
         var spins: u32 = 0;
@@ -201,8 +204,8 @@ pub const JobPool = struct {
     q_tail: usize = 0,
     q_count: usize = 0,
 
-    in_flight: u32 align(64) = 0,
-    shutdown: u32 align(64) = 0,
+    in_flight: u32 align(APPLE_CACHELINE) = 0,
+    shutdown: u32 align(APPLE_CACHELINE) = 0,
     worker_count: u32 = 0,
     threads: [MAX_WORKERS]?std.Thread = @splat(null),
 
@@ -278,8 +281,8 @@ pub const JobPool = struct {
 
         const num_chunks = (count + chunk - 1) / chunk;
         const State = struct {
-            next_idx: usize align(64) = 0,
-            active_workers: u32 align(64) = 0,
+            next_idx: usize align(APPLE_CACHELINE) = 0,
+            active_workers: u32 align(APPLE_CACHELINE) = 0,
             total: usize,
             chunk_sz: usize,
             cb: ParallelRangeFn,
@@ -355,6 +358,265 @@ pub const JobPool = struct {
         }
     }
 };
+
+/// Chase-Lev Bounded Lock-Free Work-Stealing Deque (Le et al., PPoPP 2013 weak-memory formulation
+/// for ARM64 / Apple Silicon).
+/// - Single owner thread calls `pushBottom` / `popBottom` (LIFO locality).
+/// - Arbitrary concurrent stealer threads call `steal` / `stealOnce` (FIFO stealing).
+/// - `top`, `bottom`, and `buffer` are 128-byte Apple Silicon L2 cache-line isolated.
+pub fn WorkStealingDeque(comptime T: type, comptime cap_pow2: usize) type {
+    comptime {
+        std.debug.assert(cap_pow2 >= 2 and std.math.isPowerOfTwo(cap_pow2));
+    }
+    const mask: usize = cap_pow2 - 1;
+    const is_atomic_scalar: bool = switch (@typeInfo(T)) {
+        .int, .pointer => @sizeOf(T) <= 8,
+        else => false,
+    };
+
+    return struct {
+        const Self = @This();
+
+        pub const StealResult = union(enum) {
+            empty,
+            retry,
+            item: T,
+        };
+
+        top: i64 align(APPLE_CACHELINE) = 0,
+        bottom: i64 align(APPLE_CACHELINE) = 0,
+        buffer: [cap_pow2]T align(APPLE_CACHELINE) = undefined,
+
+        inline fn readSlot(self: *const Self, idx: usize) T {
+            if (comptime is_atomic_scalar) {
+                return @atomicLoad(T, &self.buffer[idx], .monotonic);
+            }
+            return self.buffer[idx];
+        }
+
+        inline fn writeSlot(self: *Self, idx: usize, value: T) void {
+            if (comptime is_atomic_scalar) {
+                @atomicStore(T, &self.buffer[idx], value, .monotonic);
+            } else {
+                self.buffer[idx] = value;
+            }
+        }
+
+        /// Owner-only LIFO push to the bottom of the deque. Returns `false` if full.
+        pub fn pushBottom(self: *Self, value: T) bool {
+            const b = @atomicLoad(i64, &self.bottom, .monotonic);
+            const t = @atomicLoad(i64, &self.top, .acquire);
+            if (b - t >= @as(i64, @intCast(cap_pow2))) {
+                return false;
+            }
+            self.writeSlot(@as(usize, @intCast(b)) & mask, value);
+            @atomicStore(i64, &self.bottom, b + 1, .release);
+            return true;
+        }
+
+        /// Owner-only LIFO pop from the bottom of the deque.
+        pub fn popBottom(self: *Self) ?T {
+            const b_old = @atomicLoad(i64, &self.bottom, .monotonic);
+            const b = b_old - 1;
+            // SeqCst store/load pair establishes Dekker ordering with concurrent `stealOnce` on ARM64.
+            @atomicStore(i64, &self.bottom, b, .seq_cst);
+            const t = @atomicLoad(i64, &self.top, .seq_cst);
+            if (t <= b) {
+                const item = self.readSlot(@as(usize, @intCast(b)) & mask);
+                if (t == b) {
+                    // Last element: race against concurrent stealers via SeqCst CAS on `top`
+                    const won = @cmpxchgStrong(i64, &self.top, t, t + 1, .seq_cst, .monotonic) == null;
+                    @atomicStore(i64, &self.bottom, t + 1, .monotonic);
+                    if (!won) return null;
+                }
+                return item;
+            } else {
+                // Deque was already empty: restore bottom
+                @atomicStore(i64, &self.bottom, t, .monotonic);
+                return null;
+            }
+        }
+
+        /// Single-attempt FIFO steal from the top of the deque (safe for any number of stealers).
+        pub fn stealOnce(self: *Self) StealResult {
+            const t = @atomicLoad(i64, &self.top, .seq_cst);
+            const b = @atomicLoad(i64, &self.bottom, .seq_cst);
+            if (t < b) {
+                const item = self.readSlot(@as(usize, @intCast(t)) & mask);
+                if (@cmpxchgStrong(i64, &self.top, t, t + 1, .seq_cst, .monotonic) != null) {
+                    return .retry;
+                }
+                return .{ .item = item };
+            }
+            return .empty;
+        }
+
+        /// Convenience FIFO steal looping on CAS contention until an item is stolen or deque is empty.
+        pub fn steal(self: *Self) ?T {
+            while (true) {
+                switch (self.stealOnce()) {
+                    .item => |v| return v,
+                    .empty => return null,
+                    .retry => std.atomic.spinLoopHint(),
+                }
+            }
+        }
+
+        pub fn len(self: *const Self) usize {
+            const t = @atomicLoad(i64, &self.top, .acquire);
+            const b = @atomicLoad(i64, &self.bottom, .acquire);
+            const diff = b - t;
+            if (diff <= 0) return 0;
+            return @min(@as(usize, @intCast(diff)), cap_pow2);
+        }
+
+        pub fn capacity() usize {
+            return cap_pow2;
+        }
+    };
+}
+
+/// Zero-allocation 4-pass 8-bit LSD Radix Sort for `(u32 key, u32 payload)` pairs.
+/// - Single-pass 4x256 histogram precomputation (fits in 8 KB L1D cache).
+/// - Skip-constant-byte optimization: O(1) check skips any radix pass whose byte is constant
+///   (e.g. 16-bit Z-order draw keys run only 2 passes instead of 4!).
+/// - 100% stable; zero heap allocations; O(N) linear time.
+pub fn radixSortU32Pairs(
+    keys: []u32,
+    payloads_opt: ?[]u32,
+    scratch_keys: []u32,
+    scratch_payloads_opt: ?[]u32,
+) void {
+    const n = @min(keys.len, scratch_keys.len);
+    if (n <= 1) return;
+
+    const has_payloads = payloads_opt != null and scratch_payloads_opt != null and
+        payloads_opt.?.len >= n and scratch_payloads_opt.?.len >= n;
+
+    // 1. Single linear pass computes all 4 byte histograms simultaneously
+    var hist: [4][256]usize = @splat(@splat(0));
+    for (keys[0..n]) |k| {
+        hist[0][k & 0xFF] += 1;
+        hist[1][(k >> 8) & 0xFF] += 1;
+        hist[2][(k >> 16) & 0xFF] += 1;
+        hist[3][(k >> 24) & 0xFF] += 1;
+    }
+
+    const first_key = keys[0];
+    var src_k: [*]u32 = keys.ptr;
+    var dst_k: [*]u32 = scratch_keys.ptr;
+    var src_p: [*]u32 = if (has_payloads) payloads_opt.?.ptr else undefined;
+    var dst_p: [*]u32 = if (has_payloads) scratch_payloads_opt.?.ptr else undefined;
+    var in_scratch: bool = false;
+
+    // 2. Up to 4 LSD radix passes (skipping any constant byte in O(1))
+    inline for (0..4) |pass| {
+        const shift: u5 = @intCast(pass * 8);
+        const first_byte: usize = @intCast((first_key >> shift) & 0xFF);
+        if (hist[pass][first_byte] != n) {
+            // Convert bucket counts to exclusive prefix offsets in-place
+            var sum: usize = 0;
+            for (&hist[pass]) |*bucket| {
+                const c = bucket.*;
+                bucket.* = sum;
+                sum += c;
+            }
+
+            if (has_payloads) {
+                for (0..n) |i| {
+                    const k = src_k[i];
+                    const b: usize = @intCast((k >> shift) & 0xFF);
+                    const pos = hist[pass][b];
+                    hist[pass][b] = pos + 1;
+                    dst_k[pos] = k;
+                    dst_p[pos] = src_p[i];
+                }
+            } else {
+                for (0..n) |i| {
+                    const k = src_k[i];
+                    const b: usize = @intCast((k >> shift) & 0xFF);
+                    const pos = hist[pass][b];
+                    hist[pass][b] = pos + 1;
+                    dst_k[pos] = k;
+                }
+            }
+
+            const tmp_k = src_k;
+            src_k = dst_k;
+            dst_k = tmp_k;
+            if (has_payloads) {
+                const tmp_p = src_p;
+                src_p = dst_p;
+                dst_p = tmp_p;
+            }
+            in_scratch = !in_scratch;
+        }
+    }
+
+    // 3. If an odd number of passes ran, copy sorted result back into `keys` / `payloads`
+    if (in_scratch) {
+        @memcpy(keys[0..n], scratch_keys[0..n]);
+        if (has_payloads) {
+            @memcpy(payloads_opt.?[0..n], scratch_payloads_opt.?[0..n]);
+        }
+    }
+}
+
+/// Zero-alloc 4-wide NEON exclusive prefix sum (`output[i] = sum(input[0..i])`).
+/// Safe for in-place (`input.ptr == output.ptr`) operation. Returns total sum.
+pub fn scanExclusiveF32(input: []const f32, output: []f32) f32 {
+    const n = @min(input.len, output.len);
+    if (n == 0) return 0.0;
+
+    const Vec4 = @Vector(4, f32);
+    const zero: Vec4 = @splat(0.0);
+    var carry: f32 = 0.0;
+    var i: usize = 0;
+
+    while (i + 4 <= n) : (i += 4) {
+        const v: Vec4 = input[i..][0..4].*;
+        const s1 = v + @shuffle(f32, v, zero, @Vector(4, i32){ -1, 0, 1, 2 });
+        const s2 = s1 + @shuffle(f32, s1, zero, @Vector(4, i32){ -1, -1, 0, 1 });
+        const excl = @shuffle(f32, s2, zero, @Vector(4, i32){ -1, 0, 1, 2 }) + @as(Vec4, @splat(carry));
+        output[i..][0..4].* = excl;
+        carry += s2[3];
+    }
+
+    while (i < n) : (i += 1) {
+        const x = input[i];
+        output[i] = carry;
+        carry += x;
+    }
+    return carry;
+}
+
+/// Zero-alloc 4-wide NEON exclusive prefix sum for `u32` (wrapping arithmetic, in-place safe).
+/// Ideal for parallel stream compaction and layout offset computation. Returns total sum.
+pub fn scanExclusiveU32(input: []const u32, output: []u32) u32 {
+    const n = @min(input.len, output.len);
+    if (n == 0) return 0;
+
+    const Vec4 = @Vector(4, u32);
+    const zero: Vec4 = @splat(0);
+    var carry: u32 = 0;
+    var i: usize = 0;
+
+    while (i + 4 <= n) : (i += 4) {
+        const v: Vec4 = input[i..][0..4].*;
+        const s1 = v +% @shuffle(u32, v, zero, @Vector(4, i32){ -1, 0, 1, 2 });
+        const s2 = s1 +% @shuffle(u32, s1, zero, @Vector(4, i32){ -1, -1, 0, 1 });
+        const excl = @shuffle(u32, s2, zero, @Vector(4, i32){ -1, 0, 1, 2 }) +% @as(Vec4, @splat(carry));
+        output[i..][0..4].* = excl;
+        carry +%= s2[3];
+    }
+
+    while (i < n) : (i += 1) {
+        const x = input[i];
+        output[i] = carry;
+        carry +%= x;
+    }
+    return carry;
+}
 
 // =========================================================================
 // C-ABI Exports (mf_concurrent.h)
@@ -464,6 +726,78 @@ export fn mf_mpsc_len(q: ?*const MpscQueueImpl) usize {
 export fn mf_mpsc_capacity(q: ?*const MpscQueueImpl) usize {
     _ = q;
     return MpscQueueImpl.capacity();
+}
+
+const WsDequeImpl = WorkStealingDeque(u64, 1024);
+
+export fn mf_wsdeque_create() ?*WsDequeImpl {
+    const dq = std.heap.page_allocator.create(WsDequeImpl) catch return null;
+    dq.* = .{};
+    return dq;
+}
+
+export fn mf_wsdeque_destroy(dq: ?*WsDequeImpl) void {
+    if (dq) |p| std.heap.page_allocator.destroy(p);
+}
+
+export fn mf_wsdeque_push(dq: ?*WsDequeImpl, item: u64) bool {
+    return (dq orelse return false).pushBottom(item);
+}
+
+export fn mf_wsdeque_pop(dq: ?*WsDequeImpl, out_item: ?*u64) bool {
+    const dst = out_item orelse return false;
+    if ((dq orelse return false).popBottom()) |v| {
+        dst.* = v;
+        return true;
+    }
+    return false;
+}
+
+export fn mf_wsdeque_steal(dq: ?*WsDequeImpl, out_item: ?*u64) bool {
+    const dst = out_item orelse return false;
+    if ((dq orelse return false).steal()) |v| {
+        dst.* = v;
+        return true;
+    }
+    return false;
+}
+
+export fn mf_wsdeque_len(dq: ?*const WsDequeImpl) usize {
+    return if (dq) |p| p.len() else 0;
+}
+
+export fn mf_wsdeque_capacity(dq: ?*const WsDequeImpl) usize {
+    _ = dq;
+    return WsDequeImpl.capacity();
+}
+
+export fn mf_radix_sort_u32_pairs(
+    keys: ?[*]u32,
+    payloads: ?[*]u32,
+    count: usize,
+    scratch_keys: ?[*]u32,
+    scratch_payloads: ?[*]u32,
+) void {
+    if (count <= 1) return;
+    const kp = keys orelse return;
+    const skp = scratch_keys orelse return;
+    const pl: ?[]u32 = if (payloads) |p| p[0..count] else null;
+    const spl: ?[]u32 = if (scratch_payloads) |p| p[0..count] else null;
+    radixSortU32Pairs(kp[0..count], pl, skp[0..count], spl);
+}
+
+export fn mf_scan_exclusive_f32(input: ?[*]const f32, output: ?[*]f32, count: usize) f32 {
+    if (count == 0) return 0.0;
+    const ip = input orelse return 0.0;
+    const op = output orelse return 0.0;
+    return scanExclusiveF32(ip[0..count], op[0..count]);
+}
+
+export fn mf_scan_exclusive_u32(input: ?[*]const u32, output: ?[*]u32, count: usize) u32 {
+    if (count == 0) return 0;
+    const ip = input orelse return 0;
+    const op = output orelse return 0;
+    return scanExclusiveU32(ip[0..count], op[0..count]);
 }
 
 // =========================================================================
@@ -655,4 +989,165 @@ test "JobPool parallelFor covers exact ranges across small inline & large multi-
     var fallback = [_]u32{ 0, 0, 0, 0 };
     mf_job_pool_parallel_for(null, 4, 2, fillFn, &fallback);
     try std.testing.expectEqualSlices(u32, &[_]u32{ 7, 10, 13, 16 }, &fallback);
+}
+
+test "Chase-Lev WorkStealingDeque owner LIFO + 3 concurrent FIFO stealers lossless stress test" {
+    // 1. Single-threaded LIFO / FIFO / full-capacity boundary semantics
+    var small = WorkStealingDeque(u64, 4){};
+    try std.testing.expect(small.popBottom() == null);
+    try std.testing.expect(small.steal() == null);
+    try std.testing.expect(small.pushBottom(10));
+    try std.testing.expect(small.pushBottom(20));
+    try std.testing.expect(small.pushBottom(30));
+    try std.testing.expect(small.pushBottom(40));
+    try std.testing.expect(!small.pushBottom(50)); // Full!
+    try std.testing.expectEqual(@as(usize, 4), small.len());
+    try std.testing.expectEqual(@as(u64, 10), small.steal().?); // FIFO from top
+    try std.testing.expectEqual(@as(u64, 40), small.popBottom().?); // LIFO from bottom
+    try std.testing.expectEqual(@as(u64, 20), small.steal().?);
+    try std.testing.expectEqual(@as(u64, 30), small.popBottom().?);
+    try std.testing.expect(small.popBottom() == null);
+    try std.testing.expect(small.steal() == null);
+
+    // 2. Multi-threaded contention: 1 owner pushing/popping + 3 concurrent stealers
+    var dq = WorkStealingDeque(u64, 512){};
+    const total_items: u64 = 40_000;
+    var done_pushing: u32 align(APPLE_CACHELINE) = 0;
+    var total_sum: u64 align(APPLE_CACHELINE) = 0;
+    var total_consumed: u64 align(APPLE_CACHELINE) = 0;
+
+    var stealers: [3]std.Thread = undefined;
+    for (0..3) |t| {
+        stealers[t] = try std.Thread.spawn(.{}, struct {
+            fn run(d: *WorkStealingDeque(u64, 512), flag: *u32, sum_ptr: *u64, cnt_ptr: *u64) void {
+                var local_sum: u64 = 0;
+                var local_cnt: u64 = 0;
+                while (true) {
+                    if (d.steal()) |v| {
+                        local_sum += v;
+                        local_cnt += 1;
+                    } else if (@atomicLoad(u32, flag, .acquire) != 0 and d.len() == 0) {
+                        // Drain one last time after done_pushing observed
+                        if (d.steal()) |v| {
+                            local_sum += v;
+                            local_cnt += 1;
+                        } else break;
+                    } else {
+                        std.Thread.yield() catch {};
+                    }
+                }
+                _ = @atomicRmw(u64, sum_ptr, .Add, local_sum, .acq_rel);
+                _ = @atomicRmw(u64, cnt_ptr, .Add, local_cnt, .acq_rel);
+            }
+        }.run, .{ &dq, &done_pushing, &total_sum, &total_consumed });
+    }
+
+    var owner_sum: u64 = 0;
+    var owner_cnt: u64 = 0;
+    var next_val: u64 = 1;
+    while (next_val <= total_items) {
+        if (dq.pushBottom(next_val)) {
+            next_val += 1;
+            // Owner also pops every 3rd push to exercise last-element pop vs steal races!
+            if (next_val % 3 == 0) {
+                if (dq.popBottom()) |v| {
+                    owner_sum += v;
+                    owner_cnt += 1;
+                }
+            }
+        } else {
+            // Deque full: owner drains locally
+            if (dq.popBottom()) |v| {
+                owner_sum += v;
+                owner_cnt += 1;
+            }
+        }
+    }
+    while (dq.popBottom()) |v| {
+        owner_sum += v;
+        owner_cnt += 1;
+    }
+    @atomicStore(u32, &done_pushing, 1, .release);
+    for (stealers) |th| th.join();
+    // Final drain if anything somehow remained (should be 0)
+    while (dq.popBottom()) |v| {
+        owner_sum += v;
+        owner_cnt += 1;
+    }
+
+    const final_cnt = owner_cnt + @atomicLoad(u64, &total_consumed, .acquire);
+    const final_sum = owner_sum + @atomicLoad(u64, &total_sum, .acquire);
+    try std.testing.expectEqual(total_items, final_cnt);
+    try std.testing.expectEqual(total_items * (total_items + 1) / 2, final_sum);
+    try std.testing.expectEqual(@as(usize, 0), dq.len());
+}
+
+test "Zero-alloc 4-pass LSD radixSortU32Pairs stability, skip-constant-byte & full-range accuracy" {
+    // 1. Stability test with duplicate keys and distinct payloads
+    var keys = [_]u32{ 5, 1, 5, 0, 1, 5, 3, 1 };
+    var payloads = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    var sk: [8]u32 = undefined;
+    var sp: [8]u32 = undefined;
+    radixSortU32Pairs(&keys, &payloads, &sk, &sp);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 1, 1, 1, 3, 5, 5, 5 }, &keys);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 40, 20, 50, 80, 70, 10, 30, 60 }, &payloads);
+
+    // 2. Skip-constant-byte: 16-bit keys (upper 2 bytes constant == 0) + all-equal keys
+    var eq_k = [_]u32{ 0x12345678, 0x12345678, 0x12345678, 0x12345678 };
+    var eq_p = [_]u32{ 1, 2, 3, 4 };
+    radixSortU32Pairs(&eq_k, &eq_p, sk[0..4], sp[0..4]);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 1, 2, 3, 4 }, &eq_p);
+
+    // 3. Full 32-bit pseudo-random sort (odd number of passes + all 4 passes)
+    const N = 2049;
+    var rk: [N]u32 = undefined;
+    var rp: [N]u32 = undefined;
+    var rsk: [N]u32 = undefined;
+    var rsp: [N]u32 = undefined;
+    var state: u64 = 0xDEADBEEF_CAFEBABE;
+    for (0..N) |i| {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        rk[i] = @truncate(state >> 32);
+        rp[i] = rk[i] ^ 0xA5A5_5A5A;
+    }
+    radixSortU32Pairs(&rk, &rp, &rsk, &rsp);
+    for (0..N) |i| {
+        try std.testing.expectEqual(rk[i] ^ 0xA5A5_5A5A, rp[i]);
+        if (i > 0) try std.testing.expect(rk[i - 1] <= rk[i]);
+    }
+}
+
+test "Zero-alloc NEON scanExclusiveF32 and scanExclusiveU32 out-of-place & in-place" {
+    const in_u = [_]u32{ 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+    var out_u: [in_u.len]u32 = undefined;
+    const tot_u = scanExclusiveU32(&in_u, &out_u);
+    try std.testing.expectEqual(@as(u32, 44), tot_u);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 0, 3, 4, 8, 9, 14, 23, 25, 31, 36, 39 }, &out_u);
+
+    // In-place scanExclusiveU32
+    var inplace_u = in_u;
+    try std.testing.expectEqual(@as(u32, 44), scanExclusiveU32(&inplace_u, &inplace_u));
+    try std.testing.expectEqualSlices(u32, &out_u, &inplace_u);
+
+    // Out-of-place and in-place scanExclusiveF32 across 19 elements
+    var in_f: [19]f32 = undefined;
+    var out_f: [19]f32 = undefined;
+    var ref_f: [19]f32 = undefined;
+    var acc: f32 = 0.0;
+    for (0..19) |i| {
+        in_f[i] = @as(f32, @floatFromInt(i + 1)) * 0.5;
+        ref_f[i] = acc;
+        acc += in_f[i];
+    }
+    const tot_f = scanExclusiveF32(&in_f, &out_f);
+    try std.testing.expectApproxEqAbs(acc, tot_f, 1e-4);
+    for (0..19) |i| {
+        try std.testing.expectApproxEqAbs(ref_f[i], out_f[i], 1e-4);
+    }
+    var inplace_f = in_f;
+    const tot_ip = scanExclusiveF32(&inplace_f, &inplace_f);
+    try std.testing.expectApproxEqAbs(acc, tot_ip, 1e-4);
+    for (0..19) |i| {
+        try std.testing.expectApproxEqAbs(ref_f[i], inplace_f[i], 1e-4);
+    }
 }

@@ -2,11 +2,24 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const POISON_ON_FREE: bool = builtin.mode == .debug or builtin.mode == .safe;
+/// Apple Silicon M-series L2 spatial prefetcher cache-line pair size (128 bytes).
+pub const APPLE_CACHELINE: usize = 128;
+
+pub const VERSION_MAJOR: u32 = 5;
+pub const VERSION_MINOR: u32 = 0;
+pub const VERSION_PATCH: u32 = 0;
+pub const VERSION_STRING: [:0]const u8 = "5.0.0";
+pub const ABI_VERSION: u32 = 50000;
+
 const SLAB_HEAD_CANARY: u64 = 0x4D46_534C_4142_4844; // "MFSLABHD"
 const SLAB_TAIL_CANARY: u64 = 0x4D46_534C_4142_544C; // "MFSLABTL"
+const SB_HEAD_CANARY: u64 = 0x4D46_5342_4844_5231; // "MFSBHDR1"
+const SB_TAIL_CANARY: u64 = 0x4D46_5342_544C_5231; // "MFSBTLR1"
 const FREELIST_XOR_MASK: u32 = 0xDEDE_DEDE;
 pub const SLAB_INVALID_INDEX: u32 = std.math.maxInt(u32);
 pub const INTERN_INVALID_ID: u32 = std.math.maxInt(u32);
+pub const SB_NUM_CLASSES: usize = 6;
+pub const SB_SIZE_CLASSES = [SB_NUM_CLASSES]usize{ 32, 64, 128, 256, 512, 1024 };
 
 /// Double-buffered ping-pong Frame Arena with 64-byte Apple Silicon cache-line alignment,
 /// nested ScratchGuard mark/rewind, peak watermark telemetry, and full `std.mem.Allocator` support.
@@ -225,7 +238,7 @@ pub fn SlabPool(comptime T: type, comptime cap: usize) type {
         const Self = @This();
 
         const Slot = struct {
-            head_canary: u64 align(64) = SLAB_HEAD_CANARY,
+            head_canary: u64 align(APPLE_CACHELINE) = SLAB_HEAD_CANARY,
             gen: u32 = 1,
             state: u8 = 0, // 0 = free, 1 = alive
             storage: [payload_size]u8 align(payload_align) = undefined,
@@ -375,8 +388,8 @@ pub const CSlabPool = struct {
         // Round payload up to multiple of 8 bytes (min 8) so tail_canary is 8-byte aligned
         const aligned_payload = std.mem.alignForward(usize, @max(block_size, 8), 8);
         const raw_slot = std.math.add(usize, HEADER_BYTES + TAIL_BYTES, aligned_payload) catch return null;
-        // Pad every slot to a multiple of 64 bytes (Apple Silicon cache line)
-        const stride = std.mem.alignForward(usize, raw_slot, 64);
+        // Pad every slot to a multiple of 128 bytes (Apple Silicon L2 cache-line pair)
+        const stride = std.mem.alignForward(usize, raw_slot, APPLE_CACHELINE);
         const total_bytes = std.math.mul(usize, stride, capacity) catch return null;
 
         const pool = std.heap.page_allocator.create(CSlabPool) catch return null;
@@ -650,6 +663,273 @@ pub const StringInterner = struct {
     }
 };
 
+pub const SmallBlockStats = extern struct {
+    blocks_per_class: u32 = 0,
+    total_capacity_blocks: u32 = 0,
+    live_blocks: u32 = 0,
+    peak_blocks: u32 = 0,
+    live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    live_class_bytes: usize = 0,
+    total_allocs: u64 = 0,
+    total_frees: u64 = 0,
+    rejected_frees: u64 = 0,
+    canary_failures: u64 = 0,
+    class_live: [SB_NUM_CLASSES]u32 = @splat(0),
+};
+
+/// Segregated Size-Class Fixed-Arena Allocator (`MfSmallBlockPool`):
+/// - 6 size classes: 32, 64, 128, 256, 512, 1024 bytes.
+/// - Zero system `malloc` (single contiguous page-aligned fixed arena).
+/// - O(1) intrusive freelist per class, 128-byte Apple Silicon cache-line slot isolation.
+/// - Head/tail guard canaries + 0xDE poison-on-free in Debug/ReleaseSafe.
+/// - Exact live-block & requested-byte leak telemetry.
+pub const SmallBlockPool = struct {
+    const HEADER_BYTES: usize = 16; // head_canary(8) + class_idx(2) + req_size(2) + state(4)
+    const TAIL_BYTES: usize = 8; // tail_canary(8)
+
+    arena: []u8,
+    blocks_per_class: u32,
+    class_strides: [SB_NUM_CLASSES]usize,
+    class_offsets: [SB_NUM_CLASSES]usize,
+    class_ends: [SB_NUM_CLASSES]usize,
+    free_head: [SB_NUM_CLASSES]u32 align(APPLE_CACHELINE),
+    class_live: [SB_NUM_CLASSES]u32,
+    live_blocks: u32,
+    peak_blocks: u32,
+    live_bytes: usize,
+    peak_bytes: usize,
+    live_class_bytes: usize,
+    total_allocs: u64,
+    total_frees: u64,
+    rejected_frees: u64,
+    canary_failures: u64,
+
+    pub inline fn classIndexForSize(size: usize) ?usize {
+        if (size == 0 or size > SB_SIZE_CLASSES[SB_NUM_CLASSES - 1]) return null;
+        if (size <= SB_SIZE_CLASSES[0]) return 0;
+        const bits: usize = @bitSizeOf(usize) - @clz(size - 1);
+        return bits - 5; // 33..64 -> 1, 65..128 -> 2, 129..256 -> 3, 257..512 -> 4, 513..1024 -> 5
+    }
+
+    pub fn create(blocks_per_class: u32) ?*SmallBlockPool {
+        if (blocks_per_class == 0 or blocks_per_class >= SLAB_INVALID_INDEX) return null;
+
+        var strides: [SB_NUM_CLASSES]usize = undefined;
+        var offsets: [SB_NUM_CLASSES]usize = undefined;
+        var ends: [SB_NUM_CLASSES]usize = undefined;
+        var total_bytes: usize = 0;
+
+        inline for (0..SB_NUM_CLASSES) |c| {
+            const raw_slot = HEADER_BYTES + SB_SIZE_CLASSES[c] + TAIL_BYTES;
+            const stride = std.mem.alignForward(usize, raw_slot, APPLE_CACHELINE);
+            strides[c] = stride;
+            offsets[c] = total_bytes;
+            const region = std.math.mul(usize, stride, blocks_per_class) catch return null;
+            total_bytes = std.math.add(usize, total_bytes, region) catch return null;
+            ends[c] = total_bytes;
+        }
+
+        const pool = std.heap.page_allocator.create(SmallBlockPool) catch return null;
+        const arena = std.heap.page_allocator.alloc(u8, total_bytes) catch {
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        };
+
+        pool.* = .{
+            .arena = arena,
+            .blocks_per_class = blocks_per_class,
+            .class_strides = strides,
+            .class_offsets = offsets,
+            .class_ends = ends,
+            .free_head = @splat(0),
+            .class_live = @splat(0),
+            .live_blocks = 0,
+            .peak_blocks = 0,
+            .live_bytes = 0,
+            .peak_bytes = 0,
+            .live_class_bytes = 0,
+            .total_allocs = 0,
+            .total_frees = 0,
+            .rejected_frees = 0,
+            .canary_failures = 0,
+        };
+
+        inline for (0..SB_NUM_CLASSES) |c| {
+            const payload_sz = SB_SIZE_CLASSES[c];
+            for (0..blocks_per_class) |i| {
+                const base = pool.slotSlice(c, i);
+                std.mem.writeInt(u64, base[0..8], SB_HEAD_CANARY, .little);
+                std.mem.writeInt(u16, base[8..10], @intCast(c), .little);
+                std.mem.writeInt(u16, base[10..12], 0, .little); // req_size = 0
+                std.mem.writeInt(u32, base[12..16], 0, .little); // state = free
+                if (comptime POISON_ON_FREE) {
+                    @memset(base[HEADER_BYTES .. HEADER_BYTES + payload_sz], 0xDE);
+                }
+                const next: u32 = if (i + 1 < blocks_per_class) @intCast(i + 1) else SLAB_INVALID_INDEX;
+                std.mem.writeInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], next ^ FREELIST_XOR_MASK, .little);
+                const tail_off = HEADER_BYTES + payload_sz;
+                std.mem.writeInt(u64, base[tail_off..][0..8], SB_TAIL_CANARY, .little);
+            }
+        }
+
+        return pool;
+    }
+
+    pub fn destroy(self: *SmallBlockPool) void {
+        std.heap.page_allocator.free(self.arena);
+        std.heap.page_allocator.destroy(self);
+    }
+
+    inline fn slotSlice(self: *const SmallBlockPool, class_idx: usize, slot_idx: usize) []u8 {
+        const off = self.class_offsets[class_idx] + slot_idx * self.class_strides[class_idx];
+        return self.arena[off .. off + self.class_strides[class_idx]];
+    }
+
+    inline fn checkCanaries(class_idx: usize, base: []const u8) bool {
+        const head = std.mem.readInt(u64, base[0..8], .little);
+        const tail_off = HEADER_BYTES + SB_SIZE_CLASSES[class_idx];
+        const tail = std.mem.readInt(u64, base[tail_off..][0..8], .little);
+        return head == SB_HEAD_CANARY and tail == SB_TAIL_CANARY;
+    }
+
+    pub fn alloc(self: *SmallBlockPool, size: usize) ?*anyopaque {
+        const c = classIndexForSize(size) orelse return null;
+        const idx = self.free_head[c];
+        if (idx == SLAB_INVALID_INDEX or idx >= self.blocks_per_class) return null;
+
+        const base = self.slotSlice(c, idx);
+        if (!checkCanaries(c, base)) {
+            self.canary_failures += 1;
+            return null;
+        }
+        const stored_class = std.mem.readInt(u16, base[8..10], .little);
+        if (stored_class != c) {
+            self.canary_failures += 1;
+            return null;
+        }
+
+        const next = std.mem.readInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], .little) ^ FREELIST_XOR_MASK;
+        self.free_head[c] = next;
+        std.mem.writeInt(u16, base[10..12], @intCast(size), .little);
+        std.mem.writeInt(u32, base[12..16], 1, .little);
+
+        const payload_sz = SB_SIZE_CLASSES[c];
+        @memset(base[HEADER_BYTES .. HEADER_BYTES + payload_sz], 0);
+
+        self.class_live[c] += 1;
+        self.live_blocks += 1;
+        if (self.live_blocks > self.peak_blocks) self.peak_blocks = self.live_blocks;
+        self.live_bytes += size;
+        if (self.live_bytes > self.peak_bytes) self.peak_bytes = self.live_bytes;
+        self.live_class_bytes += payload_sz;
+        self.total_allocs += 1;
+
+        return @ptrCast(base.ptr + HEADER_BYTES);
+    }
+
+    pub fn free(self: *SmallBlockPool, ptr_opt: ?*anyopaque) bool {
+        const ptr = ptr_opt orelse {
+            self.rejected_frees += 1;
+            return false;
+        };
+        const addr = @intFromPtr(ptr);
+        const base_addr = @intFromPtr(self.arena.ptr);
+        if (addr < base_addr or addr >= base_addr + self.arena.len) {
+            self.rejected_frees += 1;
+            return false;
+        }
+
+        const rel = addr - base_addr;
+        var found_class: ?usize = null;
+        inline for (0..SB_NUM_CLASSES) |c| {
+            if (rel >= self.class_offsets[c] and rel < self.class_ends[c]) {
+                found_class = c;
+            }
+        }
+        const c = found_class orelse {
+            self.rejected_frees += 1;
+            return false;
+        };
+
+        const in_class = rel - self.class_offsets[c];
+        if (in_class < HEADER_BYTES) {
+            self.rejected_frees += 1;
+            return false;
+        }
+        const slot_offset = in_class - HEADER_BYTES;
+        const stride = self.class_strides[c];
+        if (slot_offset % stride != 0) {
+            self.rejected_frees += 1;
+            return false;
+        }
+        const slot_idx = slot_offset / stride;
+        if (slot_idx >= self.blocks_per_class) {
+            self.rejected_frees += 1;
+            return false;
+        }
+
+        const base = self.slotSlice(c, slot_idx);
+        if (!checkCanaries(c, base)) {
+            self.canary_failures += 1;
+            self.rejected_frees += 1;
+            return false;
+        }
+
+        const stored_class = std.mem.readInt(u16, base[8..10], .little);
+        const req_size = std.mem.readInt(u16, base[10..12], .little);
+        const state = std.mem.readInt(u32, base[12..16], .little);
+        if (stored_class != c or state != 1) {
+            self.rejected_frees += 1;
+            return false;
+        }
+
+        std.mem.writeInt(u16, base[10..12], 0, .little);
+        std.mem.writeInt(u32, base[12..16], 0, .little);
+        const payload_sz = SB_SIZE_CLASSES[c];
+        if (comptime POISON_ON_FREE) {
+            @memset(base[HEADER_BYTES .. HEADER_BYTES + payload_sz], 0xDE);
+        }
+        std.mem.writeInt(u32, base[HEADER_BYTES .. HEADER_BYTES + 4], self.free_head[c] ^ FREELIST_XOR_MASK, .little);
+        self.free_head[c] = @intCast(slot_idx);
+
+        self.class_live[c] -= 1;
+        self.live_blocks -= 1;
+        self.live_bytes -= req_size;
+        self.live_class_bytes -= payload_sz;
+        self.total_frees += 1;
+        return true;
+    }
+
+    pub fn verifyIntegrity(self: *const SmallBlockPool) bool {
+        inline for (0..SB_NUM_CLASSES) |c| {
+            for (0..self.blocks_per_class) |i| {
+                const base = self.slotSlice(c, i);
+                if (!checkCanaries(c, base)) return false;
+                if (std.mem.readInt(u16, base[8..10], .little) != c) return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn stats(self: *const SmallBlockPool) SmallBlockStats {
+        return .{
+            .blocks_per_class = self.blocks_per_class,
+            .total_capacity_blocks = self.blocks_per_class * @as(u32, SB_NUM_CLASSES),
+            .live_blocks = self.live_blocks,
+            .peak_blocks = self.peak_blocks,
+            .live_bytes = self.live_bytes,
+            .peak_bytes = self.peak_bytes,
+            .live_class_bytes = self.live_class_bytes,
+            .total_allocs = self.total_allocs,
+            .total_frees = self.total_frees,
+            .rejected_frees = self.rejected_frees,
+            .canary_failures = self.canary_failures,
+            .class_live = self.class_live,
+        };
+    }
+};
+
 // =========================================================================
 // C-ABI Exports (mf_memory.h)
 // =========================================================================
@@ -762,6 +1042,43 @@ export fn mf_intern_count(si: ?*const StringInterner) u32 {
 
 export fn mf_intern_reset(si: ?*StringInterner) void {
     if (si) |p| p.reset();
+}
+
+export fn mf_sballoc_create(blocks_per_class: u32) ?*SmallBlockPool {
+    return SmallBlockPool.create(blocks_per_class);
+}
+
+export fn mf_sballoc_destroy(pool: ?*SmallBlockPool) void {
+    if (pool) |p| p.destroy();
+}
+
+export fn mf_sballoc_alloc(pool: ?*SmallBlockPool, size: usize) ?*anyopaque {
+    const p = pool orelse return null;
+    return p.alloc(size);
+}
+
+export fn mf_sballoc_free(pool: ?*SmallBlockPool, ptr: ?*anyopaque) bool {
+    const p = pool orelse return false;
+    return p.free(ptr);
+}
+
+export fn mf_sballoc_verify(pool: ?*const SmallBlockPool) bool {
+    const p = pool orelse return false;
+    return p.verifyIntegrity();
+}
+
+export fn mf_sballoc_stats(pool: ?*const SmallBlockPool) SmallBlockStats {
+    const p = pool orelse return .{};
+    return p.stats();
+}
+
+// Version & ABI contract exports (include/mf_version.h)
+export fn mf_version_string() [*:0]const u8 {
+    return VERSION_STRING.ptr;
+}
+
+export fn mf_abi_version() u32 {
+    return ABI_VERSION;
 }
 
 // =========================================================================
@@ -922,4 +1239,81 @@ test "StringInterner O(1) dedup, stable IDs, bounded overflow safety, and reset"
     const id_after = si.intern("fresh");
     try std.testing.expectEqual(@as(u32, 0), id_after);
     try std.testing.expectEqualStrings("fresh", si.get(id_after).?);
+}
+
+test "SmallBlockPool segregated 6-class O(1) alloc/free, canary detection, poison & leak telemetry" {
+    const pool = SmallBlockPool.create(4).?;
+    defer pool.destroy();
+
+    // Size-class routing across all 6 classes (32, 64, 128, 256, 512, 1024)
+    try std.testing.expect(SmallBlockPool.classIndexForSize(0) == null);
+    try std.testing.expectEqual(@as(usize, 0), SmallBlockPool.classIndexForSize(1).?);
+    try std.testing.expectEqual(@as(usize, 0), SmallBlockPool.classIndexForSize(32).?);
+    try std.testing.expectEqual(@as(usize, 1), SmallBlockPool.classIndexForSize(33).?);
+    try std.testing.expectEqual(@as(usize, 1), SmallBlockPool.classIndexForSize(64).?);
+    try std.testing.expectEqual(@as(usize, 2), SmallBlockPool.classIndexForSize(128).?);
+    try std.testing.expectEqual(@as(usize, 3), SmallBlockPool.classIndexForSize(256).?);
+    try std.testing.expectEqual(@as(usize, 4), SmallBlockPool.classIndexForSize(512).?);
+    try std.testing.expectEqual(@as(usize, 5), SmallBlockPool.classIndexForSize(1024).?);
+    try std.testing.expect(SmallBlockPool.classIndexForSize(1025) == null);
+
+    const sizes = [_]usize{ 17, 48, 100, 200, 400, 900 };
+    var ptrs: [6]*anyopaque = undefined;
+    for (sizes, 0..) |sz, c| {
+        const p = pool.alloc(sz).?;
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(p) % 16);
+        const bytes: [*]u8 = @ptrCast(p);
+        @memset(bytes[0..sz], @intCast(c + 1));
+        ptrs[c] = p;
+    }
+    try std.testing.expect(pool.alloc(0) == null);
+    try std.testing.expect(pool.alloc(2048) == null);
+
+    const st1 = pool.stats();
+    try std.testing.expectEqual(@as(u32, 6), st1.live_blocks);
+    try std.testing.expectEqual(@as(usize, 17 + 48 + 100 + 200 + 400 + 900), st1.live_bytes);
+    try std.testing.expectEqual(@as(usize, 32 + 64 + 128 + 256 + 512 + 1024), st1.live_class_bytes);
+    try std.testing.expect(pool.verifyIntegrity());
+
+    // Exhaust class 0 (already 1 live -> 3 more fit, 5th returns null)
+    const e1 = pool.alloc(24).?;
+    const e2 = pool.alloc(24).?;
+    const e3 = pool.alloc(24).?;
+    try std.testing.expect(pool.alloc(24) == null);
+    try std.testing.expect(pool.free(e1));
+    try std.testing.expect(!pool.free(e1)); // Double-free rejected
+    try std.testing.expect(!pool.free(null)); // NULL rejected
+    // Interior pointer rejected
+    const interior: *anyopaque = @ptrFromInt(@intFromPtr(ptrs[2]) + 7);
+    try std.testing.expect(!pool.free(interior));
+
+    // Poison-on-free verification in Debug/ReleaseSafe
+    if (comptime POISON_ON_FREE) {
+        const pbytes: [*]const u8 = @ptrCast(e1);
+        for (pbytes[4..32]) |b| {
+            try std.testing.expectEqual(@as(u8, 0xDE), b);
+        }
+    }
+
+    // Canary corruption detection
+    const p0_bytes: [*]u8 = @ptrCast(ptrs[0]);
+    const tail_ptr: *u8 = &p0_bytes[32];
+    const saved_tail = tail_ptr.*;
+    tail_ptr.* ^= 0xFF;
+    try std.testing.expect(!pool.verifyIntegrity());
+    try std.testing.expect(!pool.free(ptrs[0]));
+    try std.testing.expect(pool.stats().canary_failures >= 1);
+    tail_ptr.* = saved_tail;
+    try std.testing.expect(pool.verifyIntegrity());
+
+    try std.testing.expect(pool.free(e2));
+    try std.testing.expect(pool.free(e3));
+    for (ptrs) |p| try std.testing.expect(pool.free(p));
+
+    const st_end = pool.stats();
+    try std.testing.expectEqual(@as(u32, 0), st_end.live_blocks);
+    try std.testing.expectEqual(@as(usize, 0), st_end.live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), st_end.live_class_bytes);
+    try std.testing.expectEqual(@as(u32, 50000), mf_abi_version());
+    try std.testing.expectEqualStrings("5.0.0", std.mem.span(mf_version_string()));
 }

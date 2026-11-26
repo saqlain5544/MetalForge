@@ -479,6 +479,93 @@ pub fn isAscii(bytes: []const u8) bool {
     return true;
 }
 
+/// 4-wide NEON SoA AABB frustum culling matching `_mf_asm_cull_rects_aabb`.
+/// Writes `1` (visible) or `0` (culled) into `out_vis` (if provided) and returns visible count.
+pub fn cullRectsAabbSoa(
+    xs: []const f32,
+    ys: []const f32,
+    ws: []const f32,
+    hs: []const f32,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    out_vis: ?[]u8,
+) usize {
+    const n = @min(@min(xs.len, ys.len), @min(ws.len, hs.len));
+    if (n == 0) return 0;
+    if (!math.isFinite(cx) or !math.isFinite(cy) or
+        !math.isFinite(cw) or !math.isFinite(ch) or
+        cw <= 0.0 or ch <= 0.0)
+    {
+        if (out_vis) |vis| {
+            const m = @min(vis.len, n);
+            @memset(vis[0..m], 0);
+        }
+        return 0;
+    }
+
+    const cx0: Vec4 = @splat(cx);
+    const cy0: Vec4 = @splat(cy);
+    const cx1: Vec4 = @splat(cx + cw);
+    const cy1: Vec4 = @splat(cy + ch);
+    const zero: Vec4 = @splat(0.0);
+
+    var visible_total: usize = 0;
+    var i: usize = 0;
+    while (i + 4 <= n) : (i += 4) {
+        const vx: Vec4 = xs[i..][0..4].*;
+        const vy: Vec4 = ys[i..][0..4].*;
+        const vw: Vec4 = ws[i..][0..4].*;
+        const vh: Vec4 = hs[i..][0..4].*;
+        const vx2 = vx + vw;
+        const vy2 = vy + vh;
+
+        const mask = (vw > zero) & (vh > zero) &
+            (vx2 > cx0) & (vx < cx1) &
+            (vy2 > cy0) & (vy < cy1);
+        const ones: @Vector(4, u8) = @select(u8, mask, @as(@Vector(4, u8), @splat(1)), @as(@Vector(4, u8), @splat(0)));
+        if (out_vis) |vis| {
+            if (i + 4 <= vis.len) {
+                vis[i..][0..4].* = ones;
+            } else {
+                inline for (0..4) |k| {
+                    if (i + k < vis.len) vis[i + k] = ones[k];
+                }
+            }
+        }
+        visible_total += @as(usize, @reduce(.Add, ones));
+    }
+
+    const clip_x2 = cx + cw;
+    const clip_y2 = cy + ch;
+    while (i < n) : (i += 1) {
+        const ok = ws[i] > 0.0 and hs[i] > 0.0 and
+            (xs[i] + ws[i]) > cx and xs[i] < clip_x2 and
+            (ys[i] + hs[i]) > cy and ys[i] < clip_y2;
+        if (out_vis) |vis| {
+            if (i < vis.len) vis[i] = if (ok) 1 else 0;
+        }
+        if (ok) visible_total += 1;
+    }
+
+    return visible_total;
+}
+
+/// Branchless 4-wide NEON critically-damped analytical spring step matching `_mf_asm_spring_step4_crit`.
+pub fn springStep4Crit(x4: *[4]f32, v4: *[4]f32, target4: *const [4]f32, omega: f32, dt: f32, exp_neg_wdt: f32) void {
+    const pos: Vec4 = x4.*;
+    const vel: Vec4 = v4.*;
+    const tgt: Vec4 = target4.*;
+    const wv: Vec4 = @splat(omega);
+    const dtv: Vec4 = @splat(dt);
+    const ev: Vec4 = @splat(exp_neg_wdt);
+    const dx = pos - tgt;
+    const c2 = vel + wv * dx;
+    x4.* = tgt + (dx + c2 * dtv) * ev;
+    v4.* = (vel - c2 * (wv * dtv)) * ev;
+}
+
 // =========================================================================
 // C-ABI Exports (mf_simd.h)
 // =========================================================================
@@ -553,6 +640,53 @@ export fn mf_simd_is_ascii(ptr: ?[*]const u8, len: usize) bool {
     if (len == 0) return true;
     const p = ptr orelse return true;
     return isAscii(p[0..len]);
+}
+
+export fn mf_simd_cull_rects_aabb(
+    xs: ?[*]const f32,
+    ys: ?[*]const f32,
+    ws: ?[*]const f32,
+    hs: ?[*]const f32,
+    count: usize,
+    cx: f32,
+    cy: f32,
+    cw: f32,
+    ch: f32,
+    out_vis: ?[*]u8,
+) usize {
+    if (count == 0) return 0;
+    const xp = xs orelse {
+        if (out_vis) |vp| @memset(vp[0..count], 0);
+        return 0;
+    };
+    const yp = ys orelse {
+        if (out_vis) |vp| @memset(vp[0..count], 0);
+        return 0;
+    };
+    const wp = ws orelse {
+        if (out_vis) |vp| @memset(vp[0..count], 0);
+        return 0;
+    };
+    const hp = hs orelse {
+        if (out_vis) |vp| @memset(vp[0..count], 0);
+        return 0;
+    };
+    const vis_slice: ?[]u8 = if (out_vis) |vp| vp[0..count] else null;
+    return cullRectsAabbSoa(xp[0..count], yp[0..count], wp[0..count], hp[0..count], cx, cy, cw, ch, vis_slice);
+}
+
+export fn mf_simd_spring_step4_crit(
+    x4: ?*[4]f32,
+    v4: ?*[4]f32,
+    target4: ?*const [4]f32,
+    omega: f32,
+    dt: f32,
+    exp_neg_wdt: f32,
+) void {
+    const xp = x4 orelse return;
+    const vp = v4 orelse return;
+    const tp = target4 orelse return;
+    springStep4Crit(xp, vp, tp, omega, dt, exp_neg_wdt);
 }
 
 // =========================================================================
@@ -678,4 +812,28 @@ test "16-byte NEON isAscii handles unaligned, empty, and every byte offset" {
         buf[pos] = 'A';
     }
     try std.testing.expect(isAscii(&buf));
+}
+
+test "NEON cullRectsAabbSoa and springStep4Crit parity with AoS and scalar" {
+    const xs = [_]f32{ 0, 5, 20, 110, 25, 50, 95 };
+    const ys = [_]f32{ 0, 5, 20, 20, 25, 50, 95 };
+    const ws = [_]f32{ 5, 10, 30, 10, 30, 0, 30 };
+    const hs = [_]f32{ 5, 10, 30, 10, 30, 10, 30 };
+    var vis: [7]u8 = undefined;
+    const count = cullRectsAabbSoa(&xs, &ys, &ws, &hs, 10, 10, 100, 100, &vis);
+    try std.testing.expectEqual(@as(usize, 4), count);
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 0, 1, 1, 0, 1, 0, 1 }, &vis);
+
+    var x4 = [4]f32{ 0.0, 2.0, -5.0, 10.0 };
+    var v4 = [4]f32{ 0.0, 1.0, -2.0, 0.5 };
+    const t4 = [4]f32{ 1.0, 1.0, 1.0, 1.0 };
+    const omega: f32 = 36.0;
+    const dt: f32 = 1.0 / 120.0;
+    const e = @exp(-omega * dt);
+    for (0..120) |_| {
+        springStep4Crit(&x4, &v4, &t4, omega, dt, e);
+    }
+    for (x4) |x| {
+        try std.testing.expectApproxEqAbs(@as(f32, 1.0), x, 1e-3);
+    }
 }

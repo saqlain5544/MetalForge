@@ -11,8 +11,9 @@ extern "C" {
 
 /* =========================================================================
  * Double-Buffered Ping-Pong Frame Arena (Zero Per-Frame Heap Allocations)
- * Implemented in Zig 0.17 with 64-byte Apple Silicon cache-line alignment.
+ * Implemented in Zig 0.17 with Apple Silicon 128-byte L2 cache-line alignment.
  * ========================================================================= */
+#define MF_APPLE_CACHELINE 128u
 typedef struct {
     uint8_t *buf[2];
     size_t capacity_per_frame;
@@ -85,6 +86,39 @@ uint32_t          mf_intern_str(MfStringInterner *si, const char *str, size_t le
 const char       *mf_intern_get(const MfStringInterner *si, uint32_t id, size_t *out_len);
 uint32_t          mf_intern_count(const MfStringInterner *si);
 void              mf_intern_reset(MfStringInterner *si);
+
+/* =========================================================================
+ * 4. Segregated Size-Class Fixed-Arena SmallBlockPool (Zero System malloc)
+ *    6 size classes: 32, 64, 128, 256, 512, 1024 bytes.
+ *    O(1) intrusive freelist per class, 128-byte cache-line slot isolation,
+ *    head/tail guard canaries, 0xDE poison-on-free (Debug/ReleaseSafe),
+ *    and live-block + byte leak telemetry.
+ * ========================================================================= */
+#define MF_SB_NUM_CLASSES 6u
+
+typedef struct {
+    uint32_t blocks_per_class;
+    uint32_t total_capacity_blocks;
+    uint32_t live_blocks;
+    uint32_t peak_blocks;
+    size_t   live_bytes;        /* exact sum of requested bytes still live (0 == no leak) */
+    size_t   peak_bytes;        /* peak requested bytes */
+    size_t   live_class_bytes;  /* sum of committed size-class bytes still live */
+    uint64_t total_allocs;
+    uint64_t total_frees;
+    uint64_t rejected_frees;
+    uint64_t canary_failures;
+    uint32_t class_live[MF_SB_NUM_CLASSES];
+} MfSmallBlockStats;
+
+typedef struct MfSmallBlockPool MfSmallBlockPool;
+
+MfSmallBlockPool *mf_sballoc_create(uint32_t blocks_per_class);
+void              mf_sballoc_destroy(MfSmallBlockPool *pool);
+void             *mf_sballoc_alloc(MfSmallBlockPool *pool, size_t size);
+bool              mf_sballoc_free(MfSmallBlockPool *pool, void *ptr);
+bool              mf_sballoc_verify(const MfSmallBlockPool *pool);
+MfSmallBlockStats mf_sballoc_stats(const MfSmallBlockPool *pool);
 
 #ifdef __cplusplus
 }

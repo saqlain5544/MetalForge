@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* =========================================================================
- * 1. Wait-Free Cache-Line-Padded SPSC Event Ring (64-byte aligned atomics)
+ * 1. Wait-Free Cache-Line-Padded SPSC Event Ring (128-byte Apple Silicon aligned atomics)
  *    Safe between 120Hz Metal Render Thread, CoreAudio Thread, and I/O Thread.
  * ========================================================================= */
 typedef struct {
@@ -63,6 +63,35 @@ bool         mf_mpsc_push(MfMpscQueue *q, MfMpscMsg msg);
 bool         mf_mpsc_pop(MfMpscQueue *q, MfMpscMsg *out);
 size_t       mf_mpsc_len(const MfMpscQueue *q);
 size_t       mf_mpsc_capacity(const MfMpscQueue *q);
+
+/* =========================================================================
+ * 4. Chase-Lev Bounded Lock-Free Work-Stealing Deque (128-byte aligned)
+ *    Owner pushes/pops LIFO at bottom; stealers steal FIFO from top.
+ * ========================================================================= */
+typedef struct MfWorkStealingDeque MfWorkStealingDeque;
+
+MfWorkStealingDeque *mf_wsdeque_create(void);
+void                 mf_wsdeque_destroy(MfWorkStealingDeque *dq);
+bool                 mf_wsdeque_push(MfWorkStealingDeque *dq, uint64_t item);
+bool                 mf_wsdeque_pop(MfWorkStealingDeque *dq, uint64_t *out_item);
+bool                 mf_wsdeque_steal(MfWorkStealingDeque *dq, uint64_t *out_item);
+size_t               mf_wsdeque_len(const MfWorkStealingDeque *dq);
+size_t               mf_wsdeque_capacity(const MfWorkStealingDeque *dq);
+
+/* =========================================================================
+ * 5. Zero-Alloc 4-Pass 8-Bit LSD Radix Sort (Skip-Constant-Byte Optimized)
+ *    O(N) stable sort for Z-ordered GPU draw items / particles; zero heap allocs.
+ *    `payloads` / `scratch_payloads` may be NULL for keys-only sorting.
+ * ========================================================================= */
+void mf_radix_sort_u32_pairs(uint32_t *keys, uint32_t *payloads, size_t count,
+                             uint32_t *scratch_keys, uint32_t *scratch_payloads);
+
+/* =========================================================================
+ * 6. Zero-Alloc NEON Exclusive Prefix Sum / Scan (In-Place Safe)
+ *    Writes exclusive prefix sums to `output` and returns total sum.
+ * ========================================================================= */
+float    mf_scan_exclusive_f32(const float *input, float *output, size_t count);
+uint32_t mf_scan_exclusive_u32(const uint32_t *input, uint32_t *output, size_t count);
 
 #ifdef __cplusplus
 }

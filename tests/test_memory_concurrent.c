@@ -1,9 +1,12 @@
 #include "mf_memory.h"
 #include "mf_concurrent.h"
+#include "mf_telemetry.h"
+#include "mf_version.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_pass = 0;
@@ -39,6 +42,38 @@ static void parallel_fill(size_t start, size_t end, void *ctx) {
     for (size_t i = start; i < end; i++) {
         arr[i] = (uint32_t)(i * 5 + 3);
     }
+}
+
+typedef struct {
+    MfWorkStealingDeque *dq;
+    atomic_int *done_pushing;
+    atomic_uint_fast64_t *stolen_sum;
+    atomic_uint_fast64_t *stolen_cnt;
+} WsStealerArg;
+
+static void *ws_stealer_thread(void *arg) {
+    WsStealerArg *a = (WsStealerArg *)arg;
+    uint64_t lsum = 0, lcnt = 0;
+    for (;;) {
+        uint64_t val = 0;
+        if (mf_wsdeque_steal(a->dq, &val)) {
+            lsum += val;
+            lcnt++;
+        } else if (atomic_load_explicit(a->done_pushing, memory_order_acquire) != 0 &&
+                   mf_wsdeque_len(a->dq) == 0) {
+            if (mf_wsdeque_steal(a->dq, &val)) {
+                lsum += val;
+                lcnt++;
+            } else {
+                break;
+            }
+        } else {
+            sched_yield();
+        }
+    }
+    atomic_fetch_add_explicit(a->stolen_sum, lsum, memory_order_acq_rel);
+    atomic_fetch_add_explicit(a->stolen_cnt, lcnt, memory_order_acq_rel);
+    return NULL;
 }
 
 int main(void) {
@@ -176,6 +211,143 @@ int main(void) {
     uint64_t expected_sum = total_msgs * (total_msgs + 1) / 2;
     CHECK(tag_sum == expected_sum && mf_mpsc_len(mq) == 0, "mpsc 4-producer 40k messages lossless");
     mf_mpsc_destroy(mq);
+
+    /* 9. Segregated 6-Class Fixed-Arena MfSmallBlockPool C-ABI */
+    MfSmallBlockPool *sb = mf_sballoc_create(8);
+    CHECK(sb != NULL, "sballoc created");
+    size_t sb_sizes[6] = { 16, 60, 120, 250, 500, 1000 };
+    void *sb_ptrs[6] = {0};
+    size_t expect_bytes = 0;
+    for (int c = 0; c < 6; c++) {
+        sb_ptrs[c] = mf_sballoc_alloc(sb, sb_sizes[c]);
+        CHECK(sb_ptrs[c] != NULL && ((uintptr_t)sb_ptrs[c] % 16) == 0, "sballoc 16B aligned");
+        memset(sb_ptrs[c], 0x5A, sb_sizes[c]);
+        expect_bytes += sb_sizes[c];
+    }
+    CHECK(mf_sballoc_alloc(sb, 0) == NULL && mf_sballoc_alloc(sb, 1025) == NULL,
+          "sballoc rejects size 0 and > 1024");
+    MfSmallBlockStats sbs = mf_sballoc_stats(sb);
+    CHECK(sbs.live_blocks == 6 && sbs.live_bytes == expect_bytes &&
+          sbs.live_class_bytes == (32 + 64 + 128 + 256 + 512 + 1024),
+          "sballoc live block & byte telemetry exact");
+    CHECK(mf_sballoc_verify(sb), "sballoc guard canaries intact");
+    for (int c = 0; c < 6; c++) {
+        CHECK(mf_sballoc_free(sb, sb_ptrs[c]), "sballoc free succeeds");
+    }
+    CHECK(!mf_sballoc_free(sb, sb_ptrs[0]), "sballoc rejects double-free");
+    CHECK(!mf_sballoc_free(sb, NULL), "sballoc rejects NULL free");
+    sbs = mf_sballoc_stats(sb);
+    CHECK(sbs.live_blocks == 0 && sbs.live_bytes == 0 && sbs.live_class_bytes == 0 &&
+          sbs.rejected_frees == 2 && sbs.canary_failures == 0,
+          "sballoc zero leaks after full free");
+    mf_sballoc_destroy(sb);
+
+    /* 10. Chase-Lev Work-Stealing Deque C-ABI (1 owner + 3 concurrent stealers) */
+    MfWorkStealingDeque *dq = mf_wsdeque_create();
+    CHECK(dq != NULL && mf_wsdeque_capacity(dq) == 1024, "wsdeque created with cap 1024");
+    atomic_int ws_done = 0;
+    atomic_uint_fast64_t ws_stolen_sum = 0;
+    atomic_uint_fast64_t ws_stolen_cnt = 0;
+    pthread_t stealers[3];
+    WsStealerArg sarg = { .dq = dq, .done_pushing = &ws_done, .stolen_sum = &ws_stolen_sum, .stolen_cnt = &ws_stolen_cnt };
+    for (int t = 0; t < 3; t++) {
+        CHECK(pthread_create(&stealers[t], NULL, ws_stealer_thread, &sarg) == 0, "spawn ws stealer");
+    }
+    const uint64_t ws_total = 30000;
+    uint64_t own_sum = 0, own_cnt = 0;
+    for (uint64_t i = 1; i <= ws_total; ) {
+        if (mf_wsdeque_push(dq, i)) {
+            i++;
+            if ((i % 4) == 0) {
+                uint64_t v = 0;
+                if (mf_wsdeque_pop(dq, &v)) { own_sum += v; own_cnt++; }
+            }
+        } else {
+            uint64_t v = 0;
+            if (mf_wsdeque_pop(dq, &v)) { own_sum += v; own_cnt++; }
+        }
+    }
+    {
+        uint64_t v = 0;
+        while (mf_wsdeque_pop(dq, &v)) { own_sum += v; own_cnt++; }
+    }
+    atomic_store_explicit(&ws_done, 1, memory_order_release);
+    for (int t = 0; t < 3; t++) pthread_join(stealers[t], NULL);
+    {
+        uint64_t v = 0;
+        while (mf_wsdeque_pop(dq, &v)) { own_sum += v; own_cnt++; }
+    }
+    uint64_t ws_got_cnt = own_cnt + atomic_load(&ws_stolen_cnt);
+    uint64_t ws_got_sum = own_sum + atomic_load(&ws_stolen_sum);
+    CHECK(ws_got_cnt == ws_total && ws_got_sum == ws_total * (ws_total + 1) / 2 && mf_wsdeque_len(dq) == 0,
+          "wsdeque 30k owner+3-stealer lossless exact sum");
+    mf_wsdeque_destroy(dq);
+
+    /* 11. Zero-Alloc 4-Pass LSD Radix Sort (100,000 Z-ordered key/payload pairs) */
+    {
+        const size_t N = 100000;
+        uint32_t *keys = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *vals = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *skeys = (uint32_t *)malloc(N * sizeof(uint32_t));
+        uint32_t *svals = (uint32_t *)malloc(N * sizeof(uint32_t));
+        CHECK(keys && vals && skeys && svals, "radix scratch buffers allocated");
+
+        uint64_t rng = 0x123456789ABCDEF0ULL;
+        for (size_t i = 0; i < N; i++) {
+            rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+            keys[i] = (uint32_t)(rng >> 32);
+            vals[i] = keys[i] ^ 0x5A5A5A5Au;
+        }
+        uint64_t t0 = mf_time_now_ns();
+        mf_radix_sort_u32_pairs(keys, vals, N, skeys, svals);
+        uint64_t t1 = mf_time_now_ns();
+        double radix_ms = (double)(t1 - t0) / 1e6;
+        for (size_t i = 0; i < N; i++) {
+            CHECK(vals[i] == (keys[i] ^ 0x5A5A5A5Au), "radix sort preserved payload association");
+            if (i > 0) CHECK(keys[i - 1] <= keys[i], "radix sort monotonic non-decreasing");
+        }
+        /* Stability check with 16-bit Z keys (triggers skip-constant-byte on upper 2 bytes) */
+        uint32_t sk4[6] = { 42, 7, 42, 7, 1, 42 };
+        uint32_t sp4[6] = { 100, 200, 300, 400, 500, 600 };
+        mf_radix_sort_u32_pairs(sk4, sp4, 6, skeys, svals);
+        CHECK(sk4[0] == 1 && sp4[0] == 500 &&
+              sk4[1] == 7 && sp4[1] == 200 &&
+              sk4[2] == 7 && sp4[2] == 400 &&
+              sk4[3] == 42 && sp4[3] == 100 &&
+              sk4[4] == 42 && sp4[4] == 300 &&
+              sk4[5] == 42 && sp4[5] == 600,
+              "radix sort 100% stable + skip-constant-byte exact");
+        printf("  [perf] mf_radix_sort_u32_pairs (100k pairs): %.3f ms\n", radix_ms);
+        free(keys); free(vals); free(skeys); free(svals);
+    }
+
+    /* 12. Zero-Alloc NEON Exclusive Scan (f32 & u32, out-of-place + in-place) */
+    {
+        uint32_t iu[11] = { 3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5 };
+        uint32_t ou[11] = {0};
+        uint32_t exp_u[11] = { 0, 3, 4, 8, 9, 14, 23, 25, 31, 36, 39 };
+        CHECK(mf_scan_exclusive_u32(iu, ou, 11) == 44, "scan_exclusive_u32 total == 44");
+        CHECK(memcmp(ou, exp_u, sizeof(exp_u)) == 0, "scan_exclusive_u32 exact");
+        CHECK(mf_scan_exclusive_u32(iu, iu, 11) == 44 && memcmp(iu, exp_u, sizeof(exp_u)) == 0,
+              "scan_exclusive_u32 in-place exact");
+
+        float inf[13], outf[13];
+        float acc = 0.0f;
+        for (int i = 0; i < 13; i++) inf[i] = (float)(i + 1) * 0.25f;
+        float tot_f = mf_scan_exclusive_f32(inf, outf, 13);
+        for (int i = 0; i < 13; i++) {
+            CHECK(fabsf(outf[i] - acc) < 1e-4f, "scan_exclusive_f32 exact");
+            acc += inf[i];
+        }
+        CHECK(fabsf(tot_f - acc) < 1e-4f, "scan_exclusive_f32 total exact");
+        CHECK(fabsf(mf_scan_exclusive_f32(inf, inf, 13) - acc) < 1e-4f &&
+              fabsf(inf[12] - outf[12]) < 1e-4f,
+              "scan_exclusive_f32 in-place exact");
+    }
+
+    /* 13. Version & ABI contract */
+    CHECK(strcmp(mf_version_string(), MF_VERSION_STRING) == 0 && mf_abi_is_compatible(),
+          "version & ABI contract match 5.0.0 / 50000");
 
     printf("test_memory_concurrent: %d checks PASSED\n", g_pass);
     return 0;
