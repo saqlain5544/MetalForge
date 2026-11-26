@@ -15,6 +15,9 @@
 #include "mf_flexbox.h"
 #include "mf_reactive.h"
 #include "mf_text_buffer.h"
+#include "mf_svg.h"
+#include "mf_charts.h"
+#include "mf_style.h"
 
 #ifdef __OBJC__
 #include "mf_metal.h"

@@ -34,7 +34,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 8 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 9 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test_simd_telemetry", .src = "tests/test_simd_telemetry.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_flex_reactive", .src = "tests/test_flex_reactive.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_text_buffer", .src = "tests/test_text_buffer.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_svg_charts_style", .src = "tests/test_svg_charts_style.c", .extra_flags = &.{"-lm"} },
     };
 
     for (c_tests) |tc| {

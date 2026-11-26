@@ -12,6 +12,9 @@ pub const telemetry = @import("telemetry.zig");
 pub const flexbox = @import("flexbox.zig");
 pub const reactive = @import("reactive.zig");
 pub const text_buffer = @import("text_buffer.zig");
+pub const svg = @import("svg.zig");
+pub const charts = @import("charts.zig");
+pub const style = @import("style.zig");
 
 comptime {
     _ = anim;
@@ -28,6 +31,9 @@ comptime {
     _ = flexbox;
     _ = reactive;
     _ = text_buffer;
+    _ = svg;
+    _ = charts;
+    _ = style;
 }
 
 test {

@@ -6,6 +6,9 @@
 #include "mf_flexbox.h"
 #include "mf_reactive.h"
 #include "mf_text_buffer.h"
+#include "mf_svg.h"
+#include "mf_charts.h"
+#include "mf_audio.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -101,7 +104,7 @@ static void heavy_range_work(size_t start, size_t end, void *ctx) {
 }
 
 int main(void) {
-    printf("=== MetalForge v3.0 Core & GPUI-Class Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
+    printf("=== MetalForge v4.0 Core, Vector, Chart & Pro Audio Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
 
     /* 1. NEON Rect Culling (16,384 rects x 2,000 iters = 32.7M rects) */
     {
@@ -518,6 +521,192 @@ int main(void) {
         double km_ns = (double)dt_km / (double)TOTAL_DISPATCHES;
         double km_mops = ((double)TOTAL_DISPATCHES / 1e6) / ((double)dt_km / 1e9);
         printf("[12b] Keymap chord disp  : %8.2f M ops/s    (%.1f ns/op)\n", km_mops, km_ns);
+    }
+
+    /* 13. LTTB Downsample (1,000,000 -> 1,000 pts) */
+    {
+        const uint32_t N = 1000000;
+        const uint32_t TARGET = 1000;
+        const int ITERS = 40;
+        float *in_y = (float *)malloc((size_t)N * sizeof(float));
+        MfChartPoint out_pts[1000];
+        for (uint32_t i = 0; i < N; i++) {
+            float t = (float)i * 0.001f;
+            in_y[i] = sinf(t) + 0.35f * cosf(t * 7.3f) + 0.15f * sinf(t * 31.7f);
+        }
+
+        /* Warmup */
+        for (int w = 0; w < 3; w++) {
+            (void)mf_chart_lttb(NULL, in_y, N, TARGET, out_pts);
+        }
+
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t total_out = 0;
+        float acc = 0.0f;
+        for (int it = 0; it < ITERS; it++) {
+            uint32_t n_out = mf_chart_lttb(NULL, in_y, N, TARGET, out_pts);
+            total_out += n_out;
+            acc += out_pts[0].y + out_pts[TARGET / 2].y + out_pts[TARGET - 1].y;
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_u64 += total_out;
+        g_sink_f32 += acc;
+        double secs = (double)dt / 1e9;
+        double ms_per_call = ((double)dt / (double)ITERS) / 1e6;
+        double mpts_s = ((double)N * (double)ITERS / 1e6) / secs;
+        printf("[13] LTTB (1M -> 1,000)  : %8.2f ms         (%.1f M pts/s)\n",
+               ms_per_call, mpts_s);
+        free(in_y);
+    }
+
+    /* 14. 1024-pt Radix-2 Real FFT + Hann Window */
+    {
+        const uint32_t N = 1024;
+        const int ITERS = 50000;
+        float samples[1024];
+        float mag_lin[513];
+        float mag_db[513];
+        for (uint32_t i = 0; i < N; i++) {
+            float phase = (float)i * (2.0f * 3.14159265f / (float)N);
+            samples[i] = 0.6f * sinf(phase * 16.0f) + 0.3f * cosf(phase * 93.0f) + 0.1f * sinf(phase * 251.0f);
+        }
+
+        /* Warmup */
+        for (int w = 0; w < 64; w++) {
+            (void)mf_fft_real_magnitude(samples, N, true, mag_lin, mag_db);
+        }
+
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t bin_sum = 0;
+        float acc = 0.0f;
+        for (int it = 0; it < ITERS; it++) {
+            bin_sum += mf_fft_real_magnitude(samples, N, true, mag_lin, mag_db);
+            acc += mag_lin[16] + mag_db[93];
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_u64 += bin_sum;
+        g_sink_f32 += acc;
+        double secs = (double)dt / 1e9;
+        double us_per_fft = ((double)dt / (double)ITERS) / 1000.0;
+        double ffts_s = (double)ITERS / secs;
+        printf("[14] 1024-pt Real FFT    : %8.2f us/FFT     (%.0f FFTs/s, +Hann)\n",
+               us_per_fft, ffts_s);
+    }
+
+    /* 15. SVG Path Parse + Ear-Clipping Triangulate + AA Stroke (all 32 icons) */
+    {
+        const char *icons[MF_ICON_COUNT];
+        size_t icon_lens[MF_ICON_COUNT];
+        for (uint32_t id = 0; id < MF_ICON_COUNT; id++) {
+            icons[id] = mf_svg_builtin_icon(id);
+            icon_lens[id] = icons[id] ? strlen(icons[id]) : 0;
+        }
+
+        MfSvgPoint verts[512];
+        MfSvgSubpath sps[16];
+        uint32_t tri_idx[1024];
+        MfSvgStrokeVertex sv[2048];
+        uint32_t si[4096];
+
+        /* Warmup */
+        for (int w = 0; w < 4; w++) {
+            for (uint32_t id = 0; id < MF_ICON_COUNT; id++) {
+                MfSvgPathResult pr = mf_svg_parse_path(icons[id], icon_lens[id], 0.25f, verts, 512, sps, 16);
+                for (uint32_t s = 0; s < pr.subpath_count; s++) {
+                    if (sps[s].vertex_count >= 3) {
+                        (void)mf_svg_triangulate(verts + sps[s].vertex_offset, sps[s].vertex_count, tri_idx, 1024);
+                    }
+                    if (sps[s].vertex_count >= 2) {
+                        (void)mf_svg_tessellate_stroke(
+                            verts + sps[s].vertex_offset, sps[s].vertex_count, sps[s].closed,
+                            1.75f, MF_SVG_JOIN_MITER, MF_SVG_CAP_ROUND, 4.0f, 1.0f,
+                            sv, 2048, si, 4096);
+                    }
+                }
+            }
+        }
+
+        const int PASSES = 400;
+        const int TOTAL_ICONS = PASSES * MF_ICON_COUNT;
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t geom_sum = 0;
+        float acc = 0.0f;
+        for (int p = 0; p < PASSES; p++) {
+            for (uint32_t id = 0; id < MF_ICON_COUNT; id++) {
+                MfSvgPathResult pr = mf_svg_parse_path(icons[id], icon_lens[id], 0.25f, verts, 512, sps, 16);
+                geom_sum += pr.vertex_count;
+                for (uint32_t s = 0; s < pr.subpath_count; s++) {
+                    if (sps[s].vertex_count >= 3) {
+                        geom_sum += mf_svg_triangulate(
+                            verts + sps[s].vertex_offset, sps[s].vertex_count, tri_idx, 1024);
+                    }
+                    if (sps[s].vertex_count >= 2) {
+                        MfSvgStrokeResult sr = mf_svg_tessellate_stroke(
+                            verts + sps[s].vertex_offset, sps[s].vertex_count, sps[s].closed,
+                            1.75f, MF_SVG_JOIN_MITER, MF_SVG_CAP_ROUND, 4.0f, 1.0f,
+                            sv, 2048, si, 4096);
+                        geom_sum += sr.index_count;
+                        if (sr.vertex_count > 0) acc += sv[0].x;
+                    }
+                }
+            }
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_u64 += geom_sum;
+        g_sink_f32 += acc;
+        double secs = (double)dt / 1e9;
+        double us_per_icon = ((double)dt / (double)TOTAL_ICONS) / 1000.0;
+        double icons_s = (double)TOTAL_ICONS / secs;
+        printf("[15] SVG Parse+Tri+Stroke: %8.2f us/icon    (%.0f icons/s, 32-icon pack)\n",
+               us_per_icon, icons_s);
+    }
+
+    /* 16. Pro Audio DSP (Karplus-Strong Pluck + 2-Op FM + 3-Band EQ + Freeverb + Compressor) */
+    {
+        const uint32_t BLOCK_FRAMES = 256;
+        const int BLOCKS = 4000;
+        float buf_l[256];
+        float buf_r[256];
+
+        mf_audio_reset_voices();
+        mf_audio_bus_set(MF_AUDIO_BUS_MASTER, 1.0f, 0.0f, false);
+        mf_audio_bus_set(MF_AUDIO_BUS_MUSIC,  1.0f, 0.0f, false);
+        mf_audio_bus_set(MF_AUDIO_BUS_SFX,    1.0f, 0.0f, false);
+        mf_audio_bus_set(MF_AUDIO_BUS_VOICE,  1.0f, 0.0f, false);
+        mf_audio_set_master_gain(0.9f);
+        mf_audio_set_muted(false);
+        mf_audio_set_eq(3.5f, -1.5f, 4.0f);
+        mf_audio_set_delay(0.0f, 0.0f, 0.0f);
+        mf_audio_set_reverb(0.78f, 0.35f, 0.35f);
+        mf_audio_set_compressor(-14.0f, 4.0f, 3.0f, 60.0f, 2.0f);
+
+        /* Warmup DSP buffers & reverb combs */
+        mf_audio_play_pluck(60.0f, 0.25f, 0.7f, -0.2f, 0.55f);
+        mf_audio_play_fm(67.0f, 2.0f, 3.2f, 0.8f, 0.2f, 0.45f);
+        for (int w = 0; w < 16; w++) {
+            mf_audio_render_offline(buf_l, buf_r, BLOCK_FRAMES);
+        }
+
+        uint64_t t0 = mf_time_now_ns();
+        float acc = 0.0f;
+        for (int b = 0; b < BLOCKS; b++) {
+            if ((b & 63) == 0) {
+                float note = 57.0f + (float)((b >> 6) % 12);
+                mf_audio_play_pluck(note, 0.25f, 0.7f, -0.25f, 0.50f);
+                mf_audio_play_fm(note + 7.0f, 2.0f, 3.2f, 0.5f, 0.25f, 0.40f);
+            }
+            mf_audio_render_offline(buf_l, buf_r, BLOCK_FRAMES);
+            acc += buf_l[0] + buf_r[BLOCK_FRAMES - 1];
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_f32 += acc;
+        double us_per_block = ((double)dt / (double)BLOCKS) / 1000.0;
+        double rt_block_us = ((double)BLOCK_FRAMES / 48000.0) * 1e6; /* 5333.33 us @ 48kHz */
+        double x_realtime = rt_block_us / us_per_block;
+        printf("[16] Pro Audio DSP (256f): %8.2f us/block   (%.0fx real-time @ 48kHz)\n",
+               us_per_block, x_realtime);
+
+        mf_audio_reset_voices();
     }
 
     return (g_sink_u64 == 0 && g_sink_f32 == 123456.0f) ? 1 : 0;
