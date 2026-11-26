@@ -1,117 +1,137 @@
-# MetalForge v3.0 — Beyond GPUI
+# MetalForge v4.0 — SVGs, Graphs, Pro Audio, Any-Style & Crash-Free Safety
 
-**A zero-dependency, pure-native macOS Metal UI, ARM64 NEON SIMD, 120Hz Analytical Animation, 2-Pass CSS Flexbox, GPU Code Editor, Reactive Signal DAG, Full UTF-8/RTL Typography, Procedural CoreAudio DSP & Telemetry framework written in Zig 0.17 + Objective-C + Metal Shading Language.**
+**A zero-dependency, pure-native macOS Metal UI, Zero-Alloc SVG Vector Engine, 1M-Point Data Visualization & DAG Node-Graph, Production Multi-Bus Pro Audio DSP, Universal Any-Style Design Token, ARM64 NEON SIMD, 120Hz Analytical Animation, 2-Pass CSS Flexbox, GPU Code Editor, Reactive Signal DAG & Crash-Free Safety framework written in Zig 0.17 + Objective-C + Metal Shading Language.**
 
-Zero Electron. Zero WebView. Zero SwiftUI overhead. Zero per-frame heap churn. Sub-millisecond GPU frames with automatic 0% idle sleep.
-
----
-
-## MetalForge v3.0 — GPUI-Surpassing Pillars
-
-- **2048×2048 R8 Shelf-Packed Metal Glyph Atlas + Single-Draw-Call Instanced Text Pipeline (`src/mf_metal.m` + `src/mf_shaders.metal`)** — Lazily rasterizes glyphs into a 2048×2048 `R8Unorm` shelf-packed GPU atlas (8,192 unique glyph slots, 16,384-bucket SplitMix64 hash, 4-bucket quarter-pixel subpixel X positioning, 64-slot `MfCachedFont` ASCII advance fast table) and renders up to **16,384 base + 4,096 overlay glyphs** (e.g., **10,625 glyphs in 1 draw call**) via `mf_atlas_text_vs`/`mf_atlas_text_fs`. A nanosecond NEON script check (`mf_simd_is_ascii` + `mf_utf8_analyze`) automatically routes Arabic Harakat/Tashkeel, Hebrew RTL, CJK cascade runs, and Color Emoji+ZWJ to the O(1) CoreText BGRA8 LRU cache with zero tofu boxes and zero vertical Harakat clipping.
-- **Per-Instance Rounded-Corner SDF Clipping Across All 6 Metal Pipelines (`pushRoundedClipRect:radius:` / `popRoundedClipRect`)** — Every visual pipeline (SDF Materials, Dual-Kawase Backdrop Blur, Instanced Glyph Atlas, CoreText Quads, Flowing Lines/Beziers, and GPU Particles/Ripples) evaluates `mf_rounded_clip_alpha` (`mf_sd_rbox` + subpixel `smoothstep`) from the 16-level hardware scissor + rounded clip stack, clipping scrollable cards, code editors, and drawers to pixel-crisp rounded corners without stencil attachments.
-- **Real-Time Half-Res Dual-Kawase GPU Backdrop Blur (`MF_MAT_BACKDROP_BLUR`) & Analytical Diagnostic Squiggles (`MF_MAT_SQUIGGLE`)** — Expands MetalForge to **15 GPU SDF Material Modes** (embedded zero-copy via `.incbin`). Mode 13 runs a 5-pass half-res/quarter-res Dual-Kawase downsample + tent upsample pipeline with macOS vibrancy saturation boost, top specular rim, and IGN micro-dither — with **0.00 ms GPU cost when unused** (lazy texture allocation and single-pass bypass). Mode 14 renders gradient-corrected analytical sine-wave error/warning underlines in a single instanced quad.
-- **Zero-Allocation 2-Pass CSS Flexbox Constraint Layout Solver (`src/flexbox.zig` / `include/mf_flexbox.h`)** — Strictly bounded 2,048-node flat `MfFlexTree` supporting `ROW`/`COLUMN` (plus reverse), `WRAP`/`NO_WRAP`, all 6 `justify_content` modes, `align_items`/`align_self`, `flex_grow`/`flex_shrink`/`flex_basis`, `min`/`max`, `padding`, `margin`, `row_gap`/`col_gap`, `aspect_ratio`, intrinsic `MfFlexMeasureFn` callbacks (with built-in `mf_ui_flex_measure_text`), Retina physical-pixel snapping, deepest-node hit testing, and embedded `MFUICtx` helpers (`flexReset`, `flexAddNode:parent:`, `flexSolveRoot:...`) — solving **1,021 nodes in 25.21 µs** (~39,666 solves/s) with zero heap allocations.
-- **Gap-Buffer Multi-Line UTF-8 Text Engine, Zero-Alloc 5-Language Syntax Highlighter & Native 120Hz GPU `codeEditor:` (`src/text_buffer.zig` / `include/mf_text_buffer.h` + `src/mf_ui.m`)** — Bounded 4 MiB Gap Buffer with zero per-keystroke allocations, O(1) incremental + 16-byte NEON newline index (`O(log L)` byte→line lookup), grapheme-cluster-safe editing/navigation, 512-op / 64 KiB circular coalescing Undo/Redo ring, bracket matching, gap-aware search, 128 diagnostic spans, and single-pass zero-alloc syntax highlighting (`PLAIN`, `ZIG`, `C_OBJC`, `JSON`, `MARKDOWN`) at **44.71 ns/edit** and **42.06 M tokens/s** (3.63 ms for 10,000 Zig lines). Exposed directly as `MFUICtx codeEditor:` with virtualized line rendering, gutter, selection, bracket match, and live GPU squiggle diagnostics.
-- **Reactive Signal DAG & Context-Scoped Chord Keymaps (`src/reactive.zig` / `include/mf_reactive.h`)** — 256-slot generational `MfSignalStore` with bitset-tracked cycle-guarded DAG edges, topological derived evaluation (**19.27 M ops/s**, 51.9 ns/op), 64 observers, and immediate `wake_cb` hooking into `[MFMetalContext wake]` for **0% idle auto-wake**. Paired with a 256-binding hierarchical `MfKeymap` supporting multi-stroke **`⌘K ⌘S`** chords, configurable timeout, context specificity (`editor.code` > `editor` > `global`), macOS HIG formatting (`⌃ ⌥ ⇧ ⌘`), and `MFUICtx dispatchKeymap:` / `chordIndicator:` (**56.65 M ops/s**, 17.7 ns/op).
-
-### Built on the v2.0 Native Foundation
-
-- **ARM64 NEON SIMD (`src/simd.zig`)**: Oklab perceptual color interpolation, 4-wide Porter-Duff `SrcOver` alpha blending, 4-wide spatial rect frustum culling (**1,238 M rects/s**), `minmax_f32` (**39.56 GB/s**), and 16-byte NEON ASCII scanning (**59.69 GB/s**, driving `utf8_analyze` at **12.36 GB/s**).
-- **Hardened Allocators & Lock-Free Concurrency (`src/memory.zig`, `src/concurrent.zig`)**: Double-buffered `FrameArena`, guard-canaried generational `SlabPool` (**190.9 M pairs/s**), O(1) `StringInterner` (**92.1 M lookups/s**), wait-free `SpscRing` / `TripleBuffer`, Vyukov sequence-stamped `MpscQueue` (**7.25 M msgs/s**), and zero-alloc `JobPool.parallel_for` (**3.69x** speedup).
-- **120Hz Analytical Springs, O(1) 1M-Row Virtualization, CoreAudio DSP & Telemetry**: Closed-form springs + `MfScrollView` rubber-band physics, overflow-safe `f64` `VirtualList`, lock-free 16-voice 48kHz PolyBLEP/ADSR/SVF/Ping-Pong Delay synth + live Oscilloscope/VU tap, `MfFrameProfiler` + `MFMetalStats` + live `PerfHUD`, and macOS VoiceOver accessibility.
+Build almost any desktop application — DAWs, creative tools, financial terminals, IDEs, node editors, design studios, or hardware control surfaces — in **any visual style** (Liquid Glass, Neobrutalist, Cyberpunk HUD, Swiss Minimal, Tactile Hardware, WCAG AAA, or custom tokens). Zero Electron. Zero WebView. Zero SwiftUI overhead. Zero per-frame heap churn. Sub-millisecond GPU frames with automatic 0% idle sleep.
 
 ---
 
-## MetalForge v3.0 vs. GPUI & Tauri
+## MetalForge v4.0 — Build Almost Any App in Any Style
 
-| Capability | MetalForge v3.0 | GPUI (Zed) | Tauri v2 (WebView) |
+- **Zero-Alloc SVG Vector Engine, 32 Built-In Vector Icons & Single-Draw-Call GPU 2D Vector Mesh Pipeline (`src/svg.zig` + `src/mf_metal.m` + `src/mf_shaders.metal`)** — Full SVG path `d` parser (`M/m`, `L/l`, `H/h`, `V/v`, `C/c`, `S/s`, `Q/q`, `T/t`, `A/a`, `Z/z`) with adaptive flatness Bezier/arc flattening, bounded XML `<svg>` document loader (`<path>`, `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polyline>`, `<polygon>`, up to 64 shapes), CW/CCW concave ear-clipping triangulator, analytical AA stroke tessellator (miter/bevel/round joins, butt/round/square caps, miter-limit clamping), and **32 crisp 24×24 vector icons** — parsing, triangulating, and stroking the entire 32-icon pack at **0.80 µs/icon (1,246,551 icons/s)** with zero heap allocations. Submits directly into the new single-draw-call GPU 2D Vector Mesh pipeline (`mf_vec_vs`/`mf_vec_fs`: 32,768 base + 8,192 overlay vertices, analytical `edgeAA`, and per-instance rounded SDF clipping) via `drawTriangles:`, `drawConvexPolygon:`, `drawSmoothPolyline:`, and `MFUICtx svgIcon:` / `svgPath:` / `svgDoc:`.
+- **High-Performance Data Visualization, 1024-pt Real FFT & Interactive DAG Node-Graphs (`src/charts.zig` + `src/mf_ui.m`)** —
+  - **1M-Point LTTB Line & Area Charts (`lineChart:`)**: Largest-Triangle-Three-Buckets $O(N)$ downsampling reduces **1,000,000 points to 1,000 in 1.18 ms (844.2 M pts/s)**, paired with Wilkinson/Heckbert nice axis ticks and nearest-point hover hit testing.
+  - **OHLC Financial Candlesticks (`candlestickChart:`)** & **Vector Donut Charts (`donutChart:`)**: Price/volume bounds with bullish/bearish tallies and GPU vector-mesh donut rings with label anchors.
+  - **1024-pt Radix-2 Real FFT Spectrum Analyzer (`spectrumAnalyzer:`)**: Zero-alloc in-place Radix-2 Real FFT (sizes 64–1024) with optional Hann windowing in **5.36 µs/FFT (186,483 FFTs/s)**, reading live audio directly from the DSP engine.
+  - **Draggable DAG Node-Graph (`nodeGraph:`)**: Bounded 128-node, 256-typed-port, 256-edge interactive graph with DFS cycle rejection, typed port compatibility (`type_id == 0` wildcard or strict match), zero-alloc Kahn topological sort, and smooth cubic Bezier wires.
+- **Production Multi-Bus Real Audio Engine — Not Just Beeps! (`src/audio_codec.zig` + `src/audio.zig` + `src/mf_audio_mac.c`)** —
+  - **Zero-Alloc WAV Codec & Resampler**: Parses and decodes 8/16/24/32-bit PCM & 32-bit IEEE float WAV (mono/stereo) with automatic **4-point Hermite cubic resampling** to 48kHz, plus an in-memory stereo 48kHz 16-bit drum + Cmaj9 demo loop generator (`mf_audio_generate_demo_wav`).
+  - **Leak-Proof Generational `SampleBank`**: 32 generational slots (`MfSampleHandle`) over a static 16s @ 48kHz planar stereo pool with extent coalescing and a lock-free `seq_cst` Dekker RT reader guard — zero use-after-free, zero heap leaks, pitch-shifted Hermite playback & looping.
+  - **4-Bus Mixing Console**: `MASTER`, `MUSIC`, `SFX`, and `VOICE` buses with lock-free gain/pan/mute controls and live stereo peak + RMS metering (`mf_audio_bus_meter`).
+  - **Studio Real-Time Effects Rack** (denormal-safe, **zero CPU cost when bypassed**): 3-Band Robert Bristow-Johnson Stereo Biquad EQ (120Hz low-shelf, 1kHz peaking, 6kHz high-shelf), Freeverb/Schroeder Stereo Reverb (4 parallel damped combs + 2 allpass diffusers/ch), 500ms Stereo Ping-Pong Delay, and Soft-Knee Dynamics Compressor/Limiter with linked envelope follower & `fastTanh` ceiling.
+  - **Expressive Musical Instruments & PCM Streaming**: 32 polyphonic voices + 4 **Karplus-Strong** physical plucked strings, **2-Operator FM** synth (Rhodes/DX7/bass), **3-Oscillator detuned stereo supersaw pad** with dual-channel Cytomic SVF, 9 procedural SFX presets, PolyBLEP MIDI ADSR synth, and a **32,768-frame (~682ms) lock-free SPSC stereo PCM streaming ring** with 32-sample anti-click underrun fade. Full chain (Pluck + FM + 3-Band EQ + Freeverb + Compressor) renders 256-frame blocks in **34.15 µs/block (156x real-time @ 48kHz)**.
+- **Universal Any-Style Design-Token Engine (`src/style.zig` + `src/mf_ui.m`)** — Break out of single-look UI toolkits with **6 radically distinct built-in aesthetic presets** (`MF_STYLE_LIQUID_GLASS`, `MF_STYLE_NEOBRUTALIST`, `MF_STYLE_CYBERPUNK_HUD`, `MF_STYLE_SWISS_MINIMAL`, `MF_STYLE_TACTILE_HARDWARE`, `MF_STYLE_HIGH_CONTRAST_AAA`), perceptually uniform **Oklab theme morphing** (`mf_style_lerp`), WCAG 2.1 contrast auditing (`mf_style_contrast_ratio`), unified `MfBoxStyle` (`styledBox:spec:`), and 16-level scoped `pushStyle:` / `popStyle` nesting so a single window can mix glass sidebars, Swiss data grids, and tactile hardware meters cleanly.
+- **Crash-Free & Leak-Proof Architecture (`src/style.zig` + `src/mf_metal.m` + `src/mf_ui.m`)** — Strictly **0 per-frame heap allocations** across every subsystem, generational handles (`SlabPool`, `SignalStore`, `SampleBank`) rejecting stale/double-free accesses, **automatic end-of-frame unwinding** of unbalanced clip, scroll, overlay, drawer, modal, command-palette, and style scopes, pervasive NaN/Inf/NULL/bounds guards across every C-ABI & ObjC entry point, and the lock-free atomic **`MfSafetyStats`** live leak & fault auditor displayed via `MFUICtx safetyBadge:`.
+
+### Built on the v3.0 & v2.0 Native Foundation
+
+- **Hybrid 2048×2048 R8 Glyph Atlas + CoreText BGRA8 Text (`src/mf_metal.m`)**: Single-draw-call instanced text (16,384 base + 4,096 overlay glyphs, quarter-pixel subpixel X) with nanosecond NEON routing of Arabic Harakat/Tashkeel, Hebrew RTL, CJK, and Color Emoji+ZWJ to an O(1) CoreText LRU cache.
+- **Per-Instance Rounded SDF Clipping & 15 GPU SDF Material Modes (`src/mf_shaders.metal`)**: Analytic rounded-corner clipping across all **7 visual Metal pipelines** with zero stencil cost, real-time half-res **Dual-Kawase GPU Backdrop Blur** (`MF_MAT_BACKDROP_BLUR`, 0.00ms when unused), and analytical diagnostic squiggles (`MF_MAT_SQUIGGLE`).
+- **2-Pass CSS Flexbox, Gap-Buffer Code Editor, Reactive DAG & Chord Keymaps**: Zero-alloc 2,048-node `MfFlexTree` (**22.13 µs** for 1,021 nodes), 4 MiB Gap Buffer (**42.43 ns/edit**) + 5-language zero-alloc syntax highlighter (**42.63 M tokens/s**) + native 120Hz GPU `codeEditor:`, 256-slot topological `MfSignalStore` (**93.8 ns/flush**) with 0% idle auto-wake, and hierarchical `⌘K ⌘S` `MfKeymap` (**18.8 ns/dispatch**).
+- **ARM64 NEON SIMD, Hardened Allocators, Concurrency & Telemetry**: 4-wide NEON rect culling (**1,573.7 M rects/s**), `is_ascii` (**64.33 GB/s**), `FrameArena`, guard-canaried `SlabPool` (**188.74 M pairs/s**), `StringInterner` (**92.44 M ops/s**), Vyukov `MpscQueue` (**6.94 M msgs/s**), `JobPool.parallel_for` (**4.45x** speedup), 120Hz analytical springs, 1M-row O(1) `VirtualList`, VoiceOver A11y, and `MfFrameProfiler` + live `PerfHUD`.
+
+---
+
+## MetalForge v4.0 vs. GPUI & Tauri
+
+| Capability | MetalForge v4.0 | GPUI (Zed) | Tauri v2 (WebView) |
 |---|---|---|---|
 | **Core Stack** | Zig 0.17 + ObjC + Metal (zero deps) | Rust + Metal / Vulkan / DX12 | Rust backend + WKWebView (HTML/CSS/JS) |
-| **Glyph Rendering** | Hybrid **2048×2048 R8 Instanced Atlas** (1 draw call for 10K+ glyphs) + **CoreText BGRA8** fallback (Arabic Harakat, Emoji+ZWJ) | Monolithic glyph atlas + CoreText shaping | WebKit CPU/GPU layer rasterization |
-| **Rounded Clipping** | Per-instance **analytical SDF rounded clip** across all 6 GPU pipelines (zero stencil cost) | Per-primitive rounded clip in shader | CSS `overflow: hidden` compositor masks |
-| **Backdrop Blur** | **Real-time half-res Dual-Kawase GPU blur** (`MF_MAT_BACKDROP_BLUR`), **0.00 ms when unused** | Window-level OS vibrancy only (`NSVisualEffectView`) | CSS `backdrop-filter` (heavy compositor pass) |
-| **Layout Engine** | **Zero-alloc 2-pass CSS Flexbox** (`MfFlexTree`, 1,021 nodes in **25.21 µs**, zero heap allocs) | Taffy (Rust heap-backed Flexbox/Grid tree) | WebKit DOM + CSS layout engine |
-| **Code Editor & Syntax** | Built-in **4 MiB Gap Buffer** (**44.71 ns/edit**), NEON newline index, **zero-alloc 5-lang tokenizer** (**42.06 M tok/s**), GPU `MF_MAT_SQUIGGLE` | External crate (`rope` + Tree-sitter in Zed) | External JS editor (Monaco / CodeMirror) |
-| **Reactivity & Keymaps** | **Zero-alloc 256-signal DAG** (**51.9 ns/flush**) + **hierarchical chord keymaps** (**17.7 ns/dispatch**) | Entity/Model observation + Rust keymap | JS framework state + DOM key listeners |
-| **Idle Power & Binary** | **0.0% CPU/GPU auto-sleep**, single native static lib, zero runtime/GC | Low idle sleep, larger Rust compile/link | WebContent helper process + JS heap GC |
-| **Audio & Telemetry** | Built-in **48kHz CoreAudio PolyBLEP/SVF/Delay DSP** + Oscilloscope + **GPU/CPU PerfHUD** | External crates | Web Audio API + DevTools |
+| **Vector & SVG GPU Pipeline** | **Zero-alloc SVG parser/triangulator/AA stroke + 32 icons** (**0.80 µs/icon**) + **1-draw-call 2D vector mesh** | External SVG rasterizer (`resvg`/textures) | WebKit SVG DOM + Canvas2D |
+| **Charts, FFT & Node-Graphs** | Built-in **1M-pt LTTB** (**1.18 ms**), **OHLC**, **Donut**, **1024-pt FFT** (**5.36 µs**), **DAG Node-Graph** | External crates | JS charting libs (D3/ECharts/ReactFlow) |
+| **Audio Engine** | Built-in **48kHz 4-bus mixer**, WAV codec, **Dekker-safe SampleBank**, EQ/Reverb/Delay/Comp, **Pluck/FM/Pad**, **156x RT** | External crates | Web Audio API (GC/browser sandbox) |
+| **Design System & Styling** | **6 radical built-in styles** (Liquid Glass → Neobrutalist → Hardware → WCAG AAA) + **Oklab morph** + **scoped stack** | Single theme tokens (Zed aesthetic) | CSS / Tailwind (heavy style recalc) |
+| **Glyphs, Blur & Rounded Clip** | **2048×2048 R8 Instanced Atlas** + CoreText fallback, **Dual-Kawase Blur** (0ms idle), **SDF rounded clip on all 7 pipelines** | Monolithic atlas + OS vibrancy | WebKit compositor layers + CSS filters |
+| **Layout, Code Editor & Reactivity** | **Zero-alloc 2-pass Flexbox** (**22.13 µs**), **4 MiB GapBuffer + 5-lang highlighter**, **Signal DAG + Chord Keymap** | Taffy + external rope/Tree-sitter | WebKit DOM + external Monaco/JS state |
+| **Safety & Crash Resilience** | **0 per-frame allocs**, generational handles, **auto end-of-frame scope unwinding**, NaN/NULL guards, live **`MfSafetyStats`** | Rust memory safety (manual state leaks possible) | JS GC pauses + WebContent process crashes |
 
 ---
 
-## Apple Silicon Benchmarks (v3.0 ReleaseFast)
+## Apple Silicon Benchmarks (v4.0 ReleaseFast)
 
-Measured with `zig build bench -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`, Zig 0.17.0) on **Apple M5**:
+Measured with `zig build bench -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`, Zig 0.17.0) on Apple Silicon:
 
 | ID | Benchmark | Workload | Throughput / Result | Latency |
 |---|---|---|---|---|
-| `[1]` | **NEON `cull_rects`** | 16,384 rects × 2,000 iters (32.7M rects) | **1,238.2 M rects/s** | 0.81 ns / rect |
-| `[2]` | **NEON `minmax_f32`** | 65,536 floats × 2,000 iters (524 MB) | **39.56 GB/s** (9,890.5 M f32/s) | — |
-| `[3]` | **Oklab `color_lerp`** | 2,000,000 perceptual color blends | **8.35 M ops/s** | 119.72 ns / op |
-| `[4]` | **NEON `is_ascii`** | 64 KB × 4,000 iters (262 MB) | **59.69 GB/s** | — |
-| `[4b]` | **NEON `utf8_analyze`** | 64 KB × 4,000 iters (262 MB) | **12.36 GB/s** | — |
-| `[5]` | **`SlabPool` alloc + free** | 2,000,000 canaried generational pairs | **190.91 M pairs/s** | 5.24 ns / pair |
-| `[6]` | **`StringInterner` lookup** | 4,000,000 FNV-1a lookups (512 strings) | **92.09 M ops/s** | 10.86 ns / lookup |
-| `[7]` | **`MpscQueue` (4P / 1C)** | 400,000 concurrent messages | **7.25 M msgs/s** | 137.9 ns / msg |
-| `[8]` | **`JobPool.parallel_for`** | 262,144 compute elements (4 workers + main) | **3.69x speedup** | 8.71 ms → 2.36 ms |
-| `[9]` | **2-Pass Flexbox Solver** | 1,021-node nested tree × 5,000 solves | **39,666 solves/s** | **25.21 µs / solve** |
-| `[10]` | **GapBuffer Mid-File Edits** | 10,000-line doc, 100,000 localized edits | **22.37 M edits/s** | **44.71 ns / edit** |
-| `[11]` | **Zero-Alloc Syntax Highlighter** | 10,000 lines Zig × 50 passes | **42.06 M tokens/s** (3.63 ms / 10k lines) | **0.363 µs / line** |
-| `[12]` | **Reactive Signal DAG Flush** | Diamond DAG (`A → B,C → D` + observer, 500K flushes) | **19.27 M ops/s** | **51.9 ns / op** |
-| `[12b]` | **Keymap Chord Dispatch** | 32 bindings, 1,000,000 stroke dispatches (`⌘K ⌘C`) | **56.65 M ops/s** | **17.7 ns / op** |
+| `[1]` | **NEON `cull_rects`** | 16,384 rects × 2,000 iters (32.7M rects) | **1,573.7 M rects/s** | 0.64 ns / rect |
+| `[2]` | **NEON `minmax_f32`** | 65,536 floats × 2,000 iters (524 MB) | **38.46 GB/s** (9,615.7 M f32/s) | — |
+| `[3]` | **Oklab `color_lerp`** | 2,000,000 perceptual color blends | **8.56 M ops/s** | 116.84 ns / op |
+| `[4]` | **NEON `is_ascii`** | 64 KB × 4,000 iters (262 MB) | **64.33 GB/s** | — |
+| `[4b]` | **NEON `utf8_analyze`** | 64 KB × 4,000 iters (262 MB) | **12.38 GB/s** | — |
+| `[5]` | **`SlabPool` alloc + free** | 2,000,000 canaried generational pairs | **188.74 M pairs/s** | 5.30 ns / pair |
+| `[6]` | **`StringInterner` lookup** | 4,000,000 FNV-1a lookups (512 strings) | **92.44 M ops/s** | 10.82 ns / lookup |
+| `[7]` | **`MpscQueue` (4P / 1C)** | 400,000 concurrent messages | **6.94 M msgs/s** | 144.0 ns / msg |
+| `[8]` | **`JobPool.parallel_for`** | 262,144 compute elements (4 workers + main) | **4.45x speedup** | 8.73 ms → 1.96 ms |
+| `[9]` | **2-Pass Flexbox Solver** | 1,021-node nested tree × 5,000 solves | **45,189 solves/s** | **22.13 µs / solve** |
+| `[10]` | **GapBuffer Mid-File Edits** | 10,000-line doc, 100,000 localized edits | **23.57 M edits/s** | **42.43 ns / edit** |
+| `[11]` | **Zero-Alloc Syntax Highlighter** | 10,000 lines Zig × 50 passes | **42.63 M tokens/s** (3.58 ms / 10k lines) | **0.358 µs / line** |
+| `[12]` | **Reactive Signal DAG Flush** | Diamond DAG (`A → B,C → D` + observer, 500K flushes) | **10.66 M ops/s** | **93.8 ns / op** |
+| `[12b]` | **Keymap Chord Dispatch** | 32 bindings, 1,000,000 stroke dispatches (`⌘K ⌘C`) | **53.33 M ops/s** | **18.8 ns / op** |
+| `[13]` | **LTTB Downsampling** | 1,000,000 → 1,000 points × 40 passes | **844.2 M pts/s** | **1.18 ms / pass** |
+| `[14]` | **1024-pt Radix-2 Real FFT** | 1,024 samples + Hann window × 50,000 passes | **186,483 FFTs/s** | **5.36 µs / FFT** |
+| `[15]` | **SVG Parse + Triangulate + AA Stroke** | All 32 built-in icons × 400 passes (12,800 icons) | **1,246,551 icons/s** | **0.80 µs / icon** |
+| `[16]` | **Pro Audio DSP (256-frame block)** | Pluck + 2-Op FM + 3-Band EQ + Freeverb + Comp × 4,000 blocks | **156x real-time @ 48kHz** | **34.15 µs / block** |
 
 ---
 
-## Quickstart
+## Quickstart & MetalForge Studio v4.0
 
 ### Requirements
 - macOS on Apple Silicon (`arm64`)
 - [Zig 0.17.0+](https://ziglang.org/) and macOS Command Line Tools (`clang`, `libtool`)
 
-### Build, Test, Benchmark & Run
+### Build, Verify, Benchmark & Launch Studio
 ```bash
-# Run everything: Zig unit tests + all 8 C-ABI suites (-Werror) + Showcase & Studio GPU snapshots
+# Run everything: Zig unit tests + all 9 C-ABI suites (-Werror) + Showcase & Studio Retina GPU snapshots
 zig build verify-all -Doptimize=ReleaseFast
 
-# Build and launch MetalForge Studio (interactive native macOS companion app)
+# Build and launch MetalForge Studio v4.0 (interactive native macOS companion app)
 zig build companion -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeStudio
+
+# Headless offscreen Retina GPU snapshot verification for MetalForge Studio
+zig build verify-companion -Doptimize=ReleaseFast
 
 # Build and launch the interactive Showcase app
 zig build showcase -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeShowcase
 
-# Run all 8 C-ABI integration test suites (clang -O2 -Wall -Wextra -Werror)
+# Run all 9 C-ABI integration test suites (clang -O2 -Wall -Wextra -Werror)
 zig build test-c
 
-# Run ARM64 NEON, Flexbox, GapBuffer, Syntax, Reactive DAG & Keymap benchmarks
+# Run all 16 ReleaseFast microbenchmarks (NEON, Flexbox, Text, Reactive, LTTB, FFT, SVG, Pro Audio)
 zig build bench -Doptimize=ReleaseFast
 
 # Build unified static archive (build/libmetalforge.a) for C / Objective-C / Swift apps
 make lib
 ```
 
+Inside **MetalForge Studio**, use `⌘K` to open the Dual-Kawase frosted Command Palette, `⌘1`–`⌘6` (or the top navigation bar) to explore Motion & Physics, GPU Shaders & Vector Meshes, UTF-8 & 100k Virtualization, SIMD/Memory/Jobs, Pro Audio Studio & UI Kit, and the IDE/Flexbox/Style/Graph workspaces, and `⌘K ⌘H` to toggle the live GPU/CPU `PerfHUD` + `MfSafetyStats` leak/fault auditor.
+
 ### Using in a Zig Project
 Add MetalForge to `build.zig.zon`, then import `@import("metalforge")`:
 ```zig
 const mf = @import("metalforge");
 
-// Zero-allocation 2-pass CSS Flexbox layout
-var flex: mf.flexbox.FlexTree = undefined;
-flex.init();
-var root_style = mf.flexbox.FlexStyle.default();
-root_style.direction = .column;
-root_style.row_gap = 8.0;
-const root = flex.addNode(mf.flexbox.INVALID_NODE, root_style);
-flex.solve(root, 1280.0, 800.0);
+// Zero-alloc SVG path parsing + concave triangulation + AA stroke tessellation
+var verts: [512]mf.svg.Point = undefined;
+var subpaths: [16]mf.svg.Subpath = undefined;
+const icon_d = mf.svg.builtinIcon(@intFromEnum(mf.svg.IconId.sparkles)).?;
+const res = mf.svg.parsePath(icon_d, 0.25, &verts, &subpaths);
 
-// Reactive Signal DAG + Context-Scoped Chord Keymap
-var store: mf.reactive.SignalStore = undefined;
-store.init();
-const count = store.create(mf.reactive.SignalValue.fromI64(42));
-_ = store.flush();
+// 1M-point LTTB downsampling + 1024-pt Radix-2 Real FFT + DAG NodeGraph
+var downsampled: [1000]mf.charts.ChartPoint = undefined;
+_ = mf.charts.lttb(null, samples_1m, &downsampled);
 
-// NEON-accelerated UTF-8 & Arabic RTL/Harakat analysis
-const script = mf.utf8.analyze("بِالْعَمَلِ الدَّؤُوبِ 🚀");
-// script.has_arabic == true, script.has_combining_marks == true, script.rtl_dominant == true
+// Universal Any-Style Design Tokens with Oklab perceptual morphing
+const glass = mf.style.stylePreset(@intFromEnum(mf.style.StylePresetId.liquid_glass));
+const brutal = mf.style.stylePreset(@intFromEnum(mf.style.StylePresetId.neobrutalist));
+const blended = mf.style.styleLerp(&glass, &brutal, 0.5);
+
+// Production Multi-Bus Pro Audio DSP (SampleBank + FX Rack + Instruments)
+mf.audio.setEq(2.5, -1.0, 3.0);
+mf.audio.setReverb(0.75, 0.35, 0.28);
+mf.audio.setCompressor(-14.0, 4.0, 3.0, 60.0, 2.0);
+mf.audio.playPluck(60.0, 0.25, 0.72, -0.2, 0.55);
+mf.audio.playFm(67.0, 2.0, 3.0, 0.8, 0.2, 0.45);
 ```
 
 ### Using in an Objective-C / C Project
@@ -119,13 +139,25 @@ Link `build/libmetalforge.a` with:
 ```text
 -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore -framework CoreText -framework CoreGraphics -framework AudioToolbox
 ```
-and `#import "metalforge.h"` (which pulls in all C headers — including `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — and, under `__OBJC__`, `mf_metal.h` and `mf_ui.h`).
+and `#import "metalforge.h"` (which includes all 17 C headers — including `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — and, under `__OBJC__`, `mf_metal.h` and `mf_ui.h`):
+```objc
+// Switch global aesthetic or nest scoped styles per card/panel
+[ui applyStylePreset:MF_STYLE_NEOBRUTALIST];
+[ui pushStyle:mf_style_preset(MF_STYLE_CYBERPUNK_HUD)];
+[ui spectrumAnalyzer:"fft" rect:fftRect title:"Live 1024-pt FFT"
+            colorLow:mf_rgba(0x00F0FF, 1.0f) colorHigh:mf_rgba(0xFF2A85, 1.0f)];
+[ui svgIcon:MF_ICON_WAVEFORM rect:iconRect color:mf_rgba(0x00F0FF, 1.0f) strokeWidth:1.75f];
+[ui popStyle];
+
+// Live crash-free leak & fault badge (0 leaks · 0 faults · 0 unbalanced)
+[ui safetyBadge:badgeRect];
+```
 
 ---
 
 ## Documentation
 
-- [Architecture & GPU Pipeline Guide](docs/ARCHITECTURE.md)
+- [Architecture & GPU/DSP Pipeline Guide](docs/ARCHITECTURE.md)
 - [Complete API Reference](docs/API_REFERENCE.md)
 
 ## License
