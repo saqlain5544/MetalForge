@@ -28,8 +28,100 @@ pub fn build(b: *std.Build) void {
         .root_module = mf_mod,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
-    const test_step = b.step("test", "Run all Zig unit tests (anim, math, utf8, audio)");
+    const test_step = b.step("test", "Run all Zig unit tests");
     test_step.dependOn(&run_unit_tests.step);
+
+    const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
+
+    // 3b. C-ABI Integration Test Suites (`zig build test-c`)
+    const test_c_step = b.step("test-c", "Compile and run all 6 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
+
+    const c_tests = [_]struct {
+        name: []const u8,
+        src: []const u8,
+        extra_flags: []const []const u8,
+    }{
+        .{ .name = "test_math", .src = "tests/test_math.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_anim", .src = "tests/test_anim.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_audio", .src = "tests/test_audio.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_memory_concurrent", .src = "tests/test_memory_concurrent.c", .extra_flags = &.{ "-lm", "-lpthread" } },
+        .{ .name = "test_simd_telemetry", .src = "tests/test_simd_telemetry.c", .extra_flags = &.{"-lm"} },
+    };
+
+    for (c_tests) |tc| {
+        const out_bin = b.fmt("zig-out/bin/{s}", .{tc.name});
+        const cc_cmd = b.addSystemCommand(&.{
+            "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror",
+            "-Iinclude",
+            tc.src,
+        });
+        cc_cmd.addArtifactArg(zig_lib);
+        cc_cmd.addArgs(tc.extra_flags);
+        cc_cmd.addArgs(&.{ "-o", out_bin });
+        cc_cmd.step.dependOn(&mkdir_bin.step);
+
+        const run_cmd = b.addSystemCommand(&.{out_bin});
+        run_cmd.step.dependOn(&cc_cmd.step);
+        test_c_step.dependOn(&run_cmd.step);
+    }
+
+    // test_a11y_layout links src/mf_platform.m + macOS frameworks
+    const platform_obj_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iinclude",
+        "-c", "src/mf_platform.m",
+        "-o", "zig-out/bin/mf_platform_test.o",
+    });
+    platform_obj_cmd.step.dependOn(&mkdir_bin.step);
+
+    const a11y_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror",
+        "-Iinclude",
+        "tests/test_a11y_layout.c",
+        "zig-out/bin/mf_platform_test.o",
+    });
+    a11y_cc_cmd.addArtifactArg(zig_lib);
+    a11y_cc_cmd.addArgs(&.{
+        "-framework", "Cocoa",
+        "-framework", "QuartzCore",
+        "-framework", "AppKit",
+        "-lm",
+        "-o", "zig-out/bin/test_a11y_layout",
+    });
+    a11y_cc_cmd.step.dependOn(&platform_obj_cmd.step);
+
+    const a11y_run_cmd = b.addSystemCommand(&.{"zig-out/bin/test_a11y_layout"});
+    a11y_run_cmd.step.dependOn(&a11y_cc_cmd.step);
+    test_c_step.dependOn(&a11y_run_cmd.step);
+
+    // 3c. Core Microbenchmarks (`zig build bench`, always ReleaseFast + -O3)
+    const bench_zig_lib = if (optimize == .fast)
+        zig_lib
+    else
+        b.addLibrary(.{
+            .name = "metalforge_zig_bench",
+            .linkage = .static,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/root.zig"),
+                .target = target,
+                .optimize = .fast,
+            }),
+        });
+
+    const bench_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O3", "-arch", "arm64", "-Wall", "-Wextra", "-Werror",
+        "-Iinclude",
+        "tests/bench_core.c",
+    });
+    bench_cc_cmd.addArtifactArg(bench_zig_lib);
+    bench_cc_cmd.addArgs(&.{ "-lm", "-lpthread", "-o", "zig-out/bin/bench_core" });
+    bench_cc_cmd.step.dependOn(&mkdir_bin.step);
+
+    const bench_run_cmd = b.addSystemCommand(&.{"zig-out/bin/bench_core"});
+    bench_run_cmd.step.dependOn(&bench_cc_cmd.step);
+
+    const bench_step = b.step("bench", "Compile and run core microbenchmarks in ReleaseFast (-O3)");
+    bench_step.dependOn(&bench_run_cmd.step);
 
     // 4. Full macOS Metal + AppKit + CoreText Showcase App via clang linking Zig static lib
     const showcase_cmd = b.addSystemCommand(&.{
@@ -52,8 +144,6 @@ pub fn build(b: *std.Build) void {
         "-o", "zig-out/bin/MetalForgeShowcase",
     });
     showcase_cmd.step.dependOn(b.getInstallStep());
-
-    const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
     showcase_cmd.step.dependOn(&mkdir_bin.step);
 
     const showcase_step = b.step("showcase", "Build the interactive macOS MetalForge Showcase app");
@@ -103,4 +193,11 @@ pub fn build(b: *std.Build) void {
 
     const verify_companion_step = b.step("verify-companion", "Build and capture Retina GPU snapshots of MetalForge Studio");
     verify_companion_step.dependOn(&verify_companion_cmd.step);
+
+    // 7. Full end-to-end verification: Zig tests + C-ABI tests + Showcase + Companion GPU snapshots
+    const verify_all_step = b.step("verify-all", "Run Zig tests, C-ABI tests, and Showcase + Companion GPU verification");
+    verify_all_step.dependOn(test_step);
+    verify_all_step.dependOn(test_c_step);
+    verify_all_step.dependOn(verify_step);
+    verify_all_step.dependOn(verify_companion_step);
 }
