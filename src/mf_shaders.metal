@@ -24,11 +24,95 @@ static inline float mf_rounded_clip_alpha(float2 screen_px, float4 rclip_rect, f
 }
 
 /* =========================================================================
+ * Perceptual Oklab / OKLCH Color Math (Bjorn Ottosson 2020) + IGN Dither
+ * ========================================================================= */
+static inline float mf_cbrt_signed(float x) {
+    float ax = abs(x);
+    if (ax <= 1e-20f) return 0.0f;
+    return copysign(pow(ax, 1.0f / 3.0f), x);
+}
+
+static inline float3 srgb_to_linear(float3 c) {
+    float3 cc = clamp(c, float3(0.0f), float3(1.0f));
+    float3 lo = cc / 12.92f;
+    float3 hi = pow((cc + 0.055f) / 1.055f, float3(2.4f));
+    return select(hi, lo, cc <= float3(0.04045f));
+}
+
+static inline float3 linear_to_srgb(float3 c) {
+    float3 cc = clamp(c, float3(0.0f), float3(1.0f));
+    float3 lo = cc * 12.92f;
+    float3 hi = 1.055f * pow(max(cc, float3(1e-20f)), float3(1.0f / 2.4f)) - 0.055f;
+    return select(hi, lo, cc <= float3(0.0031308f));
+}
+
+static inline float3 linear_to_oklab(float3 c) {
+    float l = 0.4122214708f * c.r + 0.5363325363f * c.g + 0.0514459929f * c.b;
+    float m = 0.2119034982f * c.r + 0.6806995451f * c.g + 0.1073969566f * c.b;
+    float s = 0.0883024619f * c.r + 0.2817188376f * c.g + 0.6299787005f * c.b;
+
+    float l_ = mf_cbrt_signed(l);
+    float m_ = mf_cbrt_signed(m);
+    float s_ = mf_cbrt_signed(s);
+
+    return float3(
+        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
+        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
+        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_
+    );
+}
+
+static inline float3 oklab_to_linear(float3 lab) {
+    float l_ = lab.x + 0.3963377774f * lab.y + 0.2158037573f * lab.z;
+    float m_ = lab.x - 0.1055613458f * lab.y - 0.0638541728f * lab.z;
+    float s_ = lab.x - 0.0894841775f * lab.y - 1.2914855480f * lab.z;
+
+    float l = l_ * l_ * l_;
+    float m = m_ * m_ * m_;
+    float s = s_ * s_ * s_;
+
+    return float3(
+        +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s,
+        -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s,
+        -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s
+    );
+}
+
+static inline float3 oklab_mix(float3 srgb_a, float3 srgb_b, float t) {
+    float3 la = linear_to_oklab(srgb_to_linear(srgb_a));
+    float3 lb = linear_to_oklab(srgb_to_linear(srgb_b));
+    return linear_to_srgb(oklab_to_linear(mix(la, lb, clamp(t, 0.0f, 1.0f))));
+}
+
+/* Hue-preserving sRGB gamut ray-clip from neutral gray luminance L^3 */
+static inline float3 mf_oklch_to_srgb(float L, float C, float hue_rad) {
+    float3 lab = float3(L, C * cos(hue_rad), C * sin(hue_rad));
+    float3 rgb = oklab_to_linear(lab);
+    float gray = clamp(L * L * L, 0.0f, 1.0f);
+    float3 g = float3(gray);
+    float3 d = rgb - g;
+    float t_max = 1.0f;
+    if (rgb.r < 0.0f && d.r < -1e-6f) t_max = min(t_max, -g.r / d.r);
+    if (rgb.g < 0.0f && d.g < -1e-6f) t_max = min(t_max, -g.g / d.g);
+    if (rgb.b < 0.0f && d.b < -1e-6f) t_max = min(t_max, -g.b / d.b);
+    if (rgb.r > 1.0f && d.r >  1e-6f) t_max = min(t_max, (1.0f - g.r) / d.r);
+    if (rgb.g > 1.0f && d.g >  1e-6f) t_max = min(t_max, (1.0f - g.g) / d.g);
+    if (rgb.b > 1.0f && d.b >  1e-6f) t_max = min(t_max, (1.0f - g.b) / d.b);
+    float3 clipped = g + d * clamp(t_max, 0.0f, 1.0f);
+    return linear_to_srgb(clipped);
+}
+
+static inline float mf_ign_dither(float2 screen_px) {
+    float ign = fract(52.9829189f * fract(dot(floor(screen_px), float2(0.06711056f, 0.00583715f))));
+    return (ign - 0.5f) / 255.0f;
+}
+
+/* =========================================================================
  * 1. Enhanced Instanced SDF Material Pipeline
  *    Modes:
  *      0 = Flat rounded rect + crisp AA border
- *      1 = Vertical linear gradient (fill -> secondary)
- *      2 = Horizontal linear gradient (fill -> secondary)
+ *      1 = Vertical perceptual Oklab gradient (fill -> secondary) + IGN micro-dither
+ *      2 = Horizontal perceptual Oklab gradient (fill -> secondary) + IGN micro-dither
  *      3 = Sculpted concave keycap bevel + studio top specular rim
  *      4 = Anodized unibody aluminum sheen
  *      5 = Frosted Glass / Acrylic panel with luminous top-left specular rim
@@ -36,11 +120,12 @@ static inline float mf_rounded_clip_alpha(float2 screen_px, float4 rclip_rect, f
  *      7 = Analytic soft elevation drop shadow
  *      8 = GPU SDF Radial Progress Ring (extra.x = progress 0..1, extra.y = ring_width)
  *      9 = Animated diagonal specular shimmer bar
- *     10 = Smooth 4-corner iridescent aurora mesh gradient + IGN micro-dither (extra.x = phase)
+ *     10 = Smooth 4-corner Oklab iridescent aurora mesh gradient + IGN micro-dither (extra.x = phase)
  *     11 = Concentric radial spectrum visualizer / sonar ring (extra: energy, phase, thickness, harmonics)
  *     12 = Analytic pixel-crisp CAD blueprint dot/crosshair/grid (extra: spacing, scrollX, scrollY, style)
  *     13 = Real-Time Half-Res Dual-Kawase GPU Backdrop Blur (rendered via mf_backdrop_blur_fs)
  *     14 = Analytical Sine-Wave Diagnostic Squiggle Underline (extra: wavelength, amplitude, thickness, phase)
+ *     15 = Analytical OKLCH Perceptual Color Wheel / Hue-Chroma Disc (extra: L, maxC, hueDeg, style)
  * ========================================================================= */
 struct MfSdfInstance {
     float4 rect;            /* x, y, w, h */
@@ -258,6 +343,84 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         return float4(in.fill_color.rgb * out_a, out_a);
     }
 
+    /* Mode 15: Analytical OKLCH Perceptual Color Wheel / Hue-Chroma Disc (1 Single SDF Quad) */
+    if (mode == 15) {
+        float L           = clamp(in.extra.x > 0.0f ? in.extra.x : 0.72f, 0.05f, 0.98f);
+        float max_c       = clamp(in.extra.y > 0.0f ? in.extra.y : 0.22f, 0.01f, 0.40f);
+        float sel_hue_rad = in.extra.z * 0.017453292519943295f; /* deg -> rad */
+        float style       = in.extra.w;
+
+        float outer_r = max(4.0f, min(in.half_size.x, in.half_size.y) - 1.5f);
+        float r       = length(in.local_px);
+        float ang     = atan2(in.local_px.y, in.local_px.x);
+
+        float wheel_a = 0.0f;
+        float3 rgb    = float3(0.0f);
+        float handle_r = outer_r * 0.80f;
+
+        if (style < 0.5f) {
+            /* Style 0: Full Hue-Chroma Disc (chroma 0 at center -> max_c at rim) */
+            float d_disc = r - outer_r;
+            wheel_a = 1.0f - smoothstep(-0.65f, 0.65f, d_disc);
+            float norm_r = clamp(r / outer_r, 0.0f, 1.0f);
+            float C = max_c * norm_r;
+            rgb = mf_oklch_to_srgb(L, C, ang);
+            if (border_w > 0.01f && in.border_color.a > 0.001f) {
+                float rim_in = 1.0f - smoothstep(-0.55f, 0.55f, d_disc + border_w);
+                float rim_m  = clamp(1.0f - rim_in, 0.0f, 1.0f) * in.border_color.a;
+                rgb = mix(rgb, in.border_color.rgb, rim_m);
+            }
+            handle_r = outer_r * 0.78f;
+        } else if (style < 1.5f) {
+            /* Style 1: Outer Hue Ring + Inner Selected OKLCH Swatch Disc */
+            float inner_ring_r = outer_r * 0.68f;
+            float swatch_r     = outer_r * 0.56f;
+            float ring_mid     = (outer_r + inner_ring_r) * 0.5f;
+            float ring_half_w  = (outer_r - inner_ring_r) * 0.5f;
+
+            float d_ring   = abs(r - ring_mid) - ring_half_w;
+            float a_ring   = 1.0f - smoothstep(-0.65f, 0.65f, d_ring);
+            float d_swatch = r - swatch_r;
+            float a_swatch = 1.0f - smoothstep(-0.65f, 0.65f, d_swatch);
+
+            float3 ring_rgb   = mf_oklch_to_srgb(L, max_c, ang);
+            float3 swatch_rgb = mf_oklch_to_srgb(L, max_c, sel_hue_rad);
+            wheel_a = max(a_ring, a_swatch);
+            rgb = mix(ring_rgb, swatch_rgb, clamp(a_swatch / max(wheel_a, 1e-4f), 0.0f, 1.0f));
+            handle_r = ring_mid;
+        } else {
+            /* Style 2: Pure Annular Hue Ring (transparent center) */
+            float inner_ring_r = outer_r * 0.72f;
+            float ring_mid     = (outer_r + inner_ring_r) * 0.5f;
+            float ring_half_w  = (outer_r - inner_ring_r) * 0.5f;
+            float d_ring       = abs(r - ring_mid) - ring_half_w;
+            wheel_a = 1.0f - smoothstep(-0.65f, 0.65f, d_ring);
+            rgb = mf_oklch_to_srgb(L, max_c, ang);
+            handle_r = ring_mid;
+        }
+
+        /* Crisp analytical selection reticle at selectedHue */
+        float2 handle_pos = float2(cos(sel_hue_rad), sin(sel_hue_rad)) * handle_r;
+        float handle_rad  = clamp(outer_r * 0.095f, 3.0f, 9.0f);
+        float d_handle    = length(in.local_px - handle_pos);
+        float a_h_outer   = 1.0f - smoothstep(-0.6f, 0.6f, d_handle - (handle_rad + 1.4f));
+        float a_h_ring    = (1.0f - smoothstep(-0.55f, 0.55f, abs(d_handle - handle_rad) - 1.15f));
+        float a_h_core    = 1.0f - smoothstep(-0.55f, 0.55f, d_handle - max(1.0f, handle_rad - 1.15f));
+        float3 sel_rgb    = mf_oklch_to_srgb(L, max_c, sel_hue_rad);
+
+        if (a_h_outer > 0.002f) {
+            float3 h_col = mix(float3(0.06f, 0.08f, 0.12f), float3(1.0f), a_h_ring);
+            h_col = mix(h_col, sel_rgb, a_h_core);
+            rgb = mix(rgb, h_col, a_h_outer);
+            wheel_a = max(wheel_a, a_h_outer);
+        }
+
+        float out_a = clamp(wheel_a * in.fill_color.a * rclip_a, 0.0f, 1.0f);
+        if (out_a <= 0.002f) discard_fragment();
+        rgb = clamp(rgb + float3(mf_ign_dither(in.screen_px)), 0.0f, 1.0f);
+        return float4(rgb * out_a, out_a);
+    }
+
     float d = mf_sd_rbox(in.local_px, in.half_size, radius);
     float outer_alpha = 1.0f - smoothstep(-softness * 0.5f, softness * 0.5f, d);
     if (outer_alpha <= 0.001f) discard_fragment();
@@ -266,9 +429,13 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
     float4 col = in.fill_color;
 
     if (mode == 1) {
-        col = mix(in.fill_color, in.secondary_color, clamp(uv.y, 0.0f, 1.0f));
+        float t = clamp(uv.y, 0.0f, 1.0f);
+        col.rgb = clamp(oklab_mix(in.fill_color.rgb, in.secondary_color.rgb, t) + float3(mf_ign_dither(in.screen_px)), 0.0f, 1.0f);
+        col.a   = mix(in.fill_color.a, in.secondary_color.a, t);
     } else if (mode == 2) {
-        col = mix(in.fill_color, in.secondary_color, clamp(uv.x, 0.0f, 1.0f));
+        float t = clamp(uv.x, 0.0f, 1.0f);
+        col.rgb = clamp(oklab_mix(in.fill_color.rgb, in.secondary_color.rgb, t) + float3(mf_ign_dither(in.screen_px)), 0.0f, 1.0f);
+        col.a   = mix(in.fill_color.a, in.secondary_color.a, t);
     } else if (mode == 3) {
         /* Sculpted concave bevel */
         float2 n = in.local_px / max(in.half_size, float2(1.0f));
@@ -293,7 +460,7 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         float band = exp(-pow((uv.x - uv.y * 0.25f - sweep) * 4.5f, 2.0f));
         col.rgb = clamp(col.rgb + float3(band * 0.22f), 0.0f, 1.0f);
     } else if (mode == 10) {
-        /* Mode 10: Smooth 4-corner iridescent aurora mesh gradient + IGN micro-dither */
+        /* Mode 10: Smooth 4-corner perceptual Oklab iridescent aurora mesh gradient + IGN micro-dither */
         float phase = in.extra.x + in.time_sec * 0.35f;
         float2 uvc = clamp(uv, float2(0.0f), float2(1.0f));
         float wx = clamp(uvc.x + 0.14f * sin(uvc.y * 3.14159265f + phase), 0.0f, 1.0f);
@@ -301,22 +468,26 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
 
         float3 c00 = in.fill_color.rgb;
         float3 c11 = in.secondary_color.rgb;
-        float3 mid = mix(c00, c11, 0.5f);
+        float3 mid = oklab_mix(c00, c11, 0.5f);
         float3 c10 = clamp(mid + float3(0.12f * sin(phase),
                                         0.10f * sin(phase + 2.094395f),
                                         0.14f * sin(phase + 4.188790f)), 0.0f, 1.0f);
-        float3 c01 = clamp(mix(c11, c00, 0.35f) + float3(0.10f * cos(phase * 0.7f + 1.0f),
-                                                         0.12f * cos(phase * 0.7f + 3.1f),
-                                                         0.10f * cos(phase * 0.7f + 5.2f)), 0.0f, 1.0f);
-        float3 mesh_rgb = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+        float3 c01 = clamp(oklab_mix(c11, c00, 0.35f) + float3(0.10f * cos(phase * 0.7f + 1.0f),
+                                                               0.12f * cos(phase * 0.7f + 3.1f),
+                                                               0.10f * cos(phase * 0.7f + 5.2f)), 0.0f, 1.0f);
+
+        float3 lab00 = linear_to_oklab(srgb_to_linear(c00));
+        float3 lab10 = linear_to_oklab(srgb_to_linear(c10));
+        float3 lab01 = linear_to_oklab(srgb_to_linear(c01));
+        float3 lab11 = linear_to_oklab(srgb_to_linear(c11));
+        float3 lab_mesh = mix(mix(lab00, lab10, wx), mix(lab01, lab11, wx), wy);
+        float3 mesh_rgb = linear_to_srgb(oklab_to_linear(lab_mesh));
 
         float ribbon = exp(-pow((uvc.y - 0.5f - 0.22f * sin(uvc.x * 4.2f + phase)) * 4.0f, 2.0f));
         mesh_rgb += float3(0.09f, 0.11f, 0.14f) * ribbon;
 
         /* Interleaved Gradient Noise (blue-noise-like micro-dither eliminates 8-bit banding) */
-        float ign = fract(52.9829189f * fract(dot(floor(in.screen_px), float2(0.06711056f, 0.00583715f))));
-        float dither = (ign - 0.5f) / 128.0f;
-        col.rgb = clamp(mesh_rgb + float3(dither), 0.0f, 1.0f);
+        col.rgb = clamp(mesh_rgb + float3(mf_ign_dither(in.screen_px) * 1.5f), 0.0f, 1.0f);
         col.a = mix(in.fill_color.a, in.secondary_color.a, 0.5f);
     } else if (mode == 12) {
         /* Mode 12: Analytic pixel-crisp CAD/Studio blueprint dot & crosshair grid */
