@@ -59,6 +59,10 @@ typedef struct {
     uint64_t atlasMisses;        /* O(1) Glyph Atlas cache misses (lazy rasterizations) */
     uint32_t atlasGlyphInstances;/* Instanced glyphs submitted in last render pass (base + overlay) */
     uint32_t atlasDrawCalls;     /* Instanced Glyph Atlas drawPrimitives calls in last render pass */
+    uint32_t vecVertices;        /* 2D vector mesh vertices submitted in last render pass (base + overlay) */
+    uint32_t vecTriangles;       /* 2D vector mesh triangles rendered in last render pass (base + overlay) */
+    uint32_t vecDrawCalls;       /* 2D vector mesh drawIndexedPrimitives calls in last render pass */
+    uint64_t unbalancedClipPops; /* Cumulative end-of-frame clip stack auto-unwinds / unbalanced pops */
 } MFMetalStats;
 
 typedef enum {
@@ -84,6 +88,23 @@ typedef struct {
     MfMaterialMode mode;
     simd_float4 extra;     /* Mode-specific params (e.g. ring progress/thickness, shadow spread) */
 } MfRectStyle;
+
+/* 32-byte aligned 2D vector triangle mesh vertex (logical pts, straight RGBA, analytical edgeAA in [0,1]) */
+typedef struct {
+    simd_float2 pos;       /* Position in logical points (top-left origin) */
+    float       edgeAA;    /* Analytical edge coverage in [0, 1] (0 = outer feather edge, 1 = solid interior) */
+    float       _pad;      /* Explicit padding for 32-byte C/MSL stride */
+    simd_float4 color;     /* Straight RGBA color in [0, 1] */
+} MfVecVertex;
+
+static inline MfVecVertex mf_vec_vertex(simd_float2 pos, simd_float4 color, float edgeAA) {
+    MfVecVertex v;
+    v.pos = pos;
+    v.edgeAA = edgeAA;
+    v._pad = 0.0f;
+    v.color = color;
+    return v;
+}
 
 static inline simd_float4 mf_rgba(uint32_t hex, float a) {
     return simd_make_float4(((hex >> 16) & 0xFF) / 255.0f,
@@ -160,6 +181,15 @@ static inline simd_float4 mf_no_clip(void) {
                   dashed:(float)dashPeriod flowSpeed:(float)flowSpeed overlay:(BOOL)overlay;
 - (void)drawRipplePool:(const MfRipplePool *)pool overlay:(BOOL)overlay;
 - (void)drawParticlePool:(const MfParticlePool *)pool overlay:(BOOL)overlay;
+
+/* Single-Draw-Call 2D Vector Triangle Mesh Pipeline (SVGs, Charts, Polygons & Smooth Polylines) */
+- (void)drawTriangles:(const MfVecVertex *)verts vertexCount:(uint32_t)vcount
+              indices:(const uint32_t *)indices indexCount:(uint32_t)icount;
+- (void)drawOverlayTriangles:(const MfVecVertex *)verts vertexCount:(uint32_t)vcount
+                     indices:(const uint32_t *)indices indexCount:(uint32_t)icount;
+- (void)drawConvexPolygon:(const simd_float2 *)pts count:(uint32_t)count color:(simd_float4)color;
+- (void)drawSmoothPolyline:(const simd_float2 *)pts count:(uint32_t)count
+                 thickness:(float)thickness color:(simd_float4)color closed:(BOOL)closed;
 
 /* Retina CoreText LRU Text Engine */
 - (float)measureTextWidth:(const char *)utf8 font:(MfFontKind)fk size:(float)sz bold:(BOOL)bold;
