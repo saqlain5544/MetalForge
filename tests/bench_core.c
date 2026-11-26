@@ -3,6 +3,9 @@
 #include "mf_memory.h"
 #include "mf_concurrent.h"
 #include "mf_utf8.h"
+#include "mf_flexbox.h"
+#include "mf_reactive.h"
+#include "mf_text_buffer.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -11,6 +14,60 @@
 
 static volatile uint64_t g_sink_u64 = 0;
 static volatile float    g_sink_f32 = 0.0f;
+
+static MfFlexTree    g_bench_flex;
+static MfSignalStore g_bench_signals;
+static MfKeymap      g_bench_keymap;
+
+typedef struct {
+    MfSignalId a;
+    MfSignalId b;
+    MfSignalId c;
+    uint64_t   obs_sum;
+} BenchDagCtx;
+
+static MfSignalValue bench_dag_b(const MfSignalStore *store, MfSignalId self_id, void *raw) {
+    (void)self_id;
+    BenchDagCtx *ctx = (BenchDagCtx *)raw;
+    int64_t v = mf_signal_get_i64(store, ctx->a, 0) * 3 + 1;
+    MfSignalValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = MF_SIG_I64;
+    out.byte_len = 8;
+    out.data.i64_val = v;
+    return out;
+}
+
+static MfSignalValue bench_dag_c(const MfSignalStore *store, MfSignalId self_id, void *raw) {
+    (void)self_id;
+    BenchDagCtx *ctx = (BenchDagCtx *)raw;
+    int64_t v = mf_signal_get_i64(store, ctx->a, 0) + 7;
+    MfSignalValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = MF_SIG_I64;
+    out.byte_len = 8;
+    out.data.i64_val = v;
+    return out;
+}
+
+static MfSignalValue bench_dag_d(const MfSignalStore *store, MfSignalId self_id, void *raw) {
+    (void)self_id;
+    BenchDagCtx *ctx = (BenchDagCtx *)raw;
+    int64_t v = mf_signal_get_i64(store, ctx->b, 0) + mf_signal_get_i64(store, ctx->c, 0);
+    MfSignalValue out;
+    memset(&out, 0, sizeof(out));
+    out.kind = MF_SIG_I64;
+    out.byte_len = 8;
+    out.data.i64_val = v;
+    return out;
+}
+
+static void bench_dag_obs(MfSignalStore *store, MfSignalId id, const MfSignalValue *val, void *raw) {
+    (void)store;
+    (void)id;
+    BenchDagCtx *ctx = (BenchDagCtx *)raw;
+    ctx->obs_sum += (uint64_t)val->data.i64_val;
+}
 
 typedef struct {
     MfMpscQueue *q;
@@ -44,7 +101,7 @@ static void heavy_range_work(size_t start, size_t end, void *ctx) {
 }
 
 int main(void) {
-    printf("=== MetalForge Stage 1A Core Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
+    printf("=== MetalForge v3.0 Core & GPUI-Class Microbenchmarks (ReleaseFast, ARM64 NEON) ===\n");
 
     /* 1. NEON Rect Culling (16,384 rects x 2,000 iters = 32.7M rects) */
     {
@@ -252,6 +309,215 @@ int main(void) {
         free(in);
         free(out_seq);
         free(out_par);
+    }
+
+    /* 9. 2-Pass Flexbox Constraint Layout Engine (1,021 nodes x 5,000 solves) */
+    {
+        mf_flex_init(&g_bench_flex);
+        mf_flex_set_backing_scale(&g_bench_flex, 2.0f);
+        MfFlexStyle root_s = mf_flex_style_default();
+        root_s.direction = MF_FLEX_COLUMN;
+        root_s.padding[0] = root_s.padding[1] = root_s.padding[2] = root_s.padding[3] = 8.0f;
+        root_s.row_gap = 4.0f;
+        uint32_t root = mf_flex_add_node(&g_bench_flex, MF_FLEX_INVALID, &root_s);
+
+        uint32_t sample_leaf = MF_FLEX_INVALID;
+        for (int i = 0; i < 20; i++) {
+            MfFlexStyle sec_s = mf_flex_style_default();
+            sec_s.direction = MF_FLEX_ROW;
+            sec_s.flex_grow = 1.0f;
+            sec_s.col_gap = 4.0f;
+            uint32_t sec = mf_flex_add_node(&g_bench_flex, root, &sec_s);
+            for (int j = 0; j < 10; j++) {
+                MfFlexStyle card_s = mf_flex_style_default();
+                card_s.direction = MF_FLEX_COLUMN;
+                card_s.flex_grow = 1.0f;
+                card_s.padding[0] = card_s.padding[1] = card_s.padding[2] = card_s.padding[3] = 2.0f;
+                card_s.row_gap = 2.0f;
+                uint32_t card = mf_flex_add_node(&g_bench_flex, sec, &card_s);
+                for (int k = 0; k < 4; k++) {
+                    MfFlexStyle leaf_s = mf_flex_style_default();
+                    leaf_s.flex_grow = (float)(k + 1);
+                    leaf_s.min_h = 4.0f;
+                    sample_leaf = mf_flex_add_node(&g_bench_flex, card, &leaf_s);
+                }
+            }
+        }
+
+        /* Warmup */
+        for (int w = 0; w < 64; w++) mf_flex_solve(&g_bench_flex, root, 1600.0f, 1200.0f);
+
+        const int ITERS = 5000;
+        uint64_t t0 = mf_time_now_ns();
+        float acc = 0.0f;
+        for (int it = 0; it < ITERS; it++) {
+            mf_flex_solve(&g_bench_flex, root, 1600.0f, 1200.0f);
+            MfRect r = mf_flex_get_rect(&g_bench_flex, sample_leaf);
+            acc += r.x + r.w;
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_f32 += acc;
+        double us_per_solve = ((double)dt / (double)ITERS) / 1000.0;
+        double solves_per_sec = (double)ITERS / ((double)dt / 1e9);
+        printf("[9] Flexbox (1,021 nodes): %8.2f us/solve   (%.0f solves/s)\n",
+               us_per_solve, solves_per_sec);
+    }
+
+    /* 10. Gap-Buffer Mid-File Edits (10,000-line doc, 100,000 localized edits) */
+    {
+        MfTextBuffer *tb = mf_textbuf_create(MF_TEXTBUF_DEFAULT_CAPACITY);
+        const char *line = "pub fn renderFrame(dt: f32, idx: u32) void { const v = @as(f32, 1.5) * dt; // 120Hz }\n";
+        const size_t line_len = strlen(line);
+        for (uint32_t i = 0; i < 10000; i++) {
+            (void)mf_textbuf_insert(tb, line, line_len);
+        }
+
+        size_t mid = mf_textbuf_line_col_to_byte(tb, 5000, 12);
+        mf_textbuf_set_cursor(tb, mid, false);
+
+        /* Warmup gap move + local edits */
+        for (int w = 0; w < 16; w++) {
+            char c = (char)('a' + (w % 26));
+            (void)mf_textbuf_insert(tb, &c, 1);
+            (void)mf_textbuf_backspace(tb);
+        }
+
+        const int ROUNDS = 2000;
+        const int BURST = 25; /* 25 inserts + 25 backspaces = 50 edits/round -> 100,000 edits */
+        const int TOTAL_EDITS = ROUNDS * BURST * 2;
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t ok_cnt = 0;
+        for (int r = 0; r < ROUNDS; r++) {
+            for (int b = 0; b < BURST; b++) {
+                char c = (char)('a' + ((r + b) % 26));
+                ok_cnt += mf_textbuf_insert(tb, &c, 1) ? 1u : 0u;
+            }
+            for (int b = 0; b < BURST; b++) {
+                ok_cnt += mf_textbuf_backspace(tb) ? 1u : 0u;
+            }
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_u64 += ok_cnt + mf_textbuf_len(tb);
+        double ns_per_edit = (double)dt / (double)TOTAL_EDITS;
+        double m_edits_s = ((double)TOTAL_EDITS / 1e6) / ((double)dt / 1e9);
+        printf("[10] GapBuffer mid-edits : %8.2f ns/edit    (%.2f M edits/s, 10k-line doc)\n",
+               ns_per_edit, m_edits_s);
+        mf_textbuf_destroy(tb);
+    }
+
+    /* 11. Zero-Alloc Single-Pass Syntax Highlighter (10,000 lines Zig x 50 passes) */
+    {
+        static const char *zig_samples[8] = {
+            "pub const Flexbox = @import(\"flexbox.zig\"); // 2-pass zero-alloc constraint solver",
+            "export fn mf_flex_solve(tree: ?*MfFlexTree, root: u32, w: f32, h: f32) void {",
+            "    const self = tree orelse return;",
+            "    if (root >= self.node_count or @isnan(w)) return;",
+            "    var total_grow: f32 = 0.0; // accumulate flex_grow weights across line",
+            "    for (0..child_count) |idx| { total_grow += @max(0.0, styles[idx].flex_grow); }",
+            "    const snapped: f32 = @round(cursor_x * scale) / scale; /* 2x Retina snap */",
+            "    return @addWithOverflow(hash_acc, 0x9E3779B9)[0] ^ 0b1010_0101;",
+        };
+        const uint32_t NLINES = 10000;
+        const int PASSES = 50;
+        size_t lens[8];
+        for (int i = 0; i < 8; i++) lens[i] = strlen(zig_samples[i]);
+
+        MfSyntaxToken toks[64];
+        bool bc = false;
+
+        /* Warmup */
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t k = i & 7u;
+            (void)mf_syntax_tokenize_line(MF_LANG_ZIG, zig_samples[k], lens[k], bc, toks, 64, &bc);
+        }
+
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t total_toks = 0;
+        for (int p = 0; p < PASSES; p++) {
+            bc = false;
+            for (uint32_t i = 0; i < NLINES; i++) {
+                uint32_t k = i & 7u;
+                total_toks += mf_syntax_tokenize_line(MF_LANG_ZIG, zig_samples[k], lens[k], bc, toks, 64, &bc);
+            }
+        }
+        uint64_t dt = mf_time_now_ns() - t0;
+        g_sink_u64 += total_toks;
+        double total_lines = (double)NLINES * (double)PASSES;
+        double secs = (double)dt / 1e9;
+        double us_per_line = ((double)dt / total_lines) / 1000.0;
+        double m_toks_s = ((double)total_toks / 1e6) / secs;
+        printf("[11] Syntax (10k ln Zig) : %8.3f us/line    (%.2f M tokens/s, %.2f ms/10k lines)\n",
+               us_per_line, m_toks_s, us_per_line * 10.0);
+    }
+
+    /* 12. Reactive Signal DAG Flush & Context-Scoped Keymap Chord Dispatch */
+    {
+        /* 12a. Reactive Diamond DAG Flush (A -> B,C -> D + observer, 500,000 flushes) */
+        mf_signal_store_init(&g_bench_signals);
+        BenchDagCtx dctx;
+        memset(&dctx, 0, sizeof(dctx));
+        dctx.a = mf_signal_create_i64(&g_bench_signals, 1);
+        dctx.b = mf_signal_create_computed(&g_bench_signals, bench_dag_b, &dctx);
+        dctx.c = mf_signal_create_computed(&g_bench_signals, bench_dag_c, &dctx);
+        MfSignalId sd = mf_signal_create_computed(&g_bench_signals, bench_dag_d, &dctx);
+        (void)mf_signal_add_dep(&g_bench_signals, dctx.b, dctx.a);
+        (void)mf_signal_add_dep(&g_bench_signals, dctx.c, dctx.a);
+        (void)mf_signal_add_dep(&g_bench_signals, sd, dctx.b);
+        (void)mf_signal_add_dep(&g_bench_signals, sd, dctx.c);
+        (void)mf_signal_subscribe(&g_bench_signals, sd, bench_dag_obs, &dctx);
+
+        for (int w = 0; w < 64; w++) {
+            (void)mf_signal_set_i64(&g_bench_signals, dctx.a, (int64_t)(w + 2));
+            (void)mf_signal_flush(&g_bench_signals);
+        }
+
+        const int DAG_ITERS = 500000;
+        uint64_t t0 = mf_time_now_ns();
+        uint64_t flushed_total = 0;
+        for (int i = 0; i < DAG_ITERS; i++) {
+            (void)mf_signal_set_i64(&g_bench_signals, dctx.a, (int64_t)(i + 100));
+            flushed_total += mf_signal_flush(&g_bench_signals);
+        }
+        uint64_t dt_dag = mf_time_now_ns() - t0;
+        g_sink_u64 += flushed_total + dctx.obs_sum;
+        double dag_ns = (double)dt_dag / (double)DAG_ITERS;
+        double dag_mops = ((double)DAG_ITERS / 1e6) / ((double)dt_dag / 1e9);
+        printf("[12] Reactive DAG flush  : %8.2f M ops/s    (%.1f ns/op)\n", dag_mops, dag_ns);
+
+        /* 12b. Context-Scoped Keymap Chord Dispatch (32 bindings, 1,000,000 stroke dispatches) */
+        mf_keymap_init(&g_bench_keymap);
+        for (uint32_t i = 0; i < 24; i++) {
+            MfKeyStroke s = { .keycode = (uint16_t)('A' + (i % 26)), .modifiers = MF_MOD_CMD | MF_MOD_ALT };
+            (void)mf_keymap_bind_single(&g_bench_keymap, "global", s, 100u + i, "Global Action");
+        }
+        MfKeyStroke cmd_k = { .keycode = 'K', .modifiers = MF_MOD_CMD };
+        MfKeyStroke cmd_s = { .keycode = 'S', .modifiers = MF_MOD_CMD };
+        MfKeyStroke cmd_c = { .keycode = 'C', .modifiers = MF_MOD_CMD };
+        (void)mf_keymap_bind_chord(&g_bench_keymap, "global", cmd_k, cmd_s, 1001u, "Save All");
+        (void)mf_keymap_bind_chord(&g_bench_keymap, "editor", cmd_k, cmd_c, 1002u, "Toggle Comment");
+
+        uint32_t act = 0;
+        for (int w = 0; w < 64; w++) {
+            (void)mf_keymap_dispatch(&g_bench_keymap, "editor.code", cmd_k, 1000u, &act);
+            (void)mf_keymap_dispatch(&g_bench_keymap, "editor.code", cmd_c, 1050u, &act);
+        }
+
+        const int CHORD_PAIRS = 500000; /* 1,000,000 stroke dispatches */
+        const int TOTAL_DISPATCHES = CHORD_PAIRS * 2;
+        uint64_t t1 = mf_time_now_ns();
+        uint64_t act_sum = 0;
+        uint64_t ts = 10000u;
+        for (int i = 0; i < CHORD_PAIRS; i++) {
+            (void)mf_keymap_dispatch(&g_bench_keymap, "editor.code", cmd_k, ts, &act);
+            (void)mf_keymap_dispatch(&g_bench_keymap, "editor.code", cmd_c, ts + 50u, &act);
+            act_sum += act;
+            ts += 100u;
+        }
+        uint64_t dt_km = mf_time_now_ns() - t1;
+        g_sink_u64 += act_sum;
+        double km_ns = (double)dt_km / (double)TOTAL_DISPATCHES;
+        double km_mops = ((double)TOTAL_DISPATCHES / 1e6) / ((double)dt_km / 1e9);
+        printf("[12b] Keymap chord disp  : %8.2f M ops/s    (%.1f ns/op)\n", km_mops, km_ns);
     }
 
     return (g_sink_u64 == 0 && g_sink_f32 == 123456.0f) ? 1 : 0;

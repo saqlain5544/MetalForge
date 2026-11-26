@@ -9,6 +9,9 @@ pub const layout = @import("layout.zig");
 pub const audio = @import("audio.zig");
 pub const simd = @import("simd.zig");
 pub const telemetry = @import("telemetry.zig");
+pub const flexbox = @import("flexbox.zig");
+pub const reactive = @import("reactive.zig");
+pub const text_buffer = @import("text_buffer.zig");
 
 comptime {
     _ = anim;
@@ -22,6 +25,9 @@ comptime {
     _ = audio;
     _ = simd;
     _ = telemetry;
+    _ = flexbox;
+    _ = reactive;
+    _ = text_buffer;
 }
 
 test {
