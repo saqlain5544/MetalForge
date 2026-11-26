@@ -8,11 +8,11 @@
 #include <time.h>
 
 /* =========================================================================
- * MetalForge Studio v2.0 — Comprehensive Native macOS Companion App
- * Showcases all MetalForge v2.0 ARM64 NEON SIMD, 13 GPU SDF materials,
- * 100k O(1) Virtualized Lists, Split-Pane, Spotlight ⌘K Command Palette,
- * Guard-Canaried SlabPool, StringInterner, Lock-Free MPSC, ParallelFor,
- * MIDI ADSR/SVF Synth, Stereo Ping-Pong Delay, Live Oscilloscope & PerfHUD.
+ * MetalForge Studio v3.0 — Comprehensive Native macOS Companion App
+ * Showcases MetalForge v3.0 ("Beyond GPUI"): 120Hz GPU Code Editor,
+ * Single-Draw-Call Glyph Atlas, Real-Time Dual-Kawase Backdrop Blur,
+ * 2-Pass Zero-Alloc Flexbox, Reactive Signal Store, Chord Keymap,
+ * ARM64 NEON SIMD, 15 GPU SDF modes, 100k VirtualList & CoreAudio Synth.
  * ========================================================================= */
 
 static const uint32_t kAccentPalette[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
@@ -49,21 +49,24 @@ static const uint32_t kOklabPairs[3][2] = {
     { 0xEC4899, 0x06B6D4 }  /* Rose     -> Cyan */
 };
 
-static const MfCommandItem kStudioCommands[14] = {
-    { "tab_motion",  "Switch to Motion & Physics",       "Tab 1 · Analytical Springs, Splines & Particles",           "⌘1"  },
-    { "tab_gpu",     "Switch to GPU & Shaders",          "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",     "⌘2"  },
-    { "tab_utf8",    "Switch to UTF-8 & 100k Virtual",   "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",      "⌘3"  },
-    { "tab_simd",    "Switch to SIMD, Memory & Jobs",    "Tab 4 · NEON SIMD, SlabPool, Interner, MPSC & ParFor",    "⌘4"  },
-    { "tab_audio",   "Switch to Audio Synth & UI Kit",   "Tab 5 · Oscilloscope, MIDI ADSR/SVF, Delay FX & A11y",    "⌘5"  },
-    { "theme",       "Toggle Dark / Light Appearance",   "Appearance · Switch theme & Oklab UI surface palette",    "⌘D"  },
-    { "perf_hud",    "Toggle Performance Profiler HUD",  "Telemetry · Live GPU ms, P50/P95/P99 & CoreText cache",   "⇧⌘P" },
-    { "hc",          "Toggle High Contrast Mode",        "Accessibility · Boost borders & muted label contrast",    "HC"  },
-    { "rm",          "Toggle Reduced Motion",            "Accessibility · Disable spring overshoot & shimmer",      "RM"  },
-    { "delay_fx",    "Toggle Stereo Ping-Pong Delay FX", "Audio DSP · 220ms cross-coupled stereo feedback delay",   "FX"  },
-    { "midi_chord",  "Play MIDI Major-9 Synth Chord",    "Audio Synth · Polyphonic C4-E4-G4-B4-D5 with 2-pole SVF", "♪"   },
-    { "run_bench",   "Run NEON SIMD & ParallelFor Bench","Performance · Execute NEON + MPSC + JobPool suite",       "⚡"  },
-    { "drawer",      "Open Studio Settings Drawer",      "Overlay · Spring slide-over configuration drawer",        "☰"   },
-    { "modal",       "Open About MetalForge v2.0 Modal", "Overlay · Architecture, SIMD & GPU capabilities dialog",  "ℹ"   }
+static const char *kCodeLangLabels[4] = { "Zig", "C/ObjC", "JSON", "Markdown" };
+
+static const MfCommandItem kStudioCommands[15] = {
+    { "tab_motion",  "Switch to Motion & Physics",       "Tab 1 · Analytical Springs, Splines & Particles",           "⌘1"      },
+    { "tab_gpu",     "Switch to GPU & Shaders",          "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",     "⌘2"      },
+    { "tab_utf8",    "Switch to UTF-8 & 100k Virtual",   "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",      "⌘3"      },
+    { "tab_simd",    "Switch to SIMD, Memory & Jobs",    "Tab 4 · NEON SIMD, SlabPool, Interner, MPSC & ParFor",    "⌘4"      },
+    { "tab_audio",   "Switch to Audio Synth & UI Kit",   "Tab 5 · Oscilloscope, MIDI ADSR/SVF, Delay FX & A11y",    "⌘5"      },
+    { "tab_ide",     "Switch to IDE & v3 (Beyond GPUI)", "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas", "⌘K ⌘E"   },
+    { "theme",       "Toggle Dark / Light Appearance",   "Appearance · Reactive MfSignalStore Light/Dark toggle",   "⌘K ⌘T"   },
+    { "perf_hud",    "Toggle Performance Profiler HUD",  "Telemetry · Dual-Kawase PerfHUD + Glyph Atlas stats",     "⌘K ⌘H"   },
+    { "hc",          "Toggle High Contrast Mode",        "Accessibility · Boost borders & muted label contrast",    "HC"      },
+    { "rm",          "Toggle Reduced Motion",            "Accessibility · Disable spring overshoot & shimmer",      "RM"      },
+    { "delay_fx",    "Toggle Stereo Ping-Pong Delay FX", "Audio DSP · 220ms cross-coupled stereo feedback delay",   "FX"      },
+    { "midi_chord",  "Play MIDI Major-9 Synth Chord",    "Audio Synth · Polyphonic C4-E4-G4-B4-D5 with 2-pole SVF", "♪"       },
+    { "run_bench",   "Run NEON SIMD & ParallelFor Bench","Performance · Execute NEON + MPSC + JobPool suite",       "⚡"      },
+    { "drawer",      "Open Studio Settings Drawer",      "Overlay · Dual-Kawase slide-over configuration drawer",   "☰"       },
+    { "modal",       "Open About MetalForge v3.0 Modal", "Overlay · Architecture, Atlas, Blur & Flexbox dialog",    "ℹ"       }
 };
 
 /* MFMetalView subclass that forwards both X & Y trackpad/wheel scroll deltas to MFUICtx */
@@ -199,6 +202,23 @@ static const MfCommandItem kStudioCommands[14] = {
     float _kitProgress;
     float _kitSpark[14];
     float _kitBars[5];
+
+    /* v3.0 Global Reactive Signal Store & Context-Scoped Chord Keymap */
+    StudioReactiveState _reactive;
+    MfKeymap            _keymap;
+
+    /* Tab 5: IDE & v3 (120Hz GPU Code Editor, 2-Pass Flexbox, Dual-Kawase Blur & Glyph Atlas) */
+    MfTextBuffer       *_codeBuf;
+    MfScrollView        _codeScroll;
+    int                 _codeLangIdx;
+    BOOL                _codeFocused;
+    BOOL                _codeStress10k;
+    uint32_t            _codeUndoDepth;
+    float               _ideSplitRatio;
+    int                 _flexDir;      /* 0=Row, 1=Column */
+    int                 _flexJustify;  /* 0=Start, 1=Between, 2=Evenly */
+    int                 _flexWrap;     /* 0=NoWrap, 1=Wrap */
+    float               _flexSolveUs;
 }
 
 /* =========================================================================
@@ -393,6 +413,72 @@ static const MfCommandItem kStudioCommands[14] = {
     }
 }
 
+- (MfSyntaxLang)currentCodeLang {
+    switch (_codeLangIdx) {
+        case 0:  return MF_LANG_ZIG;
+        case 1:  return MF_LANG_C_OBJC;
+        case 2:  return MF_LANG_JSON;
+        case 3:  return MF_LANG_MARKDOWN;
+        default: return MF_LANG_ZIG;
+    }
+}
+
+- (void)loadCodeLangIndex:(int)idx {
+    _codeLangIdx = (idx >= 0 && idx < 4) ? idx : 0;
+    _codeStress10k = NO;
+    _codeUndoDepth = 0;
+    if (_codeBuf) {
+        studio_load_code_sample(_codeBuf, [self currentCodeLang]);
+    }
+    mf_scroll_view_scroll_to(&_codeScroll, 0.0f, 0.0f, false);
+}
+
+- (void)loadCode10kStress {
+    if (!_codeBuf) return;
+    _codeLangIdx = 0;
+    _codeStress10k = YES;
+    _codeUndoDepth = 0;
+    studio_populate_10k_zig(_codeBuf);
+    mf_scroll_view_scroll_to(&_codeScroll, 0.0f, 0.0f, false);
+    [_ui pushToast:"Loaded 10,000 Zig lines (O(1) 120Hz render)" accentHex:0x10B981 duration:2.2f];
+}
+
+- (void)handleKeymapAction:(uint32_t)act {
+    switch ((StudioKeyAction)act) {
+        case STUDIO_ACT_TOGGLE_THEME:
+            _dark = !_dark;
+            studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+            [_ui pushToast:(_dark ? "Chord ⌘K ⌘T · Dark Theme" : "Chord ⌘K ⌘T · Light Theme")
+                 accentHex:kAccentPalette[_accentIdx] duration:2.0f];
+            break;
+        case STUDIO_ACT_TOGGLE_HUD:
+            _perfHudOpen = !_perfHudOpen;
+            [_ui pushToast:(_perfHudOpen ? "Chord ⌘K ⌘H · PerfHUD ON" : "Chord ⌘K ⌘H · PerfHUD OFF")
+                 accentHex:0x10B981 duration:2.0f];
+            break;
+        case STUDIO_ACT_JUMP_IDE:
+            _tab = 5;
+            studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+            [_ui pushToast:"Chord ⌘K ⌘E · IDE & v3 Tab" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
+            break;
+        case STUDIO_ACT_OPEN_PALETTE:
+            _paletteOpen = !_paletteOpen;
+            break;
+        case STUDIO_ACT_TAB_1: _tab = 0; break;
+        case STUDIO_ACT_TAB_2: _tab = 1; break;
+        case STUDIO_ACT_TAB_3: _tab = 2; break;
+        case STUDIO_ACT_TAB_4: _tab = 3; break;
+        case STUDIO_ACT_TAB_5: _tab = 4; break;
+        case STUDIO_ACT_TAB_6: _tab = 5; break;
+        case STUDIO_ACT_LOAD_10K_ZIG:
+            [self loadCode10kStress];
+            break;
+        default:
+            break;
+    }
+    studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+}
+
 - (void)executeCommand:(int)idx {
     switch (idx) {
         case 0: _tab = 0; [_ui pushToast:"Switched to Motion & Physics" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
@@ -400,45 +486,47 @@ static const MfCommandItem kStudioCommands[14] = {
         case 2: _tab = 2; [_ui pushToast:"Switched to UTF-8 & 100k VirtualList" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 3: _tab = 3; [_ui pushToast:"Switched to SIMD, SlabPool & MPSC" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 4: _tab = 4; [_ui pushToast:"Switched to Audio Synth & Scope" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
-        case 5:
+        case 5: _tab = 5; [_ui pushToast:"Switched to IDE & v3 (Beyond GPUI)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
+        case 6:
             _dark = !_dark;
             [_ui pushToast:(_dark ? "Dark Theme Active" : "Light Theme Active") accentHex:kAccentPalette[_accentIdx] duration:2.0f];
             break;
-        case 6:
+        case 7:
             _perfHudOpen = !_perfHudOpen;
             [_ui pushToast:(_perfHudOpen ? "PerfHUD Overlay Enabled" : "PerfHUD Hidden") accentHex:0x10B981 duration:2.0f];
             break;
-        case 7:
+        case 8:
             _ui.highContrast = !_ui.highContrast;
             [_ui pushToast:(_ui.highContrast ? "High Contrast Enabled" : "High Contrast Off") accentHex:0x8B5CF6 duration:2.0f];
             break;
-        case 8:
+        case 9:
             _ui.reducedMotion = !_ui.reducedMotion;
             [_ui pushToast:(_ui.reducedMotion ? "Reduced Motion Enabled" : "Full 120Hz Springs") accentHex:0x0284C7 duration:2.0f];
             break;
-        case 9:
+        case 10:
             _delayWet = (_delayWet > 0.05f) ? 0.0f : 0.38f;
             [self applyDelayParams];
             [_ui pushToast:(_delayWet > 0.05f ? "Stereo Ping-Pong Delay ON" : "Stereo Delay Bypassed") accentHex:0xF59E0B duration:2.0f];
             break;
-        case 10:
+        case 11:
             [self playMaj9ChordWithOfflinePrime:NO];
             [_ui pushToast:"Playing MIDI Maj9 Chord (SVF)" accentHex:0x10B981 duration:2.0f];
             break;
-        case 11:
+        case 12:
             _tab = 3;
             [self runV2BenchmarkSuite];
             [_ui pushToast:"NEON SIMD + ParallelFor Bench Done" accentHex:0x0284C7 duration:2.2f];
             break;
-        case 12:
+        case 13:
             _drawerOpen = YES;
             break;
-        case 13:
+        case 14:
             _modalOpen = YES;
             break;
         default:
             break;
     }
+    studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
 }
 
 - (void)initState {
@@ -579,6 +667,25 @@ static const MfCommandItem kStudioCommands[14] = {
     memcpy(_kitSpark, ks, sizeof(ks));
     float kb[5] = { 62, 84, 55, 92, 78 };
     memcpy(_kitBars, kb, sizeof(kb));
+
+    /* v3.0 Reactive Signal Store, Chord Keymap & IDE Tab State */
+    studio_reactive_init(&_reactive, _dark ? true : false, _tab, _accentIdx);
+    studio_keymap_setup(&_keymap);
+
+    _codeBuf = mf_textbuf_create(MF_TEXTBUF_DEFAULT_CAPACITY);
+    memset(&_codeScroll, 0, sizeof(_codeScroll));
+    mf_scroll_view_init(&_codeScroll, 540.0f, 520.0f, 540.0f, 640.0f);
+    _codeLangIdx = 0;
+    _codeFocused = NO;
+    _codeStress10k = NO;
+    _codeUndoDepth = 0;
+    [self loadCodeLangIndex:0];
+
+    _ideSplitRatio = 0.565f;
+    _flexDir = 0;      /* Row */
+    _flexJustify = 2;  /* Evenly */
+    _flexWrap = 1;     /* Wrap */
+    _flexSolveUs = 1.4f;
 }
 
 - (void)cleanupResources {
@@ -588,6 +695,7 @@ static const MfCommandItem kStudioCommands[14] = {
     if (_eventRing) { mf_event_ring_destroy(_eventRing);  _eventRing = NULL; }
     if (_mpscQueue) { mf_mpsc_destroy(_mpscQueue);        _mpscQueue = NULL; }
     if (_jobPool)   { mf_jobpool_destroy(_jobPool);       _jobPool   = NULL; }
+    if (_codeBuf)   { mf_textbuf_destroy(_codeBuf);       _codeBuf   = NULL; }
 }
 
 /* =========================================================================
@@ -2044,6 +2152,390 @@ static const MfCommandItem kStudioCommands[14] = {
 }
 
 /* =========================================================================
+ * Tab 5: IDE & v3 ("Beyond GPUI") — 120Hz CodeEditor, 2-Pass Flexbox,
+ * Dual-Kawase Backdrop Blur, Single-Draw Glyph Atlas & Reactive Signals
+ * ========================================================================= */
+- (BOOL)drawIdeV3Tab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt {
+    BOOL anim = _force120Hz || !_ui.reducedMotion;
+    if (!_ui.reducedMotion) _shaderPhase += dt * 1.05f;
+
+    MfSplitPaneResult sp = [_ui splitDivider:"studio_v3_ide_split"
+                                       outer:area
+                                       ratio:&_ideSplitRatio
+                                        minA:440.0f
+                                        minB:350.0f
+                                   thickness:12.0f
+                                  horizontal:YES];
+
+    /* =====================================================================
+     * Left/Primary Pane: 120Hz GPU Code Editor (MfTextBuffer + Squiggles)
+     * ===================================================================== */
+    [_ui card:mf_r4(sp.pane_a) title:"120Hz GPU Code Editor (MfTextBuffer · Glyph Atlas · Squiggles)" elevation:9.0f];
+    MfRect edArea = mf_rect_pad(sp.pane_a, (MfEdgeInsets){ 40.0f, 14.0f, 12.0f, 14.0f });
+
+    /* Top Language Selector + 10k Stress + Undo Toolbar */
+    MfRect tbRow = mf_rect_split_top(&edArea, 28.0f, 7.0f);
+    MfRect stressBtn = mf_rect_split_right(&tbRow, 94.0f, 6.0f);
+    MfRect undoBtn   = mf_rect_split_right(&tbRow, 68.0f, 6.0f);
+
+    int prevLang = _codeLangIdx;
+    if ([_ui segmentedControl:"ide_lang_seg" rect:mf_r4(tbRow) labels:kCodeLangLabels count:4 selected:&_codeLangIdx]) {
+        if (_codeLangIdx != prevLang || _codeStress10k) {
+            [self loadCodeLangIndex:_codeLangIdx];
+        }
+    }
+    if ([_ui button:"↶ Undo" rect:mf_r4(undoBtn) variant:MF_BTN_SECONDARY]) {
+        if (_codeBuf && mf_textbuf_undo(_codeBuf)) {
+            if (_codeUndoDepth > 0) _codeUndoDepth--;
+            [_ui pushToast:"Code Editor Undo applied" accentHex:kAccentPalette[_accentIdx] duration:1.6f];
+        }
+    }
+    if ([_ui button:(_codeStress10k ? "10k Active" : "10k Lines")
+               rect:mf_r4(stressBtn)
+            variant:(_codeStress10k ? MF_BTN_PRIMARY : MF_BTN_PILL)]) {
+        if (_codeStress10k) {
+            [self loadCodeLangIndex:0];
+            [_ui pushToast:"Restored Zig sample snippet" accentHex:kAccentPalette[_accentIdx] duration:1.6f];
+        } else {
+            [self loadCode10kStress];
+        }
+    }
+    [_ui setTooltip:"Populate 10,000 lines of Zig for 120Hz O(1) stress test (⌘K ⌘L)" forRect:mf_r4(stressBtn)];
+
+    /* Diagnostic Summary Strip */
+    MfRect diagStrip = mf_rect_split_top(&edArea, 18.0f, 6.0f);
+    MfDiagnostic diags[16];
+    uint32_t dCount = _codeBuf ? mf_textbuf_get_diagnostics(_codeBuf, diags, 16) : 0u;
+    uint32_t errN = 0, warnN = 0, infoN = 0;
+    for (uint32_t i = 0; i < dCount; i++) {
+        if (diags[i].severity == MF_DIAG_ERROR) errN++;
+        else if (diags[i].severity == MF_DIAG_WARNING) warnN++;
+        else infoN++;
+    }
+    float dx = diagStrip.x;
+    float dMidY = diagStrip.y + diagStrip.h * 0.5f;
+    const simd_float4 dotCols[3] = {
+        _ui.theme.danger,
+        _ui.theme.warning,
+        _dark ? mf_rgba(0x38BDF8, 1.0f) : mf_rgba(0x0284C7, 1.0f)
+    };
+    char dLbl[3][24];
+    snprintf(dLbl[0], sizeof(dLbl[0]), "%u Err",  errN);
+    snprintf(dLbl[1], sizeof(dLbl[1]), "%u Warn", warnN);
+    snprintf(dLbl[2], sizeof(dLbl[2]), "%u Info", infoN);
+    for (int i = 0; i < 3; i++) {
+        [ctx drawRoundedRect:simd_make_float4(dx, dMidY - 3.5f, 7.0f, 7.0f)
+                        fill:dotCols[i] border:simd_make_float4(0) radius:3.5f borderWidth:0.0f
+                        clip:mf_no_clip() overlay:NO];
+        [ctx drawText:dLbl[i] x:(dx + 11.0f) y:dMidY align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_primary alpha:1.0f
+                 clip:mf_no_clip() overlay:NO];
+        dx += 58.0f;
+    }
+    [ctx drawTextClipped:"Wavy GPU Squiggles · Bracket Match · UTF-8 Gap Buffer"
+                       x:(dx + 4.0f) y:dMidY maxWidth:fmaxf(40.0f, diagStrip.x + diagStrip.w - (dx + 4.0f))
+                    font:MF_FONT_MONO size:9.5f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+
+    /* Reserve Bottom Status Footer before rendering CodeEditor */
+    MfRect footR = mf_rect_split_bottom(&edArea, 26.0f, 6.0f);
+
+    MfCodeEditorResult edRes = [_ui codeEditor:"studio_v3_code_editor"
+                                          rect:mf_r4(edArea)
+                                        buffer:_codeBuf
+                                          lang:[self currentCodeLang]
+                                        scroll:&_codeScroll
+                                       focused:&_codeFocused];
+    if (edRes.changed) {
+        _codeUndoDepth++;
+        anim = YES;
+    }
+
+    /* Clean Editor Status Footer (Ln/Col, Total Lines, Undo Depth, Language) */
+    [ctx drawRoundedRect:mf_r4(footR) fill:_ui.theme.pill border:_ui.theme.border
+                  radius:6.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    MfTextBufferState bState = _codeBuf ? mf_textbuf_state(_codeBuf) : (MfTextBufferState){0};
+    uint32_t undoDepthDisp = bState.can_undo ? (_codeUndoDepth > 0 ? _codeUndoDepth : 1u) : 0u;
+    char footLeft[96], footRight[96];
+    snprintf(footLeft, sizeof(footLeft), "Ln %u, Col %u  ·  %u Lines  ·  %s%s",
+             edRes.cursor_line + 1u, edRes.cursor_col + 1u, edRes.line_count,
+             kCodeLangLabels[_codeLangIdx], _codeStress10k ? " (10k)" : "");
+    snprintf(footRight, sizeof(footRight), "Undo: %u (%s/%s)  ·  %.1f KB",
+             undoDepthDisp,
+             bState.can_undo ? "U" : "-",
+             bState.can_redo ? "R" : "-",
+             (float)bState.byte_len / 1024.0f);
+    float fMidY = footR.y + footR.h * 0.5f;
+    [ctx drawText:footLeft x:(footR.x + 10.0f) y:fMidY align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_primary alpha:1.0f
+             clip:mf_r4(footR) overlay:NO];
+    [ctx drawText:footRight x:(footR.x + footR.w - 10.0f) y:fMidY align:MF_ALIGN_RIGHT
+             font:MF_FONT_MONO size:9.5f bold:NO color:_ui.theme.accent alpha:1.0f
+             clip:mf_r4(footR) overlay:NO];
+
+    /* =====================================================================
+     * Right/Secondary Split Pane: Top = 2-Pass Flexbox | Bottom = Blur & Atlas
+     * ===================================================================== */
+    MfRect rightCol = sp.pane_b;
+    MfRect flexCard = mf_rect_split_top(&rightCol, 368.0f, 14.0f);
+    MfRect blurCard = rightCol;
+
+    /* --- Top Right Card: Live 2-Pass Flexbox Playground (MfFlexTree) --- */
+    [_ui card:mf_r4(flexCard) title:"Live 2-Pass Flexbox Playground (MfFlexTree)" elevation:9.0f];
+    MfRect fc = mf_rect_pad(flexCard, (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
+
+    /* Row 1: Direction (Row/Col) + Wrap (NoWrap/Wrap) */
+    MfRect fRow1 = mf_rect_split_top(&fc, 26.0f, 6.0f);
+    float halfW[2] = { 1.0f, 1.0f };
+    MfRect fRow1Cols[2];
+    mf_layout_hstack(fRow1, halfW, 2, 8.0f, fRow1Cols);
+    const char *dirLabels[2]  = { "Row", "Column" };
+    const char *wrapLabels[2] = { "NoWrap", "Wrap" };
+    [_ui segmentedControl:"ide_flex_dir"  rect:mf_r4(fRow1Cols[0]) labels:dirLabels  count:2 selected:&_flexDir];
+    [_ui segmentedControl:"ide_flex_wrap" rect:mf_r4(fRow1Cols[1]) labels:wrapLabels count:2 selected:&_flexWrap];
+
+    /* Row 2: Justify (Start / Between / Evenly) */
+    MfRect fRow2 = mf_rect_split_top(&fc, 26.0f, 8.0f);
+    const char *justLabels[3] = { "Start", "Between", "Evenly" };
+    [_ui segmentedControl:"ide_flex_just" rect:mf_r4(fRow2) labels:justLabels count:3 selected:&_flexJustify];
+
+    /* Reserve Footer Telemetry Row */
+    MfRect fFoot = mf_rect_split_bottom(&fc, 20.0f, 6.0f);
+
+    /* Flexbox Playground Canvas */
+    [ctx drawRoundedRect:mf_r4(fc) fill:_ui.theme.pill border:_ui.theme.border
+                  radius:9.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+
+    static const char *kFlexNames[5]  = { "Nav", "Editor", "Flex", "Blur", "Atlas" };
+    static const uint32_t kFlexHex[5] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B, 0xEC4899 };
+    static const float kRowWrapW[5]   = { 108.0f, 124.0f, 102.0f, 120.0f, 114.0f };
+    static const float kRowFlatW[5]   = {  60.0f,  68.0f,  58.0f,  62.0f,  60.0f };
+    static const float kColWrapH[5]   = {  52.0f,  58.0f,  50.0f,  56.0f,  52.0f };
+    static const float kColFlatH[5]   = {  30.0f,  34.0f,  30.0f,  32.0f,  30.0f };
+
+    MfFlexStyle rootSt = mf_flex_style_default();
+    rootSt.direction = (_flexDir == 0) ? MF_FLEX_ROW : MF_FLEX_COLUMN;
+    rootSt.wrap = (_flexWrap != 0) ? MF_FLEX_WRAP : MF_FLEX_NO_WRAP;
+    if (_flexJustify == 0)      rootSt.justify_content = MF_FLEX_JUSTIFY_START;
+    else if (_flexJustify == 1) rootSt.justify_content = MF_FLEX_JUSTIFY_SPACE_BETWEEN;
+    else                        rootSt.justify_content = MF_FLEX_JUSTIFY_SPACE_EVENLY;
+    rootSt.align_items = MF_FLEX_ALIGN_CENTER;
+    rootSt.padding[0] = 10.0f; rootSt.padding[1] = 10.0f;
+    rootSt.padding[2] = 10.0f; rootSt.padding[3] = 10.0f;
+    rootSt.row_gap = 8.0f;
+    rootSt.col_gap = 8.0f;
+
+    double tFlex0 = studio_now_sec();
+    [_ui flexReset];
+    uint32_t flexRoot = [_ui flexAddNode:&rootSt parent:MF_FLEX_INVALID];
+    uint32_t flexNodes[5];
+    for (int i = 0; i < 5; i++) {
+        MfFlexStyle cst = mf_flex_style_default();
+        if (_flexDir == 0) {
+            cst.width = _flexWrap ? kRowWrapW[i] : kRowFlatW[i];
+            cst.height = _flexWrap ? 76.0f : 112.0f;
+            cst.flex_shrink = _flexWrap ? 0.0f : 1.0f;
+        } else {
+            cst.width = _flexWrap ? 174.0f : 260.0f;
+            cst.height = _flexWrap ? kColWrapH[i] : kColFlatH[i];
+            cst.flex_shrink = _flexWrap ? 0.0f : 1.0f;
+        }
+        flexNodes[i] = [_ui flexAddNode:&cst parent:flexRoot];
+    }
+    [_ui flexSolveRoot:flexRoot origin:simd_make_float2(fc.x, fc.y) width:fc.w height:fc.h];
+    double tFlex1 = studio_now_sec();
+    float curUs = (float)((tFlex1 - tFlex0) * 1e6);
+    _flexSolveUs = _flexSolveUs * 0.85f + curUs * 0.15f;
+
+    /* Draw Solved Oklab Flex Cards with Exact Computed Rects */
+    for (int i = 0; i < 5; i++) {
+        simd_float4 nr = [_ui flexRectForNode:flexNodes[i]];
+        simd_float4 baseCol = mf_rgba(kFlexHex[i], 1.0f);
+        simd_float4 cardFill = mf_ui_color_mix(_ui.theme.surface, baseCol, _dark ? 0.28f : 0.18f);
+        simd_float4 cardBord = mf_ui_color_mix(baseCol, _ui.theme.text_primary, _dark ? 0.15f : 0.05f);
+        [ctx drawRoundedRect:nr fill:cardFill border:cardBord radius:8.0f borderWidth:1.25f
+                        clip:mf_r4(fc) overlay:NO];
+
+        float cx = nr.x + nr.z * 0.5f;
+        float cy = nr.y + nr.w * 0.5f;
+        char dimBuf[32], posBuf[32];
+        snprintf(dimBuf, sizeof(dimBuf), "%.0f×%.0f", nr.z, nr.w);
+        snprintf(posBuf, sizeof(posBuf), "@(%.0f,%.0f)", nr.x - fc.x, nr.y - fc.y);
+
+        if (nr.w >= 54.0f) {
+            [ctx drawText:kFlexNames[i] x:cx y:(cy - 15.0f) align:MF_ALIGN_CENTER
+                     font:MF_FONT_SANS size:11.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
+                     clip:nr overlay:NO];
+            [ctx drawText:dimBuf x:cx y:(cy + 1.0f) align:MF_ALIGN_CENTER
+                     font:MF_FONT_MONO size:9.5f bold:YES color:baseCol alpha:1.0f
+                     clip:nr overlay:NO];
+            [ctx drawText:posBuf x:cx y:(cy + 15.0f) align:MF_ALIGN_CENTER
+                     font:MF_FONT_MONO size:8.5f bold:NO color:_ui.theme.text_muted alpha:0.95f
+                     clip:nr overlay:NO];
+        } else {
+            char inlineLbl[48];
+            snprintf(inlineLbl, sizeof(inlineLbl), "%s · %s %s", kFlexNames[i], dimBuf, posBuf);
+            [ctx drawText:inlineLbl x:cx y:cy align:MF_ALIGN_CENTER
+                     font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_primary alpha:1.0f
+                     clip:nr overlay:NO];
+        }
+    }
+
+    char flexMeta[96];
+    snprintf(flexMeta, sizeof(flexMeta), "Nodes: %u · Solve: %.1f µs · 2-Pass Zero-Alloc",
+             mf_flex_node_count(_ui.flexTree), _flexSolveUs);
+    [ctx drawTextClipped:flexMeta x:fFoot.x y:(fFoot.y + 10.0f) maxWidth:(fFoot.w - 96.0f)
+                    font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    char sigGenShort[32];
+    snprintf(sigGenShort, sizeof(sigGenShort), "SigGen #%llu",
+             (unsigned long long)mf_signal_dirty_generation(&_reactive.store));
+    [ctx drawText:sigGenShort x:(fFoot.x + fFoot.w) y:(fFoot.y + 10.0f) align:MF_ALIGN_RIGHT
+             font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f
+             clip:mf_no_clip() overlay:NO];
+
+    /* --- Bottom Right Card: Dual-Kawase GPU Backdrop Blur & Glyph Atlas --- */
+    [_ui card:mf_r4(blurCard) title:"Dual-Kawase Backdrop Blur & Glyph Atlas" elevation:9.0f];
+    MfRect bc = mf_rect_pad(blurCard, (MfEdgeInsets){ 38.0f, 14.0f, 12.0f, 14.0f });
+
+    /* Animated Aurora + Blueprint CAD Grid Backdrop Stage */
+    MfRect stageR = mf_rect_split_top(&bc, 162.0f, 10.0f);
+    MfRectStyle auroraSt = {
+        .fill = _ui.theme.accent,
+        .secondary = mf_rgba(0xEC4899, 1.0f),
+        .border = mf_rgba(0xFFFFFF, 0.20f),
+        .radius = 10.0f,
+        .border_width = 1.0f,
+        .softness = 0.9f,
+        .mode = MF_SDF_AURORA,
+        .extra = simd_make_float4(_shaderPhase, 0.0f, 0.0f, 0.0f)
+    };
+    [ctx drawRect:mf_r4(stageR) style:auroraSt clip:mf_no_clip() overlay:NO];
+
+    MfRectStyle gridSt = {
+        .fill = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .secondary = mf_rgba(0xF8FAFC, 0.44f),
+        .border = simd_make_float4(0),
+        .radius = 10.0f,
+        .border_width = 0.0f,
+        .softness = 0.9f,
+        .mode = MF_SDF_BLUEPRINT_GRID,
+        .extra = simd_make_float4(16.0f, _shaderPhase * 10.0f, _shaderPhase * 5.0f, 1.0f)
+    };
+    [ctx drawRect:mf_r4(stageR) style:gridSt clip:mf_no_clip() overlay:NO];
+
+    /* Vibrant geometric rings in base layer passing behind the glass edges for unmistakable refraction */
+    [ctx pushRoundedClipRect:mf_r4(stageR) radius:10.0f];
+    MfRectStyle ringL = {
+        .fill = mf_rgba(0x38BDF8, 0.95f),
+        .secondary = mf_rgba(0x10B981, 0.95f),
+        .border = simd_make_float4(0),
+        .radius = 0.0f, .border_width = 0.0f, .softness = 0.9f,
+        .mode = MF_SDF_SPECTRUM_RING,
+        .extra = simd_make_float4(0.95f, _shaderPhase * 1.4f, 3.2f, 6.0f)
+    };
+    [ctx drawRect:simd_make_float4(stageR.x - 16.0f, stageR.y + 16.0f, 132.0f, 132.0f)
+            style:ringL clip:mf_r4(stageR) overlay:NO];
+    MfRectStyle ringR = ringL;
+    ringR.fill = mf_rgba(0xF59E0B, 0.95f);
+    ringR.secondary = mf_rgba(0xEC4899, 0.95f);
+    ringR.extra = simd_make_float4(0.95f, -_shaderPhase * 1.2f, 3.2f, 8.0f);
+    [ctx drawRect:simd_make_float4(stageR.x + stageR.w - 116.0f, stageR.y + 16.0f, 132.0f, 132.0f)
+            style:ringR clip:mf_r4(stageR) overlay:NO];
+
+    [ctx drawText:"RAW AURORA + BLUEPRINT CAD GRID" x:(stageR.x + 12.0f) y:(stageR.y + 14.0f)
+            align:MF_ALIGN_LEFT font:MF_FONT_MONO size:8.8f bold:YES
+            color:mf_rgba(0xFFFFFF, 0.85f) alpha:1.0f clip:mf_r4(stageR) overlay:NO];
+    [ctx popRoundedClipRect];
+
+    /* Floating Real-Time Dual-Kawase Frosted Glass Badge on top */
+    MfRect glassR = mf_rect_center(stageR, fminf(284.0f, stageR.w - 32.0f), 82.0f);
+    BOOL globalOvOpen = (_drawerOpen || _modalOpen || _paletteOpen);
+    BOOL glassOv = !globalOvOpen;
+    if (glassOv) {
+        MfRectStyle gSh = {
+            .fill = simd_make_float4(0.01f, 0.02f, 0.08f, _dark ? 0.48f : 0.22f),
+            .secondary = simd_make_float4(0), .border = simd_make_float4(0),
+            .radius = 14.0f, .border_width = 0.0f, .softness = 1.0f,
+            .mode = MF_MAT_SHADOW, .extra = simd_make_float4(14.0f, 0, 0, 0)
+        };
+        [ctx drawRect:simd_make_float4(glassR.x, glassR.y + 4.0f, glassR.w, glassR.h)
+                style:gSh clip:mf_no_clip() overlay:YES];
+
+        simd_float4 glassTint = _dark ? mf_rgba(0x0B1324, 0.44f) : mf_rgba(0xFFFFFF, 0.54f);
+        [ctx drawBackdropBlurRect:mf_r4(glassR) radius:14.0f tint:glassTint blurStrength:2.2f];
+        [ctx drawRoundedRect:mf_r4(glassR) fill:simd_make_float4(0)
+                      border:mf_rgba(0xFFFFFF, _dark ? 0.34f : 0.65f)
+                      radius:14.0f borderWidth:1.0f clip:mf_no_clip() overlay:YES];
+    } else {
+        MfRectStyle fallbackGlass = {
+            .fill = _dark ? mf_rgba(0x0B1324, 0.62f) : mf_rgba(0xFFFFFF, 0.72f),
+            .secondary = _ui.theme.accent,
+            .border = mf_rgba(0xFFFFFF, 0.40f),
+            .radius = 14.0f, .border_width = 1.0f, .softness = 0.9f,
+            .mode = MF_MAT_GLASS, .extra = simd_make_float4(0)
+        };
+        [ctx drawRect:mf_r4(glassR) style:fallbackGlass clip:mf_no_clip() overlay:NO];
+    }
+
+    float gcx = glassR.x + glassR.w * 0.5f;
+    float gcy = glassR.y + glassR.h * 0.5f;
+    simd_float4 glassTitleCol = _dark ? mf_rgba(0xF8FAFC, 1.0f) : mf_rgba(0x0F172A, 1.0f);
+    simd_float4 glassSubCol   = _dark ? mf_rgba(0xCBD5E1, 0.95f) : mf_rgba(0x334155, 0.95f);
+    simd_float4 glassAccCol   = _dark ? mf_rgba(0x38BDF8, 1.0f) : mf_rgba(0x0369A1, 1.0f);
+    [ctx drawText:"Real-Time Dual-Kawase Frosted Glass" x:gcx y:(gcy - 18.0f) align:MF_ALIGN_CENTER
+             font:MF_FONT_ROUNDED size:12.5f bold:YES color:glassTitleCol alpha:1.0f
+             clip:mf_r4(glassR) overlay:glassOv];
+    [ctx drawText:"4-Pass Half/Quarter-Res Metal Blur · <0.15ms" x:gcx y:(gcy + 2.0f) align:MF_ALIGN_CENTER
+             font:MF_FONT_MONO size:9.5f bold:NO color:glassSubCol alpha:1.0f
+             clip:mf_r4(glassR) overlay:glassOv];
+    [ctx drawText:"drawBackdropBlurRect: · Live Scene Refraction" x:gcx y:(gcy + 20.0f) align:MF_ALIGN_CENTER
+             font:MF_FONT_MONO size:9.2f bold:YES color:glassAccCol alpha:1.0f
+             clip:mf_r4(glassR) overlay:glassOv];
+
+    /* Live MFMetalStats Glyph Atlas 4-Pill Telemetry Row */
+    MFMetalStats msStats = ctx.stats;
+    MfRect atlasRow = mf_rect_split_top(&bc, 48.0f, 8.0f);
+    float fourW[4] = { 1, 1, 1, 1 };
+    MfRect ap[4];
+    mf_layout_hstack(atlasRow, fourW, 4, 8.0f, ap);
+    char av0[24], av1[24], av2[24], av3[24];
+    snprintf(av0, sizeof(av0), "%u",     msStats.atlasGlyphCount);
+    snprintf(av1, sizeof(av1), "%.1f%%", msStats.atlasOccupancy * 100.0f);
+    snprintf(av2, sizeof(av2), "%u",     msStats.atlasDrawCalls);
+    snprintf(av3, sizeof(av3), "%u",     msStats.drawCalls);
+    const char *aHdr[4] = { "ATLAS GLYPHS", "OCCUPANCY", "ATLAS DRAWS", "TOTAL DRAWS" };
+    const char *aVal[4] = { av0, av1, av2, av3 };
+    for (int i = 0; i < 4; i++) {
+        [ctx drawRoundedRect:mf_r4(ap[i]) fill:_ui.theme.pill border:_ui.theme.border
+                      radius:7.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:aHdr[i] x:(ap[i].x + ap[i].w * 0.5f) y:(ap[i].y + 13.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:8.2f bold:YES color:_ui.theme.text_muted alpha:1.0f
+                 clip:mf_no_clip() overlay:NO];
+        [ctx drawText:aVal[i] x:(ap[i].x + ap[i].w * 0.5f) y:(ap[i].y + 32.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:12.0f bold:YES
+                color:(i < 2 ? _ui.theme.accent : _ui.theme.success) alpha:1.0f
+                 clip:mf_no_clip() overlay:NO];
+    }
+
+    /* Reactive MfSignalStore & Chord Keymap Status Strip */
+    [ctx drawRoundedRect:mf_r4(bc) fill:_ui.theme.pill border:_ui.theme.border
+                  radius:8.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    uint64_t derivedHash = mf_signal_get_u64(&_reactive.store, _reactive.sig_derived_hash, 0);
+    char sigLine[120], chordLine[120];
+    snprintf(sigLine, sizeof(sigLine), "MfSignalStore · Gen #%llu · Obs %llu · GPU %.2fms · 0x%04llX",
+             (unsigned long long)mf_signal_dirty_generation(&_reactive.store),
+             (unsigned long long)_reactive.observer_hits,
+             msStats.lastGpuMs,
+             (unsigned long long)(derivedHash & 0xFFFFu));
+    snprintf(chordLine, sizeof(chordLine), "Chords: ⌘K ⌘T Theme · ⌘K ⌘H HUD · ⌘K ⌘E IDE · ⌘K ⌘P Palette");
+    [ctx drawTextClipped:sigLine x:(bc.x + 10.0f) y:(bc.y + 16.0f) maxWidth:(bc.w - 20.0f)
+                    font:MF_FONT_MONO size:9.3f bold:YES color:_ui.theme.accent alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:chordLine x:(bc.x + 10.0f) y:(bc.y + 36.0f) maxWidth:(bc.w - 20.0f)
+                    font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+
+    return anim;
+}
+
+/* =========================================================================
  * Main 120Hz Render Frame (with MfFrameProfiler + Named Spans + v2 Overlays)
  * ========================================================================= */
 - (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
@@ -2055,6 +2547,20 @@ static const MfCommandItem kStudioCommands[14] = {
     _ui.soundEnabled = _soundEnabled;
 
     [_ui beginFrameWithDt:dt];
+
+    /* v3.0 Context-Scoped Chord Keymap Dispatch (⌘K ⌘T / ⌘K ⌘H / ⌘K ⌘E / ⌘K ⌘P / ⌘1..6) */
+    if (!_paletteOpen) {
+        const char *kmCtx = (_tab == 5 && _codeFocused) ? "editor" : "global";
+        uint32_t kmAct = STUDIO_ACT_NONE;
+        MfKeymapMatch kmRes = [_ui dispatchKeymap:&_keymap context:kmCtx outAction:&kmAct];
+        if (kmRes == MF_KEYMAP_MATCHED) {
+            [self handleKeymapAction:kmAct];
+        }
+    }
+
+    /* Sync global MfSignalStore (theme/tab/accent -> derived hash + observer flush) */
+    studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+    _ui.theme = _dark ? mf_theme_dark(kAccentPalette[_accentIdx]) : mf_theme_light(kAccentPalette[_accentIdx]);
 
     float w = ctx.viewportWidth;
     float h = ctx.viewportHeight;
@@ -2069,14 +2575,14 @@ static const MfCommandItem kStudioCommands[14] = {
     [ctx drawText:"MetalForge Studio" x:108.0f y:27.0f align:MF_ALIGN_LEFT
              font:MF_FONT_ROUNDED size:16.0f bold:YES color:_ui.theme.text_primary alpha:1.0f
              clip:mf_no_clip() overlay:NO];
-    [_ui badge:"v2.0 · Zig+Metal" x:260.0f y:17.0f colorHex:kAccentPalette[_accentIdx]];
+    [_ui badge:"v3.0 · Beyond GPUI" x:260.0f y:17.0f colorHex:kAccentPalette[_accentIdx]];
 
-    /* Top-Bar ⌘K Spotlight Command Palette Pill */
-    simd_float4 cmdBtnR = simd_make_float4(386.0f, 13.0f, 128.0f, 28.0f);
-    if ([_ui button:"⌘K Commands" rect:cmdBtnR variant:(_paletteOpen ? MF_BTN_PRIMARY : MF_BTN_PILL)]) {
+    /* Top-Bar ⌘K ⌘P Spotlight Command Palette Pill */
+    simd_float4 cmdBtnR = simd_make_float4(398.0f, 13.0f, 138.0f, 28.0f);
+    if ([_ui button:"⌘K ⌘P Palette" rect:cmdBtnR variant:(_paletteOpen ? MF_BTN_PRIMARY : MF_BTN_PILL)]) {
         _paletteOpen = !_paletteOpen;
     }
-    [_ui setTooltip:"Open Spotlight Command Palette (⌘K)" forRect:cmdBtnR];
+    [_ui setTooltip:"Open Spotlight Command Palette (⌘K ⌘P)" forRect:cmdBtnR];
 
     /* Top-right controls */
     float rx = w - 14.0f;
@@ -2137,48 +2643,52 @@ static const MfCommandItem kStudioCommands[14] = {
     [ctx drawText:"STUDIO MODULES" x:16.0f y:76.0f align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:10.0f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
 
-    const char *navLabels[5] = {
+    const char *navLabels[6] = {
         "1 · Motion & Physics",
         "2 · GPU & Shaders",
         "3 · UTF-8 & Virtual",
         "4 · SIMD & Memory",
-        "5 · Audio & UI Kit"
+        "5 · Audio & UI Kit",
+        "6 · IDE & v3"
     };
-    const char *navSubs[5] = {
+    const char *navSubs[6] = {
         "Springs · Splines · Particles",
         "13 SDF · Aurora · MetalStats",
         "BiDi · SplitPane · 100k List",
         "NEON · Slab · Intern · MPSC",
-        "Scope · Synth · Delay · A11y"
+        "Scope · Synth · Delay · A11y",
+        "Editor · Flex · Blur · Chords"
     };
-    for (int i = 0; i < 5; i++) {
-        float ny = 94.0f + (float)i * 60.0f;
-        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 34.0f);
+    for (int i = 0; i < 6; i++) {
+        float ny = 90.0f + (float)i * 54.0f;
+        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 32.0f);
         if ([_ui button:navLabels[i] rect:nr variant:(i == _tab ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
             _tab = i;
         }
-        [ctx drawText:navSubs[i] x:20.0f y:(ny + 45.0f) align:MF_ALIGN_LEFT
-                 font:MF_FONT_MONO size:9.2f bold:NO color:_ui.theme.text_muted alpha:0.9f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:navSubs[i] x:20.0f y:(ny + 41.0f) align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:9.1f bold:NO color:_ui.theme.text_muted alpha:0.9f clip:mf_no_clip() overlay:NO];
     }
 
-    /* Sidebar Bottom Live Engine Telemetry Card */
+    /* Sidebar Bottom Live Engine Telemetry Card (v3.0 Atlas + Reactive Signals + Chords) */
     MFMetalStats mStats = ctx.stats;
-    uint64_t tLookups = mStats.textCacheHits + mStats.textCacheMisses;
-    float tHitPct = (tLookups > 0) ? (100.0f * (float)mStats.textCacheHits / (float)tLookups) : 100.0f;
 
-    simd_float4 telR = simd_make_float4(12.0f, h - 156.0f, sideW - 24.0f, 142.0f);
+    simd_float4 telR = simd_make_float4(12.0f, h - 178.0f, sideW - 24.0f, 164.0f);
     [ctx drawRoundedRect:telR fill:_ui.theme.pill border:_ui.theme.border radius:10.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ENGINE TELEMETRY v2.0" x:(telR.x + 12.0f) y:(telR.y + 18.0f) align:MF_ALIGN_LEFT
+    [ctx drawText:"ENGINE TELEMETRY v3.0" x:(telR.x + 12.0f) y:(telR.y + 18.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
-    char t1[48], t2[48], t3[48], t4[48];
+    char t1[48], t2[48], t3[48], t4[48], t5[48];
     snprintf(t1, sizeof(t1), "View: %.0f×%.0f @%.0fx", w, h, ctx.backingScale);
     snprintf(t2, sizeof(t2), "GPU: %.2fms · Draws: %u", mStats.lastGpuMs, mStats.drawCalls);
-    snprintf(t3, sizeof(t3), "Cache: %.0f%% · A11y: %u", tHitPct, _ui.a11yTree->count);
-    snprintf(t4, sizeof(t4), "⌘K Palette · ⇧⌘P HUD");
+    snprintf(t3, sizeof(t3), "Atlas: %u gl (%.1f%%)", mStats.atlasGlyphCount, mStats.atlasOccupancy * 100.0f);
+    snprintf(t4, sizeof(t4), "SigGen: #%llu · A11y: %u",
+             (unsigned long long)mf_signal_dirty_generation(&_reactive.store),
+             _ui.a11yTree->count);
+    snprintf(t5, sizeof(t5), "⌘K ⌘T Theme · ⌘K ⌘E IDE");
     [ctx drawText:t1 x:(telR.x + 12.0f) y:(telR.y + 42.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:NO];
     [ctx drawText:t2 x:(telR.x + 12.0f) y:(telR.y + 64.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
     [ctx drawText:t3 x:(telR.x + 12.0f) y:(telR.y + 86.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
-    [ctx drawText:t4 x:(telR.x + 12.0f) y:(telR.y + 118.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:0.95f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:t4 x:(telR.x + 12.0f) y:(telR.y + 108.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.0f bold:NO color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:t5 x:(telR.x + 12.0f) y:(telR.y + 140.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:9.1f bold:YES color:_ui.theme.accent alpha:0.95f clip:mf_no_clip() overlay:NO];
     mf_profiler_end_span(&_profiler, spChrome);
 
     /* 3. Active Tab Content Area */
@@ -2189,7 +2699,8 @@ static const MfCommandItem kStudioCommands[14] = {
     else if (_tab == 1) anim = [self drawGpuTab:ctx area:content dt:dt];
     else if (_tab == 2) anim = [self drawUtf8LayoutTab:ctx area:content];
     else if (_tab == 3) anim = [self drawMathMemTab:ctx area:content];
-    else                anim = [self drawAudioUiTab:ctx area:content];
+    else if (_tab == 4) anim = [self drawAudioUiTab:ctx area:content];
+    else                anim = [self drawIdeV3Tab:ctx area:content dt:dt];
     mf_profiler_end_span(&_profiler, spTab);
 
     /* 4. Global Overlays (Drawer, Modal, ⌘K Command Palette, Frosted PerfHUD) */
@@ -2219,7 +2730,7 @@ static const MfCommandItem kStudioCommands[14] = {
             _ui.hapticsEnabled = hap;
         }
         if ([_ui button:"Trigger Studio Toast" rect:simd_make_float4(dx + 20.0f, 290.0f, 250.0f, 32.0f) variant:MF_BTN_PRIMARY]) {
-            [_ui pushToast:"MetalForge Studio v2.0 120Hz Active" accentHex:0x10B981 duration:2.4f];
+            [_ui pushToast:"MetalForge Studio v3.0 120Hz Active" accentHex:0x10B981 duration:2.4f];
         }
         if ([_ui button:"Close Settings Drawer" rect:simd_make_float4(dx + 20.0f, 334.0f, 250.0f, 30.0f) variant:MF_BTN_SECONDARY]) {
             _drawerOpen = NO;
@@ -2229,23 +2740,23 @@ static const MfCommandItem kStudioCommands[14] = {
 
     /* Spring Modal Dialog */
     simd_float4 mr;
-    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(536.0f, 232.0f)
-                  title:"About MetalForge Studio v2.0" outRect:&mr]) {
+    if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(546.0f, 240.0f)
+                  title:"About MetalForge Studio v3.0" outRect:&mr]) {
         [ctx drawText:"Pure Zig 0.17 + Objective-C + Metal 120Hz Native Framework"
                     x:(mr.x + 20.0f) y:(mr.y + 64.0f) align:MF_ALIGN_LEFT font:MF_FONT_SANS size:12.5f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• ARM64 NEON SIMD · Guard-Canaried SlabPool · Lock-Free MPSC"
+        [ctx drawText:"• 120Hz GPU CodeEditor · 2048×2048 Glyph Atlas · Squiggles"
                     x:(mr.x + 20.0f) y:(mr.y + 92.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• 13 GPU SDF Modes (Aurora · Spectrum · Blueprint) · 100k List"
+        [ctx drawText:"• Real-Time Dual-Kawase Blur · 2-Pass Flexbox · Signals"
                     x:(mr.x + 20.0f) y:(mr.y + 114.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• ⌘K Spotlight Palette · PerfHUD · MIDI ADSR/SVF · Stereo Delay"
+        [ctx drawText:"• Chord Keymap (⌘K ⌘T/H/E/P) · NEON SIMD · MIDI Synth"
                     x:(mr.x + 20.0f) y:(mr.y + 136.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.5f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
         char gpuLine[96];
         snprintf(gpuLine, sizeof(gpuLine), "• Active GPU: %s", ctx.device.name ? [ctx.device.name UTF8String] : "Apple GPU");
-        [ctx drawTextClipped:gpuLine x:(mr.x + 20.0f) y:(mr.y + 160.0f) maxWidth:(mr.z - 40.0f)
+        [ctx drawTextClipped:gpuLine x:(mr.x + 20.0f) y:(mr.y + 162.0f) maxWidth:(mr.z - 40.0f)
                         font:MF_FONT_MONO size:10.5f bold:NO color:_ui.theme.accent alpha:1.0f overlay:YES];
         if ([_ui button:"Close Modal" rect:simd_make_float4(mr.x + mr.z - 124.0f, mr.y + mr.w - 46.0f, 104.0f, 30.0f)
                 variant:MF_BTN_PRIMARY]) {
@@ -2254,13 +2765,13 @@ static const MfCommandItem kStudioCommands[14] = {
         [_ui endModal];
     }
 
-    /* ⌘K Spotlight Command Palette */
+    /* ⌘K ⌘P Spotlight Command Palette */
     int execCmd = -1;
     if ([_ui beginCommandPalette:"studio_palette"
                             open:&_paletteOpen
                            state:&_paletteState
                            items:kStudioCommands
-                           count:14
+                           count:15
                 outExecutedIndex:&execCmd]) {
         [_ui endCommandPalette];
     }
@@ -2268,7 +2779,7 @@ static const MfCommandItem kStudioCommands[14] = {
         [self executeCommand:execCmd];
     }
 
-    /* Frosted Glass PerfHUD Overlay (positioned cleanly top-right, clear of centered ⌘K Palette) */
+    /* Frosted Glass PerfHUD Overlay (positioned cleanly top-right, clear of centered Palette) */
     if (_perfHudOpen) {
         BOOL prevOv = _ui.overlayMode;
         _ui.overlayMode = YES;
@@ -2276,6 +2787,9 @@ static const MfCommandItem kStudioCommands[14] = {
         [_ui perfHud:hudRect profiler:&_profiler stats:ctx.stats];
         _ui.overlayMode = prevOv;
     }
+
+    /* Pending Chord Keymap Indicator Pill (auto-hidden unless chord prefix is active) */
+    [_ui chordIndicator:&_keymap];
 
     mf_profiler_end_span(&_profiler, spOv);
     [_ui endFrame];
@@ -2306,34 +2820,19 @@ static const MfCommandItem kStudioCommands[14] = {
     BOOL shift = ((mods & NSEventModifierFlagShift) != 0);
     NSString *chars = [e.charactersIgnoringModifiers lowercaseString];
 
-    if (cmd && [chars isEqualToString:@"k"]) {
-        _paletteOpen = !_paletteOpen;
-        [self.gfx wake];
-        return;
-    }
-    if (cmd && shift && [chars isEqualToString:@"p"]) {
-        _perfHudOpen = !_perfHudOpen;
-        [self.gfx wake];
-        return;
-    }
-    if (cmd && !_paletteOpen) {
-        if ([chars isEqualToString:@"1"]) { _tab = 0; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"2"]) { _tab = 1; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"3"]) { _tab = 2; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"4"]) { _tab = 3; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"5"]) { _tab = 4; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"d"]) { _dark = !_dark; [self.gfx wake]; return; }
-        if ([chars isEqualToString:@"z"]) {
-            if (shift) {
-                if (studio_undo_step_forward(&_undoStack)) [_ui pushToast:"Redo (⇧⌘Z)" accentHex:0x10B981 duration:1.8f];
-            } else {
-                if (studio_undo_step_back(&_undoStack)) [_ui pushToast:"Undo (⌘Z)" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
-            }
-            [self.gfx wake];
-            return;
+    /* UndoStack shortcut when not editing in the v3 CodeEditor */
+    if (cmd && !_paletteOpen && !(_tab == 5 && _codeFocused) && [chars isEqualToString:@"z"]) {
+        if (shift) {
+            if (studio_undo_step_forward(&_undoStack)) [_ui pushToast:"Redo (⇧⌘Z)" accentHex:0x10B981 duration:1.8f];
+        } else {
+            if (studio_undo_step_back(&_undoStack)) [_ui pushToast:"Undo (⌘Z)" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
         }
+        [self.gfx wake];
+        return;
     }
+    /* Forward all keys (including ⌘K chords & editor editing keys) to MFUICtx */
     [_ui onKeyDown:e];
+    [self.gfx wake];
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {
@@ -2346,7 +2845,7 @@ static const MfCommandItem kStudioCommands[14] = {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = @"MetalForge Studio v2.0 — Native macOS Companion App";
+    self.window.title = @"MetalForge Studio v3.0 — Native macOS Companion App";
     self.window.minSize = NSMakeSize(1120, 720);
     [self.window center];
 
@@ -2393,7 +2892,7 @@ static const MfCommandItem kStudioCommands[14] = {
     _tab = 0; _dark = NO; _accentIdx = 0; _perfHudOpen = NO; _paletteOpen = NO;
     mf_particles_confetti(&_particles, 1005.0f, 610.0f, 56);
     mf_ripples_spawn(&_ripples, 1005.0f, 610.0f, 82.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
-    [_ui pushToast:"MetalForge Studio v2.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
+    [_ui pushToast:"MetalForge Studio v3.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
     for (int i = 0; i < 16; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:(double)i * 0.016];
     BOOL ok1 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"01_motion_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:0.35];
@@ -2457,10 +2956,21 @@ static const MfCommandItem kStudioCommands[14] = {
     BOOL ok8 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"08_v2_palette_hud.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:5.1];
 
+    /* 9. v3.0 IDE & v3 Tab (Dark) — GPU CodeEditor + Squiggles + Flexbox + Dual-Kawase Blur + Glyph Atlas */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 5; _dark = YES; _accentIdx = 0;
+    _flexDir = 0; _flexJustify = 2; _flexWrap = 1;
+    [self loadCodeLangIndex:0];
+    _codeFocused = YES;
+    _shaderPhase = 1.35f;
+    for (int i = 0; i < 18; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:5.4 + (double)i * 0.016];
+    BOOL ok9 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"09_v3_ide_dark.png"]
+                                       width:W height:H dt:(1.0f / 60.0f) time:5.75];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9) ? 0 : 1;
 }
 
 @end
