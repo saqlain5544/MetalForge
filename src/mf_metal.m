@@ -6,6 +6,7 @@
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <string.h>
 
 extern const uint8_t mf_metal_shaders_start[];
@@ -51,25 +52,41 @@ typedef struct {
 
 typedef struct {
     MfQuadUniforms q;
+    simd_float4 hw_clip;
+    uint8_t has_hw_clip;
     __strong id<MTLTexture> tex;
 } MfQueuedQuad;
+
+typedef struct {
+    uint16_t start;
+    uint16_t count;
+    uint8_t  has_clip;
+    simd_float4 clip;
+} MfClipBatch;
 
 typedef struct {
     uint64_t key;
     uint64_t last_frame;
     float pt_w, pt_h;
     __strong id<MTLTexture> tex;
+    int16_t prev;
+    int16_t next;
+    uint8_t occupied;
 } MfTextCacheEntry;
 
-#define MF_MAX_SDF       2048
-#define MF_MAX_OV_SDF     512
-#define MF_MAX_LINES     1024
-#define MF_MAX_OV_LINES   256
-#define MF_MAX_QUADS     1024
-#define MF_MAX_OV_QUADS   512
-#define MF_MAX_PART_GPU   512
-#define MF_TEXT_CACHE_CAP 384
-#define MF_MAX_INFLIGHT     3
+#define MF_MAX_SDF          2048
+#define MF_MAX_OV_SDF        512
+#define MF_MAX_LINES        1024
+#define MF_MAX_OV_LINES      256
+#define MF_MAX_QUADS        1024
+#define MF_MAX_OV_QUADS      512
+#define MF_MAX_PART_GPU      512
+#define MF_MAX_CLIP_BATCHES  512
+#define MF_TEXT_CACHE_CAP    384
+#define MF_TEXT_HASH_SIZE   1024
+#define MF_TEXT_HASH_MASK   (MF_TEXT_HASH_SIZE - 1u)
+#define MF_TEXT_IDX_NONE    ((int16_t)-1)
+#define MF_MAX_INFLIGHT        3
 
 static inline NSUInteger mf_align256(NSUInteger n) {
     return (n + 255u) & ~(NSUInteger)255u;
@@ -77,6 +94,98 @@ static inline NSUInteger mf_align256(NSUInteger n) {
 
 static inline float mf_clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+static inline uint32_t mf_text_hash_bucket(uint64_t key) {
+    /* SplitMix64 avalanche finalizer for uniform power-of-2 bucket distribution */
+    key ^= key >> 33;
+    key *= 0xff51afd7ed558ccdULL;
+    key ^= key >> 33;
+    return (uint32_t)(key & (uint64_t)MF_TEXT_HASH_MASK);
+}
+
+static inline BOOL mf_float4_eq(simd_float4 a, simd_float4 b) {
+    return (a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w);
+}
+
+static inline simd_float4 mf_rect_intersect(simd_float4 a, simd_float4 b) {
+    float x0 = fmaxf(a.x, b.x);
+    float y0 = fmaxf(a.y, b.y);
+    float x1 = fminf(a.x + a.z, b.x + b.z);
+    float y1 = fminf(a.y + a.w, b.y + b.w);
+    if (x1 <= x0 || y1 <= y0) {
+        return simd_make_float4(x0, y0, 0.0f, 0.0f);
+    }
+    return simd_make_float4(x0, y0, x1 - x0, y1 - y0);
+}
+
+static inline BOOL mf_aabb_outside_clip(float minX, float minY, float maxX, float maxY, simd_float4 c) {
+    if (c.z <= 0.0f || c.w <= 0.0f) return YES;
+    return (maxX <= c.x || minX >= (c.x + c.z) || maxY <= c.y || minY >= (c.y + c.w));
+}
+
+static inline BOOL mf_clip_batch_append(MfClipBatch *batches, int *batchN, int maxBatches,
+                                        uint16_t idx, uint8_t hasClip, simd_float4 clip) {
+    int n = *batchN;
+    if (n > 0) {
+        MfClipBatch *last = &batches[n - 1];
+        if (last->has_clip == hasClip &&
+            (!hasClip || mf_float4_eq(last->clip, clip)) &&
+            (uint32_t)last->start + (uint32_t)last->count == (uint32_t)idx) {
+            last->count++;
+            return YES;
+        }
+    }
+    if (n >= maxBatches) return NO;
+    batches[n].start = idx;
+    batches[n].count = 1;
+    batches[n].has_clip = hasClip;
+    batches[n].clip = clip;
+    *batchN = n + 1;
+    return YES;
+}
+
+static inline BOOL mf_scissor_eq(MTLScissorRect a, MTLScissorRect b) {
+    return (a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height);
+}
+
+static inline MTLScissorRect mf_scissor_from_logical(simd_float4 clip,
+                                                     float vpW, float vpH,
+                                                     NSUInteger rtW, NSUInteger rtH,
+                                                     BOOL *outEmpty) {
+    if (rtW == 0 || rtH == 0 || vpW <= 0.0f || vpH <= 0.0f ||
+        clip.z <= 0.0f || clip.w <= 0.0f) {
+        if (outEmpty) *outEmpty = YES;
+        return (MTLScissorRect){ 0, 0, 0, 0 };
+    }
+    double sx = (double)rtW / (double)vpW;
+    double sy = (double)rtH / (double)vpH;
+    double fx0 = floor((double)clip.x * sx);
+    double fy0 = floor((double)clip.y * sy);
+    double fx1 = ceil(((double)clip.x + (double)clip.z) * sx);
+    double fy1 = ceil(((double)clip.y + (double)clip.w) * sy);
+
+    if (fx0 < 0.0) fx0 = 0.0;
+    if (fy0 < 0.0) fy0 = 0.0;
+    if (fx1 > (double)rtW) fx1 = (double)rtW;
+    if (fy1 > (double)rtH) fy1 = (double)rtH;
+
+    if (fx1 <= fx0 || fy1 <= fy0) {
+        if (outEmpty) *outEmpty = YES;
+        return (MTLScissorRect){ 0, 0, 0, 0 };
+    }
+    NSUInteger x = (NSUInteger)fx0;
+    NSUInteger y = (NSUInteger)fy0;
+    NSUInteger w = (NSUInteger)(fx1 - fx0);
+    NSUInteger h = (NSUInteger)(fy1 - fy0);
+    if (x >= rtW || y >= rtH || w == 0 || h == 0) {
+        if (outEmpty) *outEmpty = YES;
+        return (MTLScissorRect){ 0, 0, 0, 0 };
+    }
+    if (x + w > rtW) w = rtW - x;
+    if (y + h > rtH) h = rtH - y;
+    if (outEmpty) *outEmpty = NO;
+    return (MTLScissorRect){ x, y, w, h };
 }
 
 @interface MFMetalContext ()
@@ -153,9 +262,36 @@ static inline float mf_clamp01(float v) {
     MfParticleInstance _parts[MF_MAX_PART_GPU];  int _partN;
     MfParticleInstance _ovParts[MF_MAX_PART_GPU];int _ovPartN;
 
+    /* Zero-malloc Hardware Scissor Clip Batch Descriptors */
+    MfClipBatch        _sdfBatches[MF_MAX_CLIP_BATCHES];    int _sdfBatchN;
+    MfClipBatch        _ovSdfBatches[MF_MAX_CLIP_BATCHES];  int _ovSdfBatchN;
+    MfClipBatch        _lineBatches[MF_MAX_CLIP_BATCHES];   int _lineBatchN;
+    MfClipBatch        _ovLineBatches[MF_MAX_CLIP_BATCHES]; int _ovLineBatchN;
+    MfClipBatch        _partBatches[MF_MAX_CLIP_BATCHES];   int _partBatchN;
+    MfClipBatch        _ovPartBatches[MF_MAX_CLIP_BATCHES]; int _ovPartBatchN;
+
+    /* Nested Hardware Scissor Clipping Stack (logical top-left points) */
+    simd_float4        _clipStack[MF_MAX_CLIP_STACK];
+    int                _clipDepth;
+
+    /* O(1) Open-Addressing Hash Table + Intrusive Doubly-Linked LRU Text Cache */
     MfTextCacheEntry   _textCache[MF_TEXT_CACHE_CAP];
+    int16_t            _textHash[MF_TEXT_HASH_SIZE];
+    int16_t            _textLruHead;
+    int16_t            _textLruTail;
+    int16_t            _textFreeHead;
+    uint32_t           _textCacheCount;
+    _Atomic uint64_t   _textCacheHits;
+    _Atomic uint64_t   _textCacheMisses;
+    _Atomic uint64_t   _textCacheEvictions;
+
     uint64_t           _frameId;
     MfFrameArena       _frameArena;
+
+    /* Real Apple Silicon GPU & Pipeline Telemetry */
+    _Atomic uint32_t   _lastGpuMsBits;
+    uint32_t           _curCulledCount;
+    MFMetalStats       _lastStats;
 
     double _lastSec;
     float  _vpW, _vpH, _scale;
@@ -174,6 +310,22 @@ static inline float mf_clamp01(float v) {
 - (float)smoothedFps    { return _smoothedFps; }
 - (NSPoint)mousePos     { return _mousePos; }
 - (BOOL)mouseDown       { return _mouseDown; }
+
+- (MFMetalStats)stats {
+    MFMetalStats st = _lastStats;
+    uint32_t gpuBits = atomic_load_explicit(&_lastGpuMsBits, memory_order_relaxed);
+    float gpuMs = 0.0f;
+    memcpy(&gpuMs, &gpuBits, sizeof(gpuMs));
+    st.lastGpuMs          = gpuMs;
+    st.textCacheHits      = atomic_load_explicit(&_textCacheHits, memory_order_relaxed);
+    st.textCacheMisses    = atomic_load_explicit(&_textCacheMisses, memory_order_relaxed);
+    st.textCacheEvictions = atomic_load_explicit(&_textCacheEvictions, memory_order_relaxed);
+    st.textCacheUsed      = _textCacheCount;
+    st.textCacheCap       = MF_TEXT_CACHE_CAP;
+    st.frameArenaUsed     = mf_frame_arena_used(&_frameArena);
+    st.frameArenaPeak     = mf_frame_arena_peak(&_frameArena);
+    return st;
+}
 
 - (instancetype)initWithView:(MFMetalView *)view {
     if ((self = [super init])) {
@@ -196,6 +348,32 @@ static inline float mf_clamp01(float v) {
         _smoothedFps = 120.0f;
         _needsDraw = YES;
         mf_frame_arena_init(&_frameArena, 2 * 1024 * 1024); /* 2MB double-buffered ping-pong GPU/text scratch */
+
+        /* Initialize O(1) CoreText open-addressing hash index & intrusive LRU / free list */
+        for (uint32_t i = 0; i < MF_TEXT_HASH_SIZE; i++) {
+            _textHash[i] = MF_TEXT_IDX_NONE;
+        }
+        for (int i = 0; i < MF_TEXT_CACHE_CAP; i++) {
+            _textCache[i].key = 0;
+            _textCache[i].last_frame = 0;
+            _textCache[i].pt_w = 0.0f;
+            _textCache[i].pt_h = 0.0f;
+            _textCache[i].prev = MF_TEXT_IDX_NONE;
+            _textCache[i].next = (i + 1 < MF_TEXT_CACHE_CAP) ? (int16_t)(i + 1) : MF_TEXT_IDX_NONE;
+            _textCache[i].occupied = 0;
+        }
+        _textLruHead = MF_TEXT_IDX_NONE;
+        _textLruTail = MF_TEXT_IDX_NONE;
+        _textFreeHead = 0;
+        _textCacheCount = 0;
+        atomic_init(&_textCacheHits, 0);
+        atomic_init(&_textCacheMisses, 0);
+        atomic_init(&_textCacheEvictions, 0);
+        atomic_init(&_lastGpuMsBits, 0);
+        memset(&_lastStats, 0, sizeof(_lastStats));
+        _lastStats.textCacheCap = MF_TEXT_CACHE_CAP;
+        _clipDepth = 0;
+        _curCulledCount = 0;
 
         _inFlightSem = dispatch_semaphore_create(MF_MAX_INFLIGHT);
         _bufSlot = 0;
@@ -269,6 +447,98 @@ static inline float mf_clamp01(float v) {
         _lastSec = CACurrentMediaTime();
         _view.paused = NO;
     }
+}
+
+/* =========================================================================
+ * Hardware Metal Scissor Clipping Stack (Zero Heap Allocations)
+ * ========================================================================= */
+- (void)pushClipRect:(simd_float4)rect {
+    simd_float4 parent = (_clipDepth > 0)
+        ? _clipStack[_clipDepth <= MF_MAX_CLIP_STACK ? (_clipDepth - 1) : (MF_MAX_CLIP_STACK - 1)]
+        : simd_make_float4(0.0f, 0.0f, _vpW, _vpH);
+    simd_float4 clipped = mf_rect_intersect(parent, rect);
+    if (_clipDepth < MF_MAX_CLIP_STACK) {
+        _clipStack[_clipDepth] = clipped;
+    }
+    _clipDepth++;
+}
+
+- (void)popClipRect {
+    if (_clipDepth > 0) _clipDepth--;
+}
+
+- (simd_float4)currentClipRect {
+    if (_clipDepth > 0) {
+        return _clipStack[_clipDepth <= MF_MAX_CLIP_STACK ? (_clipDepth - 1) : (MF_MAX_CLIP_STACK - 1)];
+    }
+    return simd_make_float4(0.0f, 0.0f, _vpW, _vpH);
+}
+
+/* =========================================================================
+ * O(1) CoreText Hash Table + Intrusive Doubly-Linked LRU Helpers
+ * ========================================================================= */
+- (int16_t)_textHashFind:(uint64_t)key {
+    uint32_t pos = mf_text_hash_bucket(key);
+    while (_textHash[pos] != MF_TEXT_IDX_NONE) {
+        int16_t slot = _textHash[pos];
+        if (_textCache[slot].occupied && _textCache[slot].key == key) {
+            return slot;
+        }
+        pos = (pos + 1u) & MF_TEXT_HASH_MASK;
+    }
+    return MF_TEXT_IDX_NONE;
+}
+
+- (void)_textHashInsert:(uint64_t)key slot:(int16_t)slot {
+    uint32_t pos = mf_text_hash_bucket(key);
+    while (_textHash[pos] != MF_TEXT_IDX_NONE) {
+        pos = (pos + 1u) & MF_TEXT_HASH_MASK;
+    }
+    _textHash[pos] = slot;
+}
+
+- (void)_textHashDelete:(uint64_t)key slot:(int16_t)slot {
+    /* Tombstone-free in-place backward-shift deletion (Knuth Algorithm R) */
+    uint32_t pos = mf_text_hash_bucket(key);
+    while (_textHash[pos] != MF_TEXT_IDX_NONE) {
+        if (_textHash[pos] == slot) break;
+        pos = (pos + 1u) & MF_TEXT_HASH_MASK;
+    }
+    if (_textHash[pos] != slot) return;
+
+    uint32_t hole = pos;
+    uint32_t cur = (hole + 1u) & MF_TEXT_HASH_MASK;
+    while (_textHash[cur] != MF_TEXT_IDX_NONE) {
+        int16_t curSlot = _textHash[cur];
+        uint32_t ideal = mf_text_hash_bucket(_textCache[curSlot].key);
+        uint32_t distCur  = (cur  - ideal) & MF_TEXT_HASH_MASK;
+        uint32_t distHole = (hole - ideal) & MF_TEXT_HASH_MASK;
+        if (distHole < distCur) {
+            _textHash[hole] = curSlot;
+            hole = cur;
+        }
+        cur = (cur + 1u) & MF_TEXT_HASH_MASK;
+    }
+    _textHash[hole] = MF_TEXT_IDX_NONE;
+}
+
+- (void)_textLruRemove:(int16_t)slot {
+    int16_t p = _textCache[slot].prev;
+    int16_t n = _textCache[slot].next;
+    if (p != MF_TEXT_IDX_NONE) _textCache[p].next = n;
+    else _textLruHead = n;
+    if (n != MF_TEXT_IDX_NONE) _textCache[n].prev = p;
+    else _textLruTail = p;
+    _textCache[slot].prev = MF_TEXT_IDX_NONE;
+    _textCache[slot].next = MF_TEXT_IDX_NONE;
+}
+
+- (void)_textLruPushFront:(int16_t)slot {
+    _textCache[slot].prev = MF_TEXT_IDX_NONE;
+    _textCache[slot].next = _textLruHead;
+    if (_textLruHead != MF_TEXT_IDX_NONE) _textCache[_textLruHead].prev = slot;
+    else _textLruTail = slot;
+    _textLruHead = slot;
 }
 
 /* =========================================================================
@@ -398,22 +668,17 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     h = mf_fnv1a(&qc, sizeof(qc), h);
     h = mf_fnv1a(&qsc, sizeof(qsc), h);
 
-    int lru = 0;
-    int empty = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (int i = 0; i < MF_TEXT_CACHE_CAP; i++) {
-        if (_textCache[i].tex && _textCache[i].key == h) {
-            _textCache[i].last_frame = _frameId;
-            return &_textCache[i];
+    int16_t hitSlot = [self _textHashFind:h];
+    if (hitSlot != MF_TEXT_IDX_NONE) {
+        atomic_fetch_add_explicit(&_textCacheHits, 1, memory_order_relaxed);
+        _textCache[hitSlot].last_frame = _frameId;
+        if (hitSlot != _textLruHead) {
+            [self _textLruRemove:hitSlot];
+            [self _textLruPushFront:hitSlot];
         }
-        if (!_textCache[i].tex) {
-            if (empty < 0) empty = i;
-        } else if (_textCache[i].last_frame < oldest) {
-            oldest = _textCache[i].last_frame;
-            lru = i;
-        }
+        return &_textCache[hitSlot];
     }
-    int slot = (empty >= 0) ? empty : lru;
+    atomic_fetch_add_explicit(&_textCacheMisses, 1, memory_order_relaxed);
 
     NSString *ns = [NSString stringWithUTF8String:utf8];
     if (!ns) return NULL;
@@ -490,26 +755,70 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     else mf_frame_arena_rewind(&_frameArena, arenaMark);
     if (!tex) return NULL;
 
+    int16_t slot = MF_TEXT_IDX_NONE;
+    if (_textFreeHead != MF_TEXT_IDX_NONE) {
+        slot = _textFreeHead;
+        _textFreeHead = _textCache[slot].next;
+        _textCacheCount++;
+    } else {
+        /* O(1) LRU tail eviction + tombstone-free backward-shift hash removal */
+        slot = _textLruTail;
+        [self _textLruRemove:slot];
+        [self _textHashDelete:_textCache[slot].key slot:slot];
+        _textCache[slot].tex = nil;
+        atomic_fetch_add_explicit(&_textCacheEvictions, 1, memory_order_relaxed);
+    }
+
     MfTextCacheEntry *e = &_textCache[slot];
     e->key = h;
     e->last_frame = _frameId;
     e->pt_w = ptW;
     e->pt_h = ptH;
     e->tex = tex;
+    e->prev = MF_TEXT_IDX_NONE;
+    e->next = MF_TEXT_IDX_NONE;
+    e->occupied = 1;
+    [self _textHashInsert:h slot:slot];
+    [self _textLruPushFront:slot];
     return e;
 }
 
 /* =========================================================================
- * GPU Primitive Queueing API
+ * GPU Primitive Queueing API (with CPU Frustum/Clip Culling + Scissor Batches)
  * ========================================================================= */
 - (void)drawRect:(simd_float4)rect style:(MfRectStyle)st clip:(simd_float4)clip overlay:(BOOL)ov {
+    simd_float4 cullRect = [self currentClipRect];
+    if (clip.z > 0.0f && clip.w > 0.0f) {
+        cullRect = mf_rect_intersect(cullRect, clip);
+    }
+    float softness = st.softness > 0.0f ? st.softness : 0.8f;
+    float pad = fmaxf(2.5f, softness * 2.5f + 3.0f);
+    if (st.mode == MF_MAT_SHADOW)     pad = fmaxf(pad, st.extra.x * 2.2f + 8.0f);
+    if (st.mode == MF_MAT_HALO_PULSE) pad = fmaxf(pad, 14.0f);
+    if (mf_aabb_outside_clip(rect.x - pad, rect.y - pad,
+                             rect.x + rect.z + pad, rect.y + rect.w + pad, cullRect)) {
+        _curCulledCount++;
+        return;
+    }
+
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
     MfSdfInstance inst = {
         rect, st.fill, st.secondary, st.border,
-        simd_make_float4(st.radius, st.border_width, st.softness > 0.0f ? st.softness : 0.8f, (float)st.mode),
+        simd_make_float4(st.radius, st.border_width, softness, (float)st.mode),
         st.extra, clip
     };
-    if (ov) { if (_ovSdfN < MF_MAX_OV_SDF) _ovSdf[_ovSdfN++] = inst; }
-    else    { if (_sdfN < MF_MAX_SDF)      _sdf[_sdfN++]     = inst; }
+    if (ov) {
+        if (_ovSdfN < MF_MAX_OV_SDF &&
+            mf_clip_batch_append(_ovSdfBatches, &_ovSdfBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_ovSdfN, hasClip, hwClip)) {
+            _ovSdf[_ovSdfN++] = inst;
+        }
+    } else {
+        if (_sdfN < MF_MAX_SDF &&
+            mf_clip_batch_append(_sdfBatches, &_sdfBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_sdfN, hasClip, hwClip)) {
+            _sdf[_sdfN++] = inst;
+        }
+    }
 }
 
 - (void)drawRoundedRect:(simd_float4)rect fill:(simd_float4)fill border:(simd_float4)border
@@ -552,9 +861,28 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 
 - (void)drawLineFrom:(simd_float2)p0 to:(simd_float2)p1 color:(simd_float4)color
            thickness:(float)thick dashed:(float)dashPeriod flowSpeed:(float)flowSpeed overlay:(BOOL)ov {
+    simd_float4 cullRect = [self currentClipRect];
+    float pad = thick * 0.5f + 1.6f;
+    if (mf_aabb_outside_clip(fminf(p0.x, p1.x) - pad, fminf(p0.y, p1.y) - pad,
+                             fmaxf(p0.x, p1.x) + pad, fmaxf(p0.y, p1.y) + pad, cullRect)) {
+        _curCulledCount++;
+        return;
+    }
+
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? cullRect : simd_make_float4(0, 0, 0, 0);
     MfLineInstance ln = { simd_make_float4(p0.x, p0.y, p1.x, p1.y), color, thick, dashPeriod, 0.0f, flowSpeed };
-    if (ov) { if (_ovLineN < MF_MAX_OV_LINES) _ovLines[_ovLineN++] = ln; }
-    else    { if (_lineN < MF_MAX_LINES)      _lines[_lineN++]     = ln; }
+    if (ov) {
+        if (_ovLineN < MF_MAX_OV_LINES &&
+            mf_clip_batch_append(_ovLineBatches, &_ovLineBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_ovLineN, hasClip, hwClip)) {
+            _ovLines[_ovLineN++] = ln;
+        }
+    } else {
+        if (_lineN < MF_MAX_LINES &&
+            mf_clip_batch_append(_lineBatches, &_lineBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_lineN, hasClip, hwClip)) {
+            _lines[_lineN++] = ln;
+        }
+    }
 }
 
 - (void)drawQuadBezierP0:(simd_float2)p0 p1:(simd_float2)p1 p2:(simd_float2)p2
@@ -562,15 +890,43 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
                   dashed:(float)dashPeriod flowSpeed:(float)flowSpeed overlay:(BOOL)ov {
     if (segs < 4) segs = 4;
     if (segs > 64) segs = 64;
+    simd_float4 cullRect = [self currentClipRect];
+    float pad = thick * 0.5f + 1.6f;
+    /* Quick convex-hull AABB reject before tessellating segments */
+    float hullMinX = fminf(p0.x, fminf(p1.x, p2.x)) - pad;
+    float hullMaxX = fmaxf(p0.x, fmaxf(p1.x, p2.x)) + pad;
+    float hullMinY = fminf(p0.y, fminf(p1.y, p2.y)) - pad;
+    float hullMaxY = fmaxf(p0.y, fmaxf(p1.y, p2.y)) + pad;
+    if (mf_aabb_outside_clip(hullMinX, hullMinY, hullMaxX, hullMaxY, cullRect)) {
+        _curCulledCount += (uint32_t)segs;
+        return;
+    }
+
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? cullRect : simd_make_float4(0, 0, 0, 0);
     simd_float2 prev = p0;
     float accum = 0.0f;
     for (int i = 1; i <= segs; i++) {
         float t = (float)i / (float)segs;
         float mt = 1.0f - t;
         simd_float2 pt = mt * mt * p0 + 2.0f * mt * t * p1 + t * t * p2;
-        MfLineInstance ln = { simd_make_float4(prev.x, prev.y, pt.x, pt.y), color, thick, dashPeriod, accum, flowSpeed };
-        if (ov) { if (_ovLineN < MF_MAX_OV_LINES) _ovLines[_ovLineN++] = ln; }
-        else    { if (_lineN < MF_MAX_LINES)      _lines[_lineN++]     = ln; }
+        if (mf_aabb_outside_clip(fminf(prev.x, pt.x) - pad, fminf(prev.y, pt.y) - pad,
+                                 fmaxf(prev.x, pt.x) + pad, fmaxf(prev.y, pt.y) + pad, cullRect)) {
+            _curCulledCount++;
+        } else {
+            MfLineInstance ln = { simd_make_float4(prev.x, prev.y, pt.x, pt.y), color, thick, dashPeriod, accum, flowSpeed };
+            if (ov) {
+                if (_ovLineN < MF_MAX_OV_LINES &&
+                    mf_clip_batch_append(_ovLineBatches, &_ovLineBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_ovLineN, hasClip, hwClip)) {
+                    _ovLines[_ovLineN++] = ln;
+                }
+            } else {
+                if (_lineN < MF_MAX_LINES &&
+                    mf_clip_batch_append(_lineBatches, &_lineBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_lineN, hasClip, hwClip)) {
+                    _lines[_lineN++] = ln;
+                }
+            }
+        }
         accum += simd_length(pt - prev);
         prev = pt;
     }
@@ -578,51 +934,118 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 
 - (void)drawRipplePool:(const MfRipplePool *)pool overlay:(BOOL)ov {
     if (!pool) return;
+    simd_float4 cullRect = [self currentClipRect];
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? cullRect : simd_make_float4(0, 0, 0, 0);
     for (int i = 0; i < MF_MAX_RIPPLES; i++) {
         const MfRipple *rp = &pool->items[i];
         if (!rp->active) continue;
+        float r = fmaxf(1.0f, rp->radius);
+        float pad = fmaxf(r * 1.25f + 1.0f, r + 2.2f * 0.5f + 2.0f);
+        if (mf_aabb_outside_clip(rp->x - pad, rp->y - pad, rp->x + pad, rp->y + pad, cullRect)) {
+            _curCulledCount++;
+            continue;
+        }
         float t = rp->age / fmaxf(rp->duration, 0.01f);
         float alpha = rp->a * (1.0f - t) * (1.0f - t);
         MfParticleInstance inst = {
             simd_make_float4(rp->x, rp->y, rp->radius, 2.2f),
             simd_make_float4(rp->r, rp->g, rp->b, alpha)
         };
-        if (ov) { if (_ovPartN < MF_MAX_PART_GPU) _ovParts[_ovPartN++] = inst; }
-        else    { if (_partN < MF_MAX_PART_GPU)   _parts[_partN++]     = inst; }
+        if (ov) {
+            if (_ovPartN < MF_MAX_PART_GPU &&
+                mf_clip_batch_append(_ovPartBatches, &_ovPartBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_ovPartN, hasClip, hwClip)) {
+                _ovParts[_ovPartN++] = inst;
+            }
+        } else {
+            if (_partN < MF_MAX_PART_GPU &&
+                mf_clip_batch_append(_partBatches, &_partBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_partN, hasClip, hwClip)) {
+                _parts[_partN++] = inst;
+            }
+        }
     }
 }
 
 - (void)drawParticlePool:(const MfParticlePool *)pool overlay:(BOOL)ov {
     if (!pool) return;
+    simd_float4 cullRect = [self currentClipRect];
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? cullRect : simd_make_float4(0, 0, 0, 0);
     for (int i = 0; i < MF_MAX_PARTICLES; i++) {
         const MfParticle *p = &pool->items[i];
         if (!p->active) continue;
+        float r = fmaxf(1.0f, p->size);
+        float pad = fmaxf(r * 1.25f + 1.0f, r + 2.0f);
+        if (mf_aabb_outside_clip(p->x - pad, p->y - pad, p->x + pad, p->y + pad, cullRect)) {
+            _curCulledCount++;
+            continue;
+        }
         MfParticleInstance inst = {
             simd_make_float4(p->x, p->y, p->size, 0.0f),
             simd_make_float4(p->r, p->g, p->b, p->a)
         };
-        if (ov) { if (_ovPartN < MF_MAX_PART_GPU) _ovParts[_ovPartN++] = inst; }
-        else    { if (_partN < MF_MAX_PART_GPU)   _parts[_partN++]     = inst; }
+        if (ov) {
+            if (_ovPartN < MF_MAX_PART_GPU &&
+                mf_clip_batch_append(_ovPartBatches, &_ovPartBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_ovPartN, hasClip, hwClip)) {
+                _ovParts[_ovPartN++] = inst;
+            }
+        } else {
+            if (_partN < MF_MAX_PART_GPU &&
+                mf_clip_batch_append(_partBatches, &_partBatchN, MF_MAX_CLIP_BATCHES, (uint16_t)_partN, hasClip, hwClip)) {
+                _parts[_partN++] = inst;
+            }
+        }
     }
 }
 
 - (void)drawText:(const char *)utf8 x:(float)x y:(float)y align:(MfTextAlign)align
             font:(MfFontKind)fk size:(float)sz bold:(BOOL)bold color:(simd_float4)color
            alpha:(float)alpha clip:(simd_float4)clip overlay:(BOOL)ov {
+    if (!utf8 || !*utf8) return;
+    simd_float4 cullRect = [self currentClipRect];
+    if (fabsf(clip.z) > 0.5f && clip.w > 0.0f) {
+        simd_float4 explicitClip = simd_make_float4(clip.x, clip.y, fabsf(clip.z), clip.w);
+        cullRect = mf_rect_intersect(cullRect, explicitClip);
+    }
+    if (cullRect.z <= 0.0f || cullRect.w <= 0.0f) {
+        _curCulledCount++;
+        return;
+    }
+    /* Conservative Y-band pre-cull avoids baking CoreText textures for offscreen scroll rows */
+    float yMargin = fmaxf(sz * 3.0f + 16.0f, 32.0f);
+    if (y + yMargin <= cullRect.y || y - yMargin >= (cullRect.y + cullRect.w)) {
+        _curCulledCount++;
+        return;
+    }
+
     MfTextCacheEntry *e = [self getOrBakeText:utf8 font:fk size:sz bold:bold color:color];
     if (!e || !e->tex) return;
     float dx = x;
     if (align == MF_ALIGN_CENTER) dx = x - e->pt_w * 0.5f;
     else if (align == MF_ALIGN_RIGHT) dx = x - e->pt_w;
     float dy = y - e->pt_h * 0.5f;
+    if (mf_aabb_outside_clip(dx, dy, dx + e->pt_w, dy + e->pt_h, cullRect)) {
+        _curCulledCount++;
+        return;
+    }
+
+    uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
+    simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
     MfQuadUniforms q = {
         simd_make_float4(dx, dy, e->pt_w, e->pt_h),
         simd_make_float4(0, 0, 1, 1),
         simd_make_float4(1, 1, 1, alpha),
         clip
     };
-    if (ov) { if (_ovQuadN < MF_MAX_OV_QUADS) _ovQuads[_ovQuadN++] = (MfQueuedQuad){ q, e->tex }; }
-    else    { if (_quadN < MF_MAX_QUADS)      _quads[_quadN++]     = (MfQueuedQuad){ q, e->tex }; }
+    if (ov) {
+        if (_ovQuadN < MF_MAX_OV_QUADS) {
+            _ovQuads[_ovQuadN++] = (MfQueuedQuad){ q, hwClip, hasClip, e->tex };
+        }
+    } else {
+        if (_quadN < MF_MAX_QUADS) {
+            _quads[_quadN++] = (MfQueuedQuad){ q, hwClip, hasClip, e->tex };
+        }
+    }
 }
 
 - (void)drawTextClipped:(const char *)utf8 x:(float)x y:(float)y maxWidth:(float)maxW
@@ -660,20 +1083,66 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     _quadN = _ovQuadN = 0;
 }
 
+- (void)resetFrameQueues {
+    [self clearQueuedQuads];
+    _sdfN = _ovSdfN = _lineN = _ovLineN = _partN = _ovPartN = 0;
+    _sdfBatchN = _ovSdfBatchN = _lineBatchN = _ovLineBatchN = _partBatchN = _ovPartBatchN = 0;
+    _clipDepth = 0;
+    _curCulledCount = 0;
+}
+
 /* =========================================================================
  * Render Pass Encoding (Base Layer -> Overlay Layer)
- * Uses triple-buffered shared MTLBuffer for instances (avoids Metal's 4KB setVertexBytes limit)
+ * Uses triple-buffered shared MTLBuffer for instances + hardware scissor batches
  * ========================================================================= */
+- (void)encodeInstancedBatchesWithEnc:(id<MTLRenderCommandEncoder>)enc
+                              batches:(const MfClipBatch *)batches
+                               batchN:(int)batchN
+                          fullScissor:(MTLScissorRect)fullScissor
+                           curScissor:(MTLScissorRect *)curScissor
+                                  rtW:(NSUInteger)rtW
+                                  rtH:(NSUInteger)rtH
+                            drawCalls:(uint32_t *)drawCalls {
+    for (int i = 0; i < batchN; i++) {
+        const MfClipBatch *b = &batches[i];
+        if (b->count == 0) continue;
+        MTLScissorRect target = fullScissor;
+        if (b->has_clip) {
+            BOOL empty = NO;
+            target = mf_scissor_from_logical(b->clip, _vpW, _vpH, rtW, rtH, &empty);
+            if (empty) continue;
+        }
+        if (!mf_scissor_eq(*curScissor, target)) {
+            [enc setScissorRect:target];
+            *curScissor = target;
+        }
+        [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                vertexStart:0
+                vertexCount:6
+              instanceCount:(NSUInteger)b->count
+               baseInstance:(NSUInteger)b->start];
+        (*drawCalls)++;
+    }
+}
+
 - (void)encodeLayerWithEnc:(id<MTLRenderCommandEncoder>)enc
                   uniforms:(const MfFrameUniforms *)fu
                    instBuf:(id<MTLBuffer>)instBuf
                  bufOffset:(NSUInteger *)bufOffset
+                       rtW:(NSUInteger)rtW
+                       rtH:(NSUInteger)rtH
+               fullScissor:(MTLScissorRect)fullScissor
+                curScissor:(MTLScissorRect *)curScissor
+                 drawCalls:(uint32_t *)drawCalls
                        sdf:(const MfSdfInstance *)sdf sdfN:(int)sdfN
+                sdfBatches:(const MfClipBatch *)sdfB sdfBatchN:(int)sdfBN
                      lines:(const MfLineInstance *)lines lineN:(int)lineN
+               lineBatches:(const MfClipBatch *)lineB lineBatchN:(int)lineBN
                      parts:(const MfParticleInstance *)parts partN:(int)partN
+               partBatches:(const MfClipBatch *)partB partBatchN:(int)partBN
                      quads:(const MfQueuedQuad *)quads quadN:(int)quadN {
     uint8_t *dst = (uint8_t *)instBuf.contents;
-    if (sdfN > 0 && _sdfPipe && dst) {
+    if (sdfN > 0 && sdfBN > 0 && _sdfPipe && dst) {
         NSUInteger bytes = (NSUInteger)sdfN * sizeof(MfSdfInstance);
         NSUInteger off = *bufOffset;
         if (off + bytes <= _instBufSize) {
@@ -681,11 +1150,13 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
             [enc setRenderPipelineState:_sdfPipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
             [enc setVertexBuffer:instBuf offset:off atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)sdfN];
+            [self encodeInstancedBatchesWithEnc:enc batches:sdfB batchN:sdfBN
+                                    fullScissor:fullScissor curScissor:curScissor
+                                            rtW:rtW rtH:rtH drawCalls:drawCalls];
             *bufOffset = off + mf_align256(bytes);
         }
     }
-    if (lineN > 0 && _linePipe && dst) {
+    if (lineN > 0 && lineBN > 0 && _linePipe && dst) {
         NSUInteger bytes = (NSUInteger)lineN * sizeof(MfLineInstance);
         NSUInteger off = *bufOffset;
         if (off + bytes <= _instBufSize) {
@@ -693,11 +1164,13 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
             [enc setRenderPipelineState:_linePipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
             [enc setVertexBuffer:instBuf offset:off atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)lineN];
+            [self encodeInstancedBatchesWithEnc:enc batches:lineB batchN:lineBN
+                                    fullScissor:fullScissor curScissor:curScissor
+                                            rtW:rtW rtH:rtH drawCalls:drawCalls];
             *bufOffset = off + mf_align256(bytes);
         }
     }
-    if (partN > 0 && _particlePipe && dst) {
+    if (partN > 0 && partBN > 0 && _particlePipe && dst) {
         NSUInteger bytes = (NSUInteger)partN * sizeof(MfParticleInstance);
         NSUInteger off = *bufOffset;
         if (off + bytes <= _instBufSize) {
@@ -705,7 +1178,9 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
             [enc setRenderPipelineState:_particlePipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
             [enc setVertexBuffer:instBuf offset:off atIndex:1];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6 instanceCount:(NSUInteger)partN];
+            [self encodeInstancedBatchesWithEnc:enc batches:partB batchN:partBN
+                                    fullScissor:fullScissor curScissor:curScissor
+                                            rtW:rtW rtH:rtH drawCalls:drawCalls];
             *bufOffset = off + mf_align256(bytes);
         }
     }
@@ -714,11 +1189,37 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
         [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
         for (int i = 0; i < quadN; i++) {
             if (!quads[i].tex) continue;
+            MTLScissorRect target = fullScissor;
+            if (quads[i].has_hw_clip) {
+                BOOL empty = NO;
+                target = mf_scissor_from_logical(quads[i].hw_clip, _vpW, _vpH, rtW, rtH, &empty);
+                if (empty) continue;
+            }
+            if (!mf_scissor_eq(*curScissor, target)) {
+                [enc setScissorRect:target];
+                *curScissor = target;
+            }
             [enc setVertexBytes:&quads[i].q length:sizeof(MfQuadUniforms) atIndex:1];
             [enc setFragmentTexture:quads[i].tex atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            (*drawCalls)++;
         }
     }
+}
+
+- (void)snapshotFrameStatsWithEncodeMs:(float)encodeMs drawCalls:(uint32_t)drawCalls {
+    _lastStats.lastCpuEncodeMs = encodeMs;
+    _lastStats.sdfCount        = (uint32_t)_sdfN;
+    _lastStats.overlaySdfCount = (uint32_t)_ovSdfN;
+    _lastStats.lineCount       = (uint32_t)(_lineN + _ovLineN);
+    _lastStats.particleCount   = (uint32_t)(_partN + _ovPartN);
+    _lastStats.textQuadCount   = (uint32_t)(_quadN + _ovQuadN);
+    _lastStats.drawCalls       = drawCalls;
+    _lastStats.culledCount     = _curCulledCount;
+    _lastStats.textCacheUsed   = _textCacheCount;
+    _lastStats.textCacheCap    = MF_TEXT_CACHE_CAP;
+    _lastStats.frameArenaUsed  = mf_frame_arena_used(&_frameArena);
+    _lastStats.frameArenaPeak  = mf_frame_arena_peak(&_frameArena);
 }
 
 - (void)mtkView:(MTKView *)view drawableSizeWillChange:(CGSize)size {
@@ -741,8 +1242,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     _frameId++;
     mf_frame_arena_swap(&_frameArena);
 
-    [self clearQueuedQuads];
-    _sdfN = _ovSdfN = _lineN = _ovLineN = _partN = _ovPartN = 0;
+    [self resetFrameQueues];
     _needsDraw = NO;
 
     double cpuStart = CACurrentMediaTime();
@@ -758,7 +1258,15 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
         return;
     }
 
+    id<MTLTexture> colorTex = rpd.colorAttachments[0].texture;
+    NSUInteger rtW = colorTex ? colorTex.width  : (NSUInteger)MAX(1.0f, roundf(_vpW * _scale));
+    NSUInteger rtH = colorTex ? colorTex.height : (NSUInteger)MAX(1.0f, roundf(_vpH * _scale));
+    MTLScissorRect fullScissor = { 0, 0, rtW, rtH };
+    MTLScissorRect curScissor = fullScissor;
+    uint32_t drawCalls = 0;
+
     dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    double encodeStart = CACurrentMediaTime();
     id<MTLBuffer> instBuf = _instBuf[_bufSlot];
     _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
     NSUInteger bufOffset = 0;
@@ -768,15 +1276,35 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
 
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(now, 3600.0) };
-    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
-    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset
+                         rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor drawCalls:&drawCalls
+                         sdf:_sdf sdfN:_sdfN sdfBatches:_sdfBatches sdfBatchN:_sdfBatchN
+                       lines:_lines lineN:_lineN lineBatches:_lineBatches lineBatchN:_lineBatchN
+                       parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
+                       quads:_quads quadN:_quadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset
+                         rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor drawCalls:&drawCalls
+                         sdf:_ovSdf sdfN:_ovSdfN sdfBatches:_ovSdfBatches sdfBatchN:_ovSdfBatchN
+                       lines:_ovLines lineN:_ovLineN lineBatches:_ovLineBatches lineBatchN:_ovLineBatchN
+                       parts:_ovParts partN:_ovPartN partBatches:_ovPartBatches partBatchN:_ovPartBatchN
+                       quads:_ovQuads quadN:_ovQuadN];
 
     [enc endEncoding];
+    float encodeMs = (float)((CACurrentMediaTime() - encodeStart) * 1000.0);
+    [self snapshotFrameStatsWithEncodeMs:encodeMs drawCalls:drawCalls];
     [self clearQueuedQuads];
 
     dispatch_semaphore_t sem = _inFlightSem;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull unused) {
-        (void)unused;
+    _Atomic uint32_t *gpuMsBitsPtr = &_lastGpuMsBits;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+        double gpuStart = completed.GPUStartTime;
+        double gpuEnd = completed.GPUEndTime;
+        if (gpuEnd > gpuStart && gpuStart > 0.0) {
+            float ms = (float)((gpuEnd - gpuStart) * 1000.0);
+            uint32_t bits = 0;
+            memcpy(&bits, &ms, sizeof(bits));
+            atomic_store_explicit(gpuMsBitsPtr, bits, memory_order_relaxed);
+        }
         dispatch_semaphore_signal(sem);
     }];
     [cb presentDrawable:drawable];
@@ -796,6 +1324,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 - (BOOL)renderSnapshotToPng:(NSString *)pngPath width:(int)ptW height:(int)ptH dt:(float)dt time:(double)nowSec {
     if (!pngPath || ptW <= 0 || ptH <= 0) return NO;
     float savedW = _vpW, savedH = _vpH, savedScale = _scale;
+    int savedClipDepth = _clipDepth;
     _vpW = (float)ptW;
     _vpH = (float)ptH;
     _scale = 2.0f;
@@ -810,13 +1339,19 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
     td.storageMode = MTLStorageModeShared;
     id<MTLTexture> rt = [_device newTextureWithDescriptor:td];
-    if (!rt) { _vpW = savedW; _vpH = savedH; _scale = savedScale; return NO; }
+    if (!rt) { _vpW = savedW; _vpH = savedH; _scale = savedScale; _clipDepth = savedClipDepth; return NO; }
 
-    [self clearQueuedQuads];
-    _sdfN = _ovSdfN = _lineN = _ovLineN = _partN = _ovPartN = 0;
+    [self resetFrameQueues];
     if (_delegate) [_delegate metalContext:self updateAndDrawWithDt:dt time:nowSec];
 
+    NSUInteger rtW = rt.width;
+    NSUInteger rtH = rt.height;
+    MTLScissorRect fullScissor = { 0, 0, rtW, rtH };
+    MTLScissorRect curScissor = fullScissor;
+    uint32_t drawCalls = 0;
+
     dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    double encodeStart = CACurrentMediaTime();
     id<MTLBuffer> instBuf = _instBuf[_bufSlot];
     _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
     NSUInteger bufOffset = 0;
@@ -830,14 +1365,34 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     id<MTLCommandBuffer> cb = [_queue commandBuffer];
     id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(nowSec, 3600.0) };
-    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_sdf sdfN:_sdfN lines:_lines lineN:_lineN parts:_parts partN:_partN quads:_quads quadN:_quadN];
-    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset sdf:_ovSdf sdfN:_ovSdfN lines:_ovLines lineN:_ovLineN parts:_ovParts partN:_ovPartN quads:_ovQuads quadN:_ovQuadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset
+                         rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor drawCalls:&drawCalls
+                         sdf:_sdf sdfN:_sdfN sdfBatches:_sdfBatches sdfBatchN:_sdfBatchN
+                       lines:_lines lineN:_lineN lineBatches:_lineBatches lineBatchN:_lineBatchN
+                       parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
+                       quads:_quads quadN:_quadN];
+    [self encodeLayerWithEnc:enc uniforms:&fu instBuf:instBuf bufOffset:&bufOffset
+                         rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor drawCalls:&drawCalls
+                         sdf:_ovSdf sdfN:_ovSdfN sdfBatches:_ovSdfBatches sdfBatchN:_ovSdfBatchN
+                       lines:_ovLines lineN:_ovLineN lineBatches:_ovLineBatches lineBatchN:_ovLineBatchN
+                       parts:_ovParts partN:_ovPartN partBatches:_ovPartBatches partBatchN:_ovPartBatchN
+                       quads:_ovQuads quadN:_ovQuadN];
     [enc endEncoding];
+    float encodeMs = (float)((CACurrentMediaTime() - encodeStart) * 1000.0);
+    [self snapshotFrameStatsWithEncodeMs:encodeMs drawCalls:drawCalls];
     [self clearQueuedQuads];
 
     dispatch_semaphore_t sem = _inFlightSem;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull unused) {
-        (void)unused;
+    _Atomic uint32_t *gpuMsBitsPtr = &_lastGpuMsBits;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed) {
+        double gpuStart = completed.GPUStartTime;
+        double gpuEnd = completed.GPUEndTime;
+        if (gpuEnd > gpuStart && gpuStart > 0.0) {
+            float ms = (float)((gpuEnd - gpuStart) * 1000.0);
+            uint32_t bits = 0;
+            memcpy(&bits, &ms, sizeof(bits));
+            atomic_store_explicit(gpuMsBitsPtr, bits, memory_order_relaxed);
+        }
         dispatch_semaphore_signal(sem);
     }];
     [cb commit];
@@ -845,7 +1400,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
 
     size_t bpr = (size_t)pxW * 4;
     uint8_t *raw = (uint8_t *)malloc((size_t)pxH * bpr);
-    if (!raw) { _vpW = savedW; _vpH = savedH; _scale = savedScale; return NO; }
+    if (!raw) { _vpW = savedW; _vpH = savedH; _scale = savedScale; _clipDepth = savedClipDepth; return NO; }
     [rt getBytes:raw bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH) mipmapLevel:0];
 
     BOOL ok = NO;
@@ -865,8 +1420,17 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     CGColorSpaceRelease(cs);
     free(raw);
 
-    _vpW = savedW; _vpH = savedH; _scale = savedScale;
+    _vpW = savedW; _vpH = savedH; _scale = savedScale; _clipDepth = savedClipDepth;
     return ok;
 }
 
 @end
+
+MFMetalStats mf_metal_get_stats(MFMetalContext *ctx) {
+    if (!ctx) {
+        MFMetalStats zero;
+        memset(&zero, 0, sizeof(zero));
+        return zero;
+    }
+    return [ctx stats];
+}

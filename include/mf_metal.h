@@ -21,8 +21,35 @@ typedef enum {
     MF_MAT_HALO_PULSE = 6,    /* Breathing exponential spotlight halo */
     MF_MAT_SHADOW = 7,        /* Smooth analytic Gaussian-like elevation drop shadow */
     MF_MAT_RADIAL_RING = 8,   /* GPU SDF Circular Progress Arc (extra.x = progress 0..1, extra.y = ring_width) */
-    MF_MAT_SHIMMER = 9        /* Animated specular diagonal shimmer bar (loading / progress highlight) */
+    MF_MAT_SHIMMER = 9,       /* Animated specular diagonal shimmer bar (loading / progress highlight) */
+    MF_MAT_AURORA = 10,       /* Smooth 4-corner iridescent aurora gradient + IGN micro-dither (extra.x = phase) */
+    MF_SDF_AURORA = 10,
+    MF_MAT_SPECTRUM_RING = 11,/* Concentric radial visualizer / sonar ring (extra: energy, phase, thickness, harmonics) */
+    MF_SDF_SPECTRUM_RING = 11,
+    MF_MAT_BLUEPRINT_GRID = 12,/* Analytic pixel-crisp CAD blueprint dot/crosshair/grid (extra: spacing, scrollX, scrollY, style) */
+    MF_SDF_BLUEPRINT_GRID = 12
 } MfMaterialMode;
+
+#define MF_MAX_CLIP_STACK 16
+
+typedef struct {
+    float    lastGpuMs;          /* Measured GPU execution time from MTLCommandBuffer GPUEndTime - GPUStartTime */
+    float    lastCpuEncodeMs;    /* CPU render-pass command encoding duration in ms */
+    uint32_t sdfCount;           /* Base-layer SDF instances submitted */
+    uint32_t overlaySdfCount;    /* Overlay-layer SDF instances submitted */
+    uint32_t lineCount;          /* Total line instances (base + overlay) */
+    uint32_t particleCount;      /* Total particle/ripple instances (base + overlay) */
+    uint32_t textQuadCount;      /* Total text quads (base + overlay) */
+    uint32_t drawCalls;          /* Metal drawPrimitives calls issued in last render pass */
+    uint32_t culledCount;        /* Primitives discarded by CPU frustum/clip-rect culling */
+    uint64_t textCacheHits;      /* CoreText O(1) hash cache hits */
+    uint64_t textCacheMisses;    /* CoreText O(1) hash cache misses */
+    uint64_t textCacheEvictions; /* CoreText O(1) LRU evictions */
+    uint32_t textCacheUsed;      /* Occupied slots in CoreText cache */
+    uint32_t textCacheCap;       /* Maximum CoreText cache capacity */
+    size_t   frameArenaUsed;     /* Current frame arena bytes used */
+    size_t   frameArenaPeak;     /* Peak frame arena bytes observed */
+} MFMetalStats;
 
 typedef enum {
     MF_FONT_SANS = 0,
@@ -91,9 +118,15 @@ static inline simd_float4 mf_no_clip(void) {
 @property (nonatomic, assign) simd_float4 clearColor;
 @property (nonatomic, readonly) NSPoint mousePos; /* Top-left origin logical points */
 @property (nonatomic, readonly) BOOL mouseDown;
+@property (nonatomic, readonly) MFMetalStats stats;
 
 - (instancetype)initWithView:(MFMetalView *)view;
 - (void)wake;
+
+/* Hardware Metal Scissor Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */
+- (void)pushClipRect:(simd_float4)rect;
+- (void)popClipRect;
+- (simd_float4)currentClipRect;
 
 /* GPU Primitive Drawing (Overlay=YES renders on top of base layer for Drawers, Modals & Tooltips) */
 - (void)drawRect:(simd_float4)rect style:(MfRectStyle)style clip:(simd_float4)clip overlay:(BOOL)overlay;
@@ -126,5 +159,8 @@ static inline simd_float4 mf_no_clip(void) {
 - (BOOL)renderSnapshotToPng:(NSString *)pngPath width:(int)ptW height:(int)ptH dt:(float)dt time:(double)nowSec;
 
 @end
+
+/* C-friendly telemetry helper */
+MFMetalStats mf_metal_get_stats(MFMetalContext *ctx);
 
 #endif /* MF_METAL_H */

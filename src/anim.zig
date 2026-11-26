@@ -33,6 +33,31 @@ pub const ScrollPhysics = extern struct {
     rubber_omega: f32 = 24.0,
 };
 
+pub const ScrollView = extern struct {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    vx: f32 = 0.0,
+    vy: f32 = 0.0,
+    content_w: f32 = 0.0,
+    content_h: f32 = 0.0,
+    viewport_w: f32 = 0.0,
+    viewport_h: f32 = 0.0,
+    decel_rate: f32 = 5.2,
+    rubber_omega: f32 = 24.0,
+    target_omega: f32 = 18.0,
+    rubber_coeff: f32 = 0.55,
+    snap_x: f32 = 0.0,
+    snap_y: f32 = 0.0,
+    target_x: f32 = 0.0,
+    target_y: f32 = 0.0,
+    drag_raw_x: f32 = 0.0,
+    drag_raw_y: f32 = 0.0,
+    has_target_x: bool = false,
+    has_target_y: bool = false,
+    dragging: bool = false,
+    active: bool = false,
+};
+
 pub const EaseKind = enum(c_int) {
     linear = 0,
     smoothstep = 1,
@@ -126,6 +151,10 @@ inline fn clampf(v: f32, lo: f32, hi: f32) f32 {
     return @min(hi, @max(lo, v));
 }
 
+inline fn safeNonNeg(v: f32) f32 {
+    return if (math.isFinite(v) and v > 0.0) v else 0.0;
+}
+
 fn xorshift32(state: *u32) u32 {
     var x = state.*;
     if (x == 0) x = 0xA511E9B3;
@@ -170,6 +199,47 @@ pub fn springCriticalStep(x: *f32, v: *f32, target: f32, omega: f32, dt_in: f32)
     const c2 = v.* + omega * dx;
     x.* = target + e * (dx + c2 * dt);
     v.* = e * (v.* - omega * c2 * dt);
+}
+
+/// Critically damped smooth chase helper (1-line UI interpolation, no overshoot).
+pub fn smoothDamp(current_in: f32, target: f32, velocity: *f32, smooth_time_in: f32, max_speed: f32, dt_in: f32) f32 {
+    if (!math.isFinite(target)) return if (math.isFinite(current_in)) current_in else 0.0;
+    const current = if (math.isFinite(current_in)) current_in else target;
+    if (!math.isFinite(velocity.*)) velocity.* = 0.0;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return current;
+    if (!math.isFinite(smooth_time_in) or smooth_time_in <= 1e-4) {
+        velocity.* = 0.0;
+        return target;
+    }
+
+    const dt = @min(dt_in, 0.12);
+    const smooth_time = @max(smooth_time_in, 1e-4);
+    const omega = 2.0 / smooth_time;
+    const wdt = omega * dt;
+    if (wdt > 40.0) {
+        velocity.* = 0.0;
+        return target;
+    }
+
+    var change = current - target;
+    if (math.isFinite(max_speed) and max_speed > 0.0) {
+        const max_change = max_speed * smooth_time;
+        change = @min(max_change, @max(-max_change, change));
+    }
+    const clamped_target = current - change;
+
+    const e = @exp(-wdt);
+    const c2 = velocity.* + omega * change;
+    var output = clamped_target + e * (change + c2 * dt);
+    var new_vel = e * (velocity.* - omega * c2 * dt);
+
+    // Guarantee zero overshoot past original target
+    if ((target - current > 0.0) == (output > target)) {
+        output = target;
+        new_vel = 0.0;
+    }
+    velocity.* = new_vel;
+    return output;
 }
 
 /// General analytical damped harmonic oscillator (under / critical / over damped).
@@ -355,6 +425,108 @@ pub fn staggerProgress(master_t: f32, index: i32, count: i32, overlap_in: f32) f
 }
 
 // =========================================================================
+// ScrollView 1D/2D Spring Physics Helpers
+// =========================================================================
+inline fn scrollViewMaxX(sv: *const ScrollView) f32 {
+    return @max(0.0, safeNonNeg(sv.content_w) - safeNonNeg(sv.viewport_w));
+}
+
+inline fn scrollViewMaxY(sv: *const ScrollView) f32 {
+    return @max(0.0, safeNonNeg(sv.content_h) - safeNonNeg(sv.viewport_h));
+}
+
+fn snapDetent(projected: f32, max_pos: f32, snap: f32) f32 {
+    const clamped = clampf(projected, 0.0, max_pos);
+    if (!math.isFinite(snap) or snap <= 0.0) return clamped;
+    return clampf(@round(clamped / snap) * snap, 0.0, max_pos);
+}
+
+fn stepScrollAxis(
+    pos: *f32,
+    vel: *f32,
+    target: *f32,
+    has_target: *bool,
+    max_pos: f32,
+    snap: f32,
+    decel_rate: f32,
+    rubber_omega: f32,
+    target_omega: f32,
+    dt: f32,
+) bool {
+    if (!math.isFinite(pos.*)) pos.* = 0.0;
+    if (!math.isFinite(vel.*)) vel.* = 0.0;
+    const r = if (math.isFinite(decel_rate) and decel_rate > 0.1) decel_rate else 5.2;
+    const rw = if (math.isFinite(rubber_omega) and rubber_omega > 0.1) rubber_omega else 24.0;
+    const tw = if (math.isFinite(target_omega) and target_omega > 0.1) target_omega else 18.0;
+
+    if (has_target.*) {
+        const tgt = clampf(target.*, 0.0, max_pos);
+        target.* = tgt;
+        springCriticalStep(pos, vel, tgt, tw, dt);
+        if (@abs(pos.* - tgt) < 0.25 and @abs(vel.*) < 1.0) {
+            pos.* = tgt;
+            vel.* = 0.0;
+            has_target.* = false;
+            return false;
+        }
+        return true;
+    }
+
+    if (pos.* < 0.0) {
+        springCriticalStep(pos, vel, 0.0, rw, dt);
+        if (@abs(pos.*) < 0.25 and @abs(vel.*) < 1.0) {
+            pos.* = 0.0;
+            vel.* = 0.0;
+            return false;
+        }
+        return true;
+    }
+
+    if (pos.* > max_pos) {
+        springCriticalStep(pos, vel, max_pos, rw, dt);
+        if (@abs(pos.* - max_pos) < 0.25 and @abs(vel.*) < 1.0) {
+            pos.* = max_pos;
+            vel.* = 0.0;
+            return false;
+        }
+        return true;
+    }
+
+    // Engage snap-to-item detent as velocity slows down inside bounds
+    if (math.isFinite(snap) and snap > 0.0 and @abs(vel.*) < 120.0) {
+        const projected = pos.* + vel.* / r;
+        const detent = snapDetent(projected, max_pos, snap);
+        if (@abs(pos.* - detent) >= 0.25 or @abs(vel.*) >= 1.0) {
+            target.* = detent;
+            has_target.* = true;
+            springCriticalStep(pos, vel, detent, tw, dt);
+            if (@abs(pos.* - detent) < 0.25 and @abs(vel.*) < 1.0) {
+                pos.* = detent;
+                vel.* = 0.0;
+                has_target.* = false;
+                return false;
+            }
+            return true;
+        } else {
+            pos.* = detent;
+            vel.* = 0.0;
+            return false;
+        }
+    }
+
+    if (@abs(vel.*) < 1.0) {
+        vel.* = 0.0;
+        return false;
+    }
+
+    const decay = @exp(-r * dt);
+    pos.* += vel.* * (1.0 - decay) / r;
+    vel.* *= decay;
+    if (pos.* < 0.0 or pos.* > max_pos) vel.* *= 0.45;
+    return @abs(vel.*) >= 1.0 or pos.* < 0.0 or pos.* > max_pos;
+}
+
+// =========================================================================
 // C-ABI Exports (mf_anim.h)
 // =========================================================================
 export fn mf_spring_critical_step(x: ?*f32, v: ?*f32, target: f32, omega: f32, dt: f32) void {
@@ -367,6 +539,12 @@ export fn mf_spring_step(s: ?*Spring1D, target: f32, cfg: SpringConfig, dt: f32)
 
 export fn mf_spring2d_step(s: ?*Spring2D, tx: f32, ty: f32, cfg: SpringConfig, dt: f32) void {
     spring2DStep(s orelse return, tx, ty, cfg, dt);
+}
+
+export fn mf_smooth_damp(current: f32, target: f32, velocity: ?*f32, smooth_time: f32, max_speed: f32, dt: f32) f32 {
+    var local_vel: f32 = 0.0;
+    const vptr = velocity orelse &local_vel;
+    return smoothDamp(current, target, vptr, smooth_time, max_speed, dt);
 }
 
 export fn mf_spring_settled(s: ?*const Spring1D, target: f32, eps_x: f32, eps_v: f32) bool {
@@ -439,6 +617,195 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     p.vel *= decay;
     if (p.pos < p.min_pos or p.pos > p.max_pos) p.vel *= 0.45;
     return @abs(p.vel) >= 1.0 or p.pos < p.min_pos or p.pos > p.max_pos;
+}
+
+export fn mf_scroll_view_init(sv: ?*ScrollView, viewport_w: f32, viewport_h: f32, content_w: f32, content_h: f32) void {
+    const p = sv orelse return;
+    p.* = .{
+        .viewport_w = safeNonNeg(viewport_w),
+        .viewport_h = safeNonNeg(viewport_h),
+        .content_w = safeNonNeg(content_w),
+        .content_h = safeNonNeg(content_h),
+    };
+}
+
+export fn mf_scroll_view_set_bounds(sv: ?*ScrollView, viewport_w: f32, viewport_h: f32, content_w: f32, content_h: f32) void {
+    const p = sv orelse return;
+    p.viewport_w = safeNonNeg(viewport_w);
+    p.viewport_h = safeNonNeg(viewport_h);
+    p.content_w = safeNonNeg(content_w);
+    p.content_h = safeNonNeg(content_h);
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    if (p.x < 0.0 or p.x > mx or p.y < 0.0 or p.y > my) {
+        p.active = true;
+    }
+}
+
+export fn mf_scroll_view_set_snap(sv: ?*ScrollView, snap_x: f32, snap_y: f32) void {
+    const p = sv orelse return;
+    p.snap_x = safeNonNeg(snap_x);
+    p.snap_y = safeNonNeg(snap_y);
+}
+
+export fn mf_scroll_view_wheel(sv: ?*ScrollView, dx: f32, dy: f32, vel_x: f32, vel_y: f32) void {
+    const p = sv orelse return;
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    var touched = false;
+
+    if (math.isFinite(dx) and dx != 0.0) {
+        var eff_dx = dx;
+        if ((p.x < 0.0 and dx < 0.0) or (p.x > mx and dx > 0.0)) eff_dx *= 0.35;
+        p.x += eff_dx;
+        p.has_target_x = false;
+        touched = true;
+    }
+    if (math.isFinite(dy) and dy != 0.0) {
+        var eff_dy = dy;
+        if ((p.y < 0.0 and dy < 0.0) or (p.y > my and dy > 0.0)) eff_dy *= 0.35;
+        p.y += eff_dy;
+        p.has_target_y = false;
+        touched = true;
+    }
+    if (math.isFinite(vel_x) and vel_x != 0.0) {
+        p.vx = clampf(p.vx + vel_x, -25000.0, 25000.0);
+        p.has_target_x = false;
+        touched = true;
+    }
+    if (math.isFinite(vel_y) and vel_y != 0.0) {
+        p.vy = clampf(p.vy + vel_y, -25000.0, 25000.0);
+        p.has_target_y = false;
+        touched = true;
+    }
+    if (touched or p.x < 0.0 or p.x > mx or p.y < 0.0 or p.y > my) {
+        p.active = true;
+    }
+}
+
+export fn mf_scroll_view_drag_begin(sv: ?*ScrollView) void {
+    const p = sv orelse return;
+    p.dragging = true;
+    p.has_target_x = false;
+    p.has_target_y = false;
+    p.vx = 0.0;
+    p.vy = 0.0;
+    p.drag_raw_x = if (math.isFinite(p.x)) p.x else 0.0;
+    p.drag_raw_y = if (math.isFinite(p.y)) p.y else 0.0;
+    p.active = true;
+}
+
+export fn mf_scroll_view_drag_move(sv: ?*ScrollView, dx: f32, dy: f32, dt: f32) void {
+    const p = sv orelse return;
+    if (!p.dragging) mf_scroll_view_drag_begin(p);
+
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    const sdx = if (math.isFinite(dx)) dx else 0.0;
+    const sdy = if (math.isFinite(dy)) dy else 0.0;
+
+    p.drag_raw_x += sdx;
+    p.drag_raw_y += sdy;
+
+    const dim_x = @max(p.viewport_w, 100.0);
+    const dim_y = @max(p.viewport_h, 100.0);
+    const coeff = if (math.isFinite(p.rubber_coeff) and p.rubber_coeff > 0.0) p.rubber_coeff else 0.55;
+
+    if (p.drag_raw_x < 0.0) {
+        p.x = mf_rubber_band(p.drag_raw_x, dim_x, coeff);
+    } else if (p.drag_raw_x > mx) {
+        p.x = mx + mf_rubber_band(p.drag_raw_x - mx, dim_x, coeff);
+    } else {
+        p.x = p.drag_raw_x;
+    }
+
+    if (p.drag_raw_y < 0.0) {
+        p.y = mf_rubber_band(p.drag_raw_y, dim_y, coeff);
+    } else if (p.drag_raw_y > my) {
+        p.y = my + mf_rubber_band(p.drag_raw_y - my, dim_y, coeff);
+    } else {
+        p.y = p.drag_raw_y;
+    }
+
+    if (math.isFinite(dt) and dt > 1e-4) {
+        const inst_vx = clampf(sdx / dt, -25000.0, 25000.0);
+        const inst_vy = clampf(sdy / dt, -25000.0, 25000.0);
+        p.vx = p.vx * 0.6 + inst_vx * 0.4;
+        p.vy = p.vy * 0.6 + inst_vy * 0.4;
+    }
+    p.active = true;
+}
+
+export fn mf_scroll_view_drag_end(sv: ?*ScrollView, release_vx: f32, release_vy: f32) void {
+    const p = sv orelse return;
+    p.dragging = false;
+    if (math.isFinite(release_vx)) p.vx = clampf(release_vx, -25000.0, 25000.0);
+    if (math.isFinite(release_vy)) p.vy = clampf(release_vy, -25000.0, 25000.0);
+
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    const r = if (math.isFinite(p.decel_rate) and p.decel_rate > 0.1) p.decel_rate else 5.2;
+
+    if (p.snap_x > 0.0 and p.x >= 0.0 and p.x <= mx) {
+        p.target_x = snapDetent(p.x + p.vx / r, mx, p.snap_x);
+        p.has_target_x = true;
+    }
+    if (p.snap_y > 0.0 and p.y >= 0.0 and p.y <= my) {
+        p.target_y = snapDetent(p.y + p.vy / r, my, p.snap_y);
+        p.has_target_y = true;
+    }
+    p.active = true;
+}
+
+export fn mf_scroll_view_scroll_to(sv: ?*ScrollView, target_x: f32, target_y: f32, animated: bool) void {
+    const p = sv orelse return;
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    const tx = clampf(target_x, 0.0, mx);
+    const ty = clampf(target_y, 0.0, my);
+    p.dragging = false;
+
+    if (!animated) {
+        p.x = tx;
+        p.y = ty;
+        p.vx = 0.0;
+        p.vy = 0.0;
+        p.has_target_x = false;
+        p.has_target_y = false;
+        p.active = false;
+        return;
+    }
+    p.target_x = tx;
+    p.target_y = ty;
+    p.has_target_x = true;
+    p.has_target_y = true;
+    p.active = true;
+}
+
+export fn mf_scroll_view_step(sv: ?*ScrollView, dt_in: f32) bool {
+    const p = sv orelse return false;
+    if (p.dragging) {
+        p.active = true;
+        return true;
+    }
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return p.active;
+
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    if (!p.active and p.x >= 0.0 and p.x <= mx and p.y >= 0.0 and p.y <= my and !p.has_target_x and !p.has_target_y and p.vx == 0.0 and p.vy == 0.0) {
+        return false;
+    }
+
+    const dt = @min(dt_in, 0.1);
+    const ax = stepScrollAxis(&p.x, &p.vx, &p.target_x, &p.has_target_x, mx, p.snap_x, p.decel_rate, p.rubber_omega, p.target_omega, dt);
+    const ay = stepScrollAxis(&p.y, &p.vy, &p.target_y, &p.has_target_y, my, p.snap_y, p.decel_rate, p.rubber_omega, p.target_omega, dt);
+    p.active = ax or ay;
+    return p.active;
+}
+
+export fn mf_scroll_view_is_active(sv: ?*const ScrollView) bool {
+    const p = sv orelse return false;
+    return p.active;
 }
 
 fn parseEaseKind(raw: c_int) ?EaseKind {
@@ -689,15 +1056,80 @@ export fn mf_particles_confetti(pool: ?*ParticlePool, x: f32, y: f32, count: c_i
     }
 }
 
+/// 4-wide SIMD particle integrator operating on 4 active slots in parallel while
+/// preserving 100% C-ABI compatibility of MfParticlePool.items[].
+fn stepParticleBatch4(items: *[MAX_PARTICLES]Particle, idxs: [4]usize, dt: f32) bool {
+    const Vec4 = @Vector(4, f32);
+    const dt_v: Vec4 = @splat(dt);
+    const zero_v: Vec4 = @splat(0.0);
+    const one_v: Vec4 = @splat(1.0);
+
+    const p0 = &items[idxs[0]];
+    const p1 = &items[idxs[1]];
+    const p2 = &items[idxs[2]];
+    const p3 = &items[idxs[3]];
+
+    const age_v = Vec4{ p0.age, p1.age, p2.age, p3.age } + dt_v;
+    const life_v = Vec4{ p0.lifetime, p1.lifetime, p2.lifetime, p3.lifetime };
+    const drag_v = Vec4{ p0.drag, p1.drag, p2.drag, p3.drag };
+    const grav_v = Vec4{ p0.gravity, p1.gravity, p2.gravity, p3.gravity };
+
+    const d_v = @exp(-drag_v * dt_v);
+    const vx_v = Vec4{ p0.vx, p1.vx, p2.vx, p3.vx } * d_v;
+    const vy_v = Vec4{ p0.vy, p1.vy, p2.vy, p3.vy } * d_v + grav_v * dt_v;
+    const x_v = Vec4{ p0.x, p1.x, p2.x, p3.x } + vx_v * dt_v;
+    const y_v = Vec4{ p0.y, p1.y, p2.y, p3.y } + vy_v * dt_v;
+
+    const safe_life = @max(life_v, @as(Vec4, @splat(1e-5)));
+    const norm_v = age_v / safe_life;
+    const a_v = @max(zero_v, one_v - norm_v * norm_v);
+
+    const ptrs = [4]*Particle{ p0, p1, p2, p3 };
+    var any = false;
+    inline for (0..4) |lane| {
+        const pt = ptrs[lane];
+        const age_l = age_v[lane];
+        const life_l = life_v[lane];
+        if (!(age_l < life_l) or !math.isFinite(age_l) or !math.isFinite(life_l)) {
+            pt.age = age_l;
+            pt.active = false;
+        } else {
+            pt.age = age_l;
+            pt.vx = vx_v[lane];
+            pt.vy = vy_v[lane];
+            pt.x = x_v[lane];
+            pt.y = y_v[lane];
+            pt.a = a_v[lane];
+            any = true;
+        }
+    }
+    return any;
+}
+
 export fn mf_particles_step(pool: ?*ParticlePool, dt_in: f32) bool {
     const p = pool orelse return false;
     if (!math.isFinite(dt_in) or dt_in <= 0.0) return false;
     const dt = @min(dt_in, 0.05);
+
     var any = false;
-    for (&p.items) |*pt| {
-        if (!pt.active) continue;
+    var batch: [4]usize = undefined;
+    var bn: usize = 0;
+
+    for (0..MAX_PARTICLES) |idx| {
+        if (!p.items[idx].active) continue;
+        batch[bn] = idx;
+        bn += 1;
+        if (bn == 4) {
+            if (stepParticleBatch4(&p.items, batch, dt)) any = true;
+            bn = 0;
+        }
+    }
+
+    // Scalar tail for 1..3 remaining active particles
+    for (0..bn) |k| {
+        const pt = &p.items[batch[k]];
         pt.age += dt;
-        if (pt.age >= pt.lifetime) {
+        if (!(pt.age < pt.lifetime) or !math.isFinite(pt.age) or !math.isFinite(pt.lifetime)) {
             pt.active = false;
             continue;
         }
@@ -707,7 +1139,7 @@ export fn mf_particles_step(pool: ?*ParticlePool, dt_in: f32) bool {
         pt.x += pt.vx * dt;
         pt.y += pt.vy * dt;
         const norm = pt.age / pt.lifetime;
-        pt.a = 1.0 - norm * norm;
+        pt.a = @max(0.0, 1.0 - norm * norm);
         any = true;
     }
     return any;
@@ -743,7 +1175,73 @@ test "Analytical spring timestep invariance (60Hz vs 240Hz) and NaN recovery" {
     try std.testing.expect(math.isFinite(bad.x) and math.isFinite(bad.v));
 }
 
-test "Easings, Bezier, Catmull-Rom, Timeline, Scroll & Pools" {
+test "SmoothDamp convergence, max_speed cap, no-overshoot, and NaN resilience" {
+    var pos: f32 = 0.0;
+    var vel: f32 = 0.0;
+    for (0..240) |_| {
+        pos = smoothDamp(pos, 100.0, &vel, 0.12, 0.0, 1.0 / 120.0);
+        try std.testing.expect(pos <= 100.0 + 1e-5); // Never overshoots
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), pos, 1e-2);
+
+    // Max speed clamp limits single-step velocity
+    var p_cap: f32 = 0.0;
+    var v_cap: f32 = 0.0;
+    p_cap = smoothDamp(p_cap, 1000.0, &v_cap, 0.1, 50.0, 0.016);
+    try std.testing.expect(v_cap <= 55.0 and p_cap < 2.0);
+
+    // NaN/Inf resilience
+    var v_bad: f32 = math.nan(f32);
+    const r_bad = smoothDamp(math.nan(f32), 25.0, &v_bad, 0.1, math.inf(f32), 0.016);
+    try std.testing.expect(math.isFinite(r_bad) and math.isFinite(v_bad));
+}
+
+test "Spring-driven ScrollView 2D wheel, rubber-band drag, scroll_to, snap detent, and 0% idle sleep" {
+    var sv = ScrollView{};
+    mf_scroll_view_init(&sv, 400.0, 600.0, 1200.0, 3000.0);
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expect(!mf_scroll_view_step(&sv, 1.0 / 120.0));
+
+    // Wheel impulse coasts and settles to 0% idle
+    mf_scroll_view_wheel(&sv, 0.0, 20.0, 0.0, 1500.0);
+    try std.testing.expect(mf_scroll_view_is_active(&sv));
+    var steps: usize = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 600) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expect(sv.y > 200.0 and sv.y <= 2400.0);
+
+    // Drag into negative overscroll applies rubber-band resistance & springs back cleanly
+    mf_scroll_view_scroll_to(&sv, 0.0, 0.0, false);
+    mf_scroll_view_drag_begin(&sv);
+    mf_scroll_view_drag_move(&sv, 0.0, -300.0, 1.0 / 60.0);
+    try std.testing.expect(sv.y < 0.0 and sv.y > -300.0); // Rubber-banded!
+    mf_scroll_view_drag_end(&sv, 0.0, 0.0);
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 400) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sv.y, 0.5);
+
+    // Animated scroll_to reaches clamped target and settles
+    mf_scroll_view_scroll_to(&sv, 5000.0, 1000.0, true); // X clamps to max_x = 800
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 500) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expectApproxEqAbs(@as(f32, 800.0), sv.x, 0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1000.0), sv.y, 0.5);
+
+    // Snap-to-item detent settles onto exact multiple of 100pt
+    mf_scroll_view_set_snap(&sv, 0.0, 100.0);
+    mf_scroll_view_drag_begin(&sv);
+    mf_scroll_view_drag_move(&sv, 0.0, 140.0, 1.0 / 60.0);
+    mf_scroll_view_drag_end(&sv, 0.0, 100.0);
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 500) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    const rem_mod = @mod(sv.y, 100.0);
+    try std.testing.expect(rem_mod < 0.5 or rem_mod > 99.5);
+}
+
+test "Easings, Bezier, Catmull-Rom, Timeline, Scroll & SIMD ParticlePool" {
     for (std.enums.values(EaseKind)) |k| {
         try std.testing.expectApproxEqAbs(@as(f32, 0.0), ease(k, 0.0), 1e-4);
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), ease(k, 1.0), 1e-4);
@@ -761,8 +1259,17 @@ test "Easings, Bezier, Catmull-Rom, Timeline, Scroll & Pools" {
     try std.testing.expect(!mf_timeline_is_active(&tl, id));
     try std.testing.expectApproxEqAbs(@as(f32, 100.0), mf_timeline_value(&tl, id, -1.0), 1e-3);
 
+    // SIMD 4-wide particle stepping + scalar tail (e.g. 7 particles = 4 + 3, and 256 full pool)
     var pp = ParticlePool{};
     mf_particles_init(&pp, 7);
+    mf_particles_burst(&pp, 100, 200, 7, 50, 100, 5, 0.5, 400, 1, 0.5, 0.2);
+    try std.testing.expect(mf_particles_step(&pp, 0.016));
+    for (0..7) |i| {
+        try std.testing.expect(pp.items[i].active);
+        try std.testing.expect(math.isFinite(pp.items[i].x) and math.isFinite(pp.items[i].y));
+        try std.testing.expect(pp.items[i].a > 0.0 and pp.items[i].a <= 1.0);
+    }
+
     mf_particles_confetti(&pp, 400, 300, 400);
     try std.testing.expect(mf_particles_step(&pp, 0.016));
     for (0..120) |_| _ = mf_particles_step(&pp, 0.02);
