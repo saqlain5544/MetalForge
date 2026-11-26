@@ -20,6 +20,9 @@ struct MfFrameUniforms {
  *      7 = Analytic soft elevation drop shadow
  *      8 = GPU SDF Radial Progress Ring (extra.x = progress 0..1, extra.y = ring_width)
  *      9 = Animated diagonal specular shimmer bar
+ *     10 = Smooth 4-corner iridescent aurora mesh gradient + IGN micro-dither (extra.x = phase)
+ *     11 = Concentric radial spectrum visualizer / sonar ring (extra: energy, phase, thickness, harmonics)
+ *     12 = Analytic pixel-crisp CAD blueprint dot/crosshair/grid (extra: spacing, scrollX, scrollY, style)
  * ========================================================================= */
 struct MfSdfInstance {
     float4 rect;            /* x, y, w, h */
@@ -158,6 +161,53 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         return float4(col.rgb * col.a, col.a);
     }
 
+    /* Mode 11: Concentric Radial Spectrum Visualizer / Sonar Equalizer Ring */
+    if (mode == 11) {
+        float energy    = clamp(in.extra.x, 0.0f, 2.0f);
+        float phase     = in.extra.y;
+        float rw        = max(1.5f, in.extra.z > 0.0f ? in.extra.z : 3.0f);
+        float harmonics = clamp(in.extra.w > 0.0f ? round(in.extra.w) : 6.0f, 1.0f, 32.0f);
+
+        float max_r = max(4.0f, min(in.half_size.x, in.half_size.y) - 2.0f);
+        float r     = length(in.local_px);
+        float ang   = atan2(in.local_px.y, in.local_px.x);
+
+        float wave1 = sin(ang * harmonics + phase * 2.4f);
+        float wave2 = 0.5f * cos(ang * (harmonics * 2.0f) - phase * 3.6f);
+        float amp   = energy * max_r * 0.14f;
+        float base_r   = max_r * 0.68f;
+        float target_r = base_r + amp * (wave1 + wave2) * 0.65f;
+
+        /* Analytical gradient correction keeps ring thickness crisp across high harmonics */
+        float dr_dtheta = amp * 0.65f * (harmonics * cos(ang * harmonics + phase * 2.4f) -
+                                         harmonics * sin(ang * (harmonics * 2.0f) - phase * 3.6f));
+        float grad_len = sqrt(1.0f + (dr_dtheta * dr_dtheta) / max(target_r * target_r, 4.0f));
+        float d_main   = (abs(r - target_r) / grad_len) - rw * 0.5f;
+        float a_main   = 1.0f - smoothstep(-0.65f, 0.65f, d_main);
+
+        /* Inner concentric harmonic ring */
+        float inner_h = max(1.0f, round(harmonics * 0.5f));
+        float inner_r = max_r * 0.44f + amp * 0.35f * sin(ang * inner_h - phase * 1.8f);
+        float d_inner = abs(r - inner_r) - max(1.0f, rw * 0.45f) * 0.5f;
+        float a_inner = (1.0f - smoothstep(-0.65f, 0.65f, d_inner)) * (0.42f + 0.35f * clamp(energy, 0.0f, 1.0f));
+
+        /* Expanding concentric sonar pulse ring */
+        float sonar_t = fract(phase * 0.35f);
+        float sonar_r = mix(base_r, max_r, sonar_t);
+        float d_sonar = abs(r - sonar_r) - 0.85f;
+        float a_sonar = (1.0f - smoothstep(-0.65f, 0.65f, d_sonar)) * (1.0f - sonar_t) * (0.35f + 0.45f * clamp(energy, 0.0f, 1.0f));
+
+        /* Soft radial bloom around active equalizer ring */
+        float glow = exp(-max(0.0f, d_main) * (0.32f / max(rw * 0.25f, 0.5f))) * (0.26f + 0.24f * clamp(energy, 0.0f, 1.0f));
+
+        float total_a = clamp((a_main + a_inner * 0.8f + a_sonar * 0.7f + glow * 0.5f) * in.fill_color.a, 0.0f, 1.0f);
+        if (total_a <= 0.002f) discard_fragment();
+
+        float3 main_rgb = mix(in.fill_color.rgb, in.secondary_color.rgb, (0.5f + 0.5f * wave1) * 0.45f);
+        float3 out_rgb  = mix(in.secondary_color.rgb, main_rgb, clamp(a_main + glow * 0.6f, 0.0f, 1.0f));
+        return float4(out_rgb * total_a, total_a);
+    }
+
     float d = mf_sd_rbox(in.local_px, in.half_size, radius);
     float outer_alpha = 1.0f - smoothstep(-softness * 0.5f, softness * 0.5f, d);
     if (outer_alpha <= 0.001f) discard_fragment();
@@ -192,6 +242,79 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         float sweep = fract(in.time_sec * 0.65f) * 2.4f - 0.7f;
         float band = exp(-pow((uv.x - uv.y * 0.25f - sweep) * 4.5f, 2.0f));
         col.rgb = clamp(col.rgb + float3(band * 0.22f), 0.0f, 1.0f);
+    } else if (mode == 10) {
+        /* Mode 10: Smooth 4-corner iridescent aurora mesh gradient + IGN micro-dither */
+        float phase = in.extra.x + in.time_sec * 0.35f;
+        float2 uvc = clamp(uv, float2(0.0f), float2(1.0f));
+        float wx = clamp(uvc.x + 0.14f * sin(uvc.y * 3.14159265f + phase), 0.0f, 1.0f);
+        float wy = clamp(uvc.y + 0.14f * cos(uvc.x * 3.14159265f - phase * 0.8f), 0.0f, 1.0f);
+
+        float3 c00 = in.fill_color.rgb;
+        float3 c11 = in.secondary_color.rgb;
+        float3 mid = mix(c00, c11, 0.5f);
+        float3 c10 = clamp(mid + float3(0.12f * sin(phase),
+                                        0.10f * sin(phase + 2.094395f),
+                                        0.14f * sin(phase + 4.188790f)), 0.0f, 1.0f);
+        float3 c01 = clamp(mix(c11, c00, 0.35f) + float3(0.10f * cos(phase * 0.7f + 1.0f),
+                                                         0.12f * cos(phase * 0.7f + 3.1f),
+                                                         0.10f * cos(phase * 0.7f + 5.2f)), 0.0f, 1.0f);
+        float3 mesh_rgb = mix(mix(c00, c10, wx), mix(c01, c11, wx), wy);
+
+        float ribbon = exp(-pow((uvc.y - 0.5f - 0.22f * sin(uvc.x * 4.2f + phase)) * 4.0f, 2.0f));
+        mesh_rgb += float3(0.09f, 0.11f, 0.14f) * ribbon;
+
+        /* Interleaved Gradient Noise (blue-noise-like micro-dither eliminates 8-bit banding) */
+        float ign = fract(52.9829189f * fract(dot(floor(in.screen_px), float2(0.06711056f, 0.00583715f))));
+        float dither = (ign - 0.5f) / 128.0f;
+        col.rgb = clamp(mesh_rgb + float3(dither), 0.0f, 1.0f);
+        col.a = mix(in.fill_color.a, in.secondary_color.a, 0.5f);
+    } else if (mode == 12) {
+        /* Mode 12: Analytic pixel-crisp CAD/Studio blueprint dot & crosshair grid */
+        float spacing = max(4.0f, in.extra.x > 0.0f ? in.extra.x : 24.0f);
+        float2 p = in.local_px + in.half_size + in.extra.yz;
+        float2 cell = p - spacing * round(p / spacing);
+        float2 ad = abs(cell);
+        float px_w = max(0.5f, length(fwidth(p)) * 0.5f);
+        float style = in.extra.w;
+        float pattern = 0.0f;
+
+        if (style < 0.5f) {
+            /* Dot matrix with subtle major 4x4 anchor dots */
+            float dot_r = max(0.85f, px_w * 1.15f);
+            float d_dot = length(cell) - dot_r;
+            pattern = 1.0f - smoothstep(-px_w * 0.6f, px_w * 0.6f, d_dot);
+            float major_sp = spacing * 4.0f;
+            float2 mcell = p - major_sp * round(p / major_sp);
+            float d_mdot = length(mcell) - (dot_r * 1.55f);
+            float major_dot = 1.0f - smoothstep(-px_w * 0.6f, px_w * 0.6f, d_mdot);
+            pattern = max(pattern * 0.65f, major_dot);
+        } else if (style < 1.5f) {
+            /* Crosshair ticks at intersections + subtle minor grid lines */
+            float arm = min(spacing * 0.22f, 5.0f);
+            float half_lw = max(0.45f, px_w * 0.55f);
+            float h_arm = (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, ad.y - half_lw)) *
+                          (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, ad.x - arm));
+            float v_arm = (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, ad.x - half_lw)) *
+                          (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, ad.y - arm));
+            float cross = max(h_arm, v_arm);
+            float line_d = min(ad.x, ad.y) - half_lw * 0.8f;
+            float minor_line = (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, line_d)) * 0.28f;
+            pattern = max(minor_line, cross);
+        } else {
+            /* Full minor + 4x4 major blueprint line grid */
+            float half_lw = max(0.42f, px_w * 0.5f);
+            float d_minor = min(ad.x, ad.y) - half_lw;
+            float minor_g = (1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, d_minor)) * 0.42f;
+            float major_sp = spacing * 4.0f;
+            float2 mcell = p - major_sp * round(p / major_sp);
+            float d_major = min(abs(mcell.x), abs(mcell.y)) - (half_lw * 1.35f);
+            float major_g = 1.0f - smoothstep(-px_w * 0.5f, px_w * 0.5f, d_major);
+            pattern = max(minor_g, major_g);
+        }
+
+        float grid_a = clamp(pattern * in.secondary_color.a, 0.0f, 1.0f);
+        col.rgb = mix(col.rgb, in.secondary_color.rgb, grid_a);
+        col.a = max(col.a, grid_a);
     }
 
     if (border_w > 0.01f && in.border_color.a > 0.001f) {
