@@ -38,7 +38,7 @@ pub const FrameArena = extern struct {
 
     /// Swaps ping-pong buffers in O(1) and resets the newly active frame's offset.
     pub fn swapFrames(self: *FrameArena) void {
-        self.active_idx ^= 1;
+        self.active_idx = (self.active_idx ^ 1) & 1;
         self.offset[self.active_idx] = 0;
         self.total_swaps += 1;
     }
@@ -46,10 +46,12 @@ pub const FrameArena = extern struct {
     pub fn allocRaw(self: *FrameArena, size: usize, align_in: usize) ?[*]u8 {
         const idx = self.active_idx & 1;
         const base = self.buf[idx] orelse return null;
-        if (size == 0) return null;
+        if (size == 0 or self.offset[idx] > self.capacity_per_frame) return null;
         const al = if (align_in == 0) @as(usize, 8) else align_in;
+        if (!std.math.isPowerOfTwo(al)) return null;
         const cur_addr = @intFromPtr(base) + self.offset[idx];
-        const aligned_addr = std.mem.alignForward(usize, cur_addr, al);
+        const sum = std.math.add(usize, cur_addr, al - 1) catch return null;
+        const aligned_addr = sum & ~(al - 1);
         const rel = aligned_addr - @intFromPtr(base);
         if (rel > self.capacity_per_frame or size > self.capacity_per_frame - rel) return null;
         const new_off = rel + size;
@@ -159,14 +161,14 @@ pub fn FixedPool(comptime T: type, comptime cap: usize) type {
         }
 
         pub fn get(self: *Self, h: Handle) ?*T {
-            if (h.index >= cap) return null;
+            if (!self.initialized or h.index >= cap) return null;
             const slot = &self.slots[h.index];
             if (!slot.alive or slot.gen != h.gen) return null;
             return &slot.item;
         }
 
         pub fn release(self: *Self, h: Handle) bool {
-            if (h.index >= cap) return false;
+            if (!self.initialized or h.index >= cap) return false;
             const slot = &self.slots[h.index];
             if (!slot.alive or slot.gen != h.gen) return false;
             slot.alive = false;
@@ -269,4 +271,18 @@ test "FixedPool generational handles prevent stale use-after-free" {
     _ = pool.release(h2);
     _ = pool.release(h3);
     try std.testing.expectEqual(@as(usize, 0), pool.live_count);
+}
+
+test "Regression: FrameArena non-pow2 alignment & FixedPool uninitialized get/release safety" {
+    var fa = FrameArena.init(256).?;
+    defer fa.deinit();
+    try std.testing.expect(fa.allocRaw(16, 3) == null);
+    try std.testing.expect(fa.allocRaw(16, 6) == null);
+    try std.testing.expect(fa.allocRaw(16, @as(usize, 1) << 63) == null);
+
+    // Default-constructed FixedPool before first acquire() must safely return null/false
+    var uninit_pool = FixedPool(u32, 8){};
+    const fake_handle = FixedPool(u32, 8).Handle{ .index = 0, .gen = 1 };
+    try std.testing.expect(uninit_pool.get(fake_handle) == null);
+    try std.testing.expect(!uninit_pool.release(fake_handle));
 }

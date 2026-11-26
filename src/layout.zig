@@ -33,36 +33,44 @@ pub fn pad(r: Rect, p: EdgeInsets) Rect {
 }
 
 pub fn splitTop(rem: *Rect, height: f32, gap: f32) Rect {
-    const h = @min(rem.h, @max(0.0, height));
-    const top = Rect{ .x = rem.x, .y = rem.y, .w = rem.w, .h = h };
-    const adv = @min(rem.h, h + gap);
+    const rem_h = @max(0.0, rem.h);
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const h = @min(rem_h, if (std.math.isFinite(height)) @max(0.0, height) else 0.0);
+    const top = Rect{ .x = rem.x, .y = rem.y, .w = @max(0.0, rem.w), .h = h };
+    const adv = @min(rem_h, h + safe_gap);
     rem.y += adv;
-    rem.h -= adv;
+    rem.h = rem_h - adv;
     return top;
 }
 
 pub fn splitBottom(rem: *Rect, height: f32, gap: f32) Rect {
-    const h = @min(rem.h, @max(0.0, height));
-    const bot = Rect{ .x = rem.x, .y = rem.y + rem.h - h, .w = rem.w, .h = h };
-    const adv = @min(rem.h, h + gap);
-    rem.h -= adv;
+    const rem_h = @max(0.0, rem.h);
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const h = @min(rem_h, if (std.math.isFinite(height)) @max(0.0, height) else 0.0);
+    const bot = Rect{ .x = rem.x, .y = rem.y + rem_h - h, .w = @max(0.0, rem.w), .h = h };
+    const adv = @min(rem_h, h + safe_gap);
+    rem.h = rem_h - adv;
     return bot;
 }
 
 pub fn splitLeft(rem: *Rect, width: f32, gap: f32) Rect {
-    const w = @min(rem.w, @max(0.0, width));
-    const left = Rect{ .x = rem.x, .y = rem.y, .w = w, .h = rem.h };
-    const adv = @min(rem.w, w + gap);
+    const rem_w = @max(0.0, rem.w);
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const w = @min(rem_w, if (std.math.isFinite(width)) @max(0.0, width) else 0.0);
+    const left = Rect{ .x = rem.x, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
+    const adv = @min(rem_w, w + safe_gap);
     rem.x += adv;
-    rem.w -= adv;
+    rem.w = rem_w - adv;
     return left;
 }
 
 pub fn splitRight(rem: *Rect, width: f32, gap: f32) Rect {
-    const w = @min(rem.w, @max(0.0, width));
-    const right = Rect{ .x = rem.x + rem.w - w, .y = rem.y, .w = w, .h = rem.h };
-    const adv = @min(rem.w, w + gap);
-    rem.w -= adv;
+    const rem_w = @max(0.0, rem.w);
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const w = @min(rem_w, if (std.math.isFinite(width)) @max(0.0, width) else 0.0);
+    const right = Rect{ .x = rem.x + rem_w - w, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
+    const adv = @min(rem_w, w + safe_gap);
+    rem.w = rem_w - adv;
     return right;
 }
 
@@ -78,40 +86,42 @@ pub fn center(outer: Rect, w: f32, h: f32) Rect {
 pub fn hstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
-    const total_gap = gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
     const avail = @max(0.0, bounds.w - total_gap);
     var sum_w: f32 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         sum_w += w;
     }
-    if (sum_w <= 0.0) sum_w = @floatFromInt(n);
+    if (!std.math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
     var cur_x = bounds.x;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         const cw = avail * (w / sum_w);
         out[i] = .{ .x = cur_x, .y = bounds.y, .w = cw, .h = bounds.h };
-        cur_x += cw + gap;
+        cur_x += cw + safe_gap;
     }
 }
 
 pub fn vstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
-    const total_gap = gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
+    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
     const avail = @max(0.0, bounds.h - total_gap);
     var sum_w: f32 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         sum_w += w;
     }
-    if (sum_w <= 0.0) sum_w = @floatFromInt(n);
+    if (!std.math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
     var cur_y = bounds.y;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         const ch = avail * (w / sum_w);
         out[i] = .{ .x = bounds.x, .y = cur_y, .w = bounds.w, .h = ch };
-        cur_y += ch + gap;
+        cur_y += ch + safe_gap;
     }
 }
 
@@ -254,4 +264,18 @@ test "Comptime UndoStack push, undo, redo and bounded rollover" {
     hist.push(99); // Branch truncates redo tail
     try std.testing.expect(!hist.canRedo());
     try std.testing.expectEqual(@as(?i32, 2), hist.undo());
+}
+
+test "Regression: split negative gap and hstack/vstack Inf weights" {
+    var rem = Rect{ .x = 0, .y = 0, .w = 100, .h = 100 };
+    const top = splitTop(&rem, 30, -50);
+    try std.testing.expectEqual(@as(f32, 30), top.h);
+    try std.testing.expectEqual(@as(f32, 30), rem.y);
+    try std.testing.expectEqual(@as(f32, 70), rem.h);
+
+    var cols: [2]Rect = undefined;
+    const w_inf = [_]f32{ std.math.inf(f32), 1.0 };
+    hstack(.{ .x = 0, .y = 0, .w = 200, .h = 50 }, &w_inf, 2, 0, &cols);
+    try std.testing.expect(std.math.isFinite(cols[0].w) and std.math.isFinite(cols[1].w));
+    try std.testing.expectApproxEqAbs(@as(f32, 100), cols[0].w, 1e-3);
 }

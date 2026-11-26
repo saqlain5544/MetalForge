@@ -64,51 +64,56 @@ pub const Tree = extern struct {
 
     pub fn findById(self: *const Tree, id: u64) i32 {
         if (id == 0) return -1;
-        for (0..self.count) |i| {
+        const n_nodes = @min(self.count, MAX_NODES);
+        for (0..n_nodes) |i| {
             if (self.nodes[i].id == id) return @intCast(i);
         }
         return -1;
     }
 
     pub fn focusNext(self: *Tree) u64 {
-        if (self.count == 0) return 0;
+        const n_nodes = @min(self.count, MAX_NODES);
+        if (n_nodes == 0) return 0;
         self.keyboard_nav_active = true;
         const cur = self.findById(self.focused_id);
         var start: usize = if (cur >= 0) @as(usize, @intCast(cur)) + 1 else 0;
-        for (0..self.count) |_| {
-            const idx = start % self.count;
+        for (0..n_nodes) |_| {
+            const idx = start % n_nodes;
             const n = &self.nodes[idx];
-            if (n.focusable and !n.disabled) {
+            if (n.id != 0 and n.focusable and !n.disabled) {
                 self.focused_id = n.id;
                 return n.id;
             }
             start += 1;
         }
+        self.focused_id = 0;
         return 0;
     }
 
     pub fn focusPrev(self: *Tree) u64 {
-        if (self.count == 0) return 0;
+        const n_nodes = @min(self.count, MAX_NODES);
+        if (n_nodes == 0) return 0;
         self.keyboard_nav_active = true;
         const cur = self.findById(self.focused_id);
-        var idx: usize = if (cur > 0) @as(usize, @intCast(cur)) - 1 else self.count - 1;
-        for (0..self.count) |_| {
+        var idx: usize = if (cur > 0) @as(usize, @intCast(cur)) - 1 else n_nodes - 1;
+        for (0..n_nodes) |_| {
             const n = &self.nodes[idx];
-            if (n.focusable and !n.disabled) {
+            if (n.id != 0 and n.focusable and !n.disabled) {
                 self.focused_id = n.id;
                 return n.id;
             }
-            idx = if (idx == 0) self.count - 1 else idx - 1;
+            idx = if (idx == 0) n_nodes - 1 else idx - 1;
         }
+        self.focused_id = 0;
         return 0;
     }
 
     pub fn hitTest(self: *const Tree, x: f32, y: f32) i32 {
-        var i: usize = self.count;
+        var i: usize = @min(self.count, MAX_NODES);
         while (i > 0) {
             i -= 1;
             const n = &self.nodes[i];
-            if (x >= n.x and x <= n.x + n.w and y >= n.y and y <= n.y + n.h) {
+            if (n.w > 0 and n.h > 0 and x >= n.x and x <= n.x + n.w and y >= n.y and y <= n.y + n.h) {
                 return @intCast(i);
             }
         }
@@ -212,4 +217,14 @@ test "Accessibility focus traversal wraps, skips disabled/non-focusable, and hit
 
     try std.testing.expectEqual(@as(i32, 3), tree.hitTest(50, 120));
     try std.testing.expectEqual(@as(i32, -1), tree.hitTest(500, 500));
+}
+
+test "Regression: a11y skips id=0 nodes in focus traversal and zero-area nodes in hitTest" {
+    var tree = Tree{};
+    _ = tree.push(.{ .id = 0, .role = .button, .x = 0, .y = 0, .w = 0, .h = 0, .focusable = true });
+    _ = tree.push(.{ .id = 99, .role = .button, .x = 10, .y = 10, .w = 50, .h = 20, .focusable = true });
+    try std.testing.expectEqual(@as(u64, 99), tree.focusNext());
+    try std.testing.expectEqual(@as(u64, 99), tree.focusPrev());
+    try std.testing.expectEqual(@as(i32, -1), tree.hitTest(0, 0));
+    try std.testing.expectEqual(@as(i32, 1), tree.hitTest(20, 20));
 }

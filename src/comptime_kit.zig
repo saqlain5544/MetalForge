@@ -23,8 +23,8 @@ pub const EASING_LUT: [NUM_EASINGS][LUT_STEPS + 1]f32 = blk: {
 
 pub fn easeFast(kind: anim.EaseKind, t_in: f32) f32 {
     const k: usize = @intCast(@intFromEnum(kind));
-    if (k >= NUM_EASINGS) return t_in;
-    const t = @min(1.0, @max(0.0, t_in));
+    if (k >= NUM_EASINGS) return if (std.math.isFinite(t_in)) t_in else 0.0;
+    const t = if (std.math.isFinite(t_in)) @min(1.0, @max(0.0, t_in)) else 0.0;
     const scaled = t * @as(f32, LUT_STEPS);
     const idx: usize = @intFromFloat(scaled);
     if (idx >= LUT_STEPS) return EASING_LUT[k][LUT_STEPS];
@@ -78,7 +78,7 @@ comptime {
 /// =========================================================================
 pub fn stepSpringBatch(xs: []f32, vs: []f32, targets: []const f32, omega: f32, dt_in: f32) void {
     const n = @min(xs.len, @min(vs.len, targets.len));
-    if (n == 0 or dt_in <= 0.0) return;
+    if (n == 0 or !std.math.isFinite(dt_in) or dt_in <= 0.0 or !std.math.isFinite(omega)) return;
     const dt = @min(dt_in, 0.12);
     const wdt = omega * dt;
 
@@ -113,7 +113,7 @@ pub fn stepSpringBatch(xs: []f32, vs: []f32, targets: []const f32, omega: f32, d
 // C-ABI Exports (mf_memory.h)
 // =========================================================================
 export fn mf_ease_fast(ease_kind: c_int, t: f32) f32 {
-    if (ease_kind < 0 or ease_kind >= NUM_EASINGS) return t;
+    if (ease_kind < 0 or ease_kind >= NUM_EASINGS) return if (std.math.isFinite(t)) @min(1.0, @max(0.0, t)) else 0.0;
     return easeFast(@enumFromInt(ease_kind), t);
 }
 
@@ -153,5 +153,19 @@ test "4-wide NEON SIMD batch spring matches scalar analytical solver across 78 k
     for (0..78) |i| {
         try std.testing.expectApproxEqAbs(x_scal[i], x_simd[i], 1e-5);
         try std.testing.expectApproxEqAbs(v_scal[i], v_simd[i], 1e-4);
+    }
+}
+
+test "Regression: easeFast and stepSpringBatch reject NaN/Inf cleanly" {
+    try std.testing.expect(std.math.isFinite(easeFast(.out_cubic, std.math.nan(f32))));
+    try std.testing.expect(std.math.isFinite(mf_ease_fast(-1, std.math.nan(f32))));
+
+    var xs = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    var vs = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    const tgts = [_]f32{ 10.0, 10.0, 10.0, 10.0 };
+    stepSpringBatch(&xs, &vs, &tgts, std.math.nan(f32), 0.016);
+    stepSpringBatch(&xs, &vs, &tgts, 32.0, std.math.nan(f32));
+    for (xs, vs) |x, v| {
+        try std.testing.expect(std.math.isFinite(x) and std.math.isFinite(v));
     }
 }

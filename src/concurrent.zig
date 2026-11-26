@@ -33,9 +33,9 @@ pub fn SpscRing(comptime T: type, comptime cap_pow2: usize) type {
         }
 
         pub fn len(self: *const Self) usize {
-            const h = @atomicLoad(usize, &self.head, .acquire);
             const t = @atomicLoad(usize, &self.tail, .acquire);
-            return h -% t;
+            const h = @atomicLoad(usize, &self.head, .acquire);
+            return @min(h -% t, cap_pow2);
         }
     };
 }
@@ -144,12 +144,18 @@ pub const JobPool = struct {
                 break;
             };
         }
+        if (pool.worker_count == 0) {
+            std.heap.page_allocator.destroy(pool);
+            return null;
+        }
         return pool;
     }
 
     pub fn destroy(self: *JobPool) void {
-        self.waitIdle();
+        self.lock.lock();
         @atomicStore(u32, &self.shutdown, 1, .release);
+        self.lock.unlock();
+        self.waitIdle();
         for (0..self.worker_count) |i| {
             if (self.threads[i]) |t| t.join();
         }
@@ -159,7 +165,7 @@ pub const JobPool = struct {
     pub fn submit(self: *JobPool, func: JobFn, ctx: ?*anyopaque) bool {
         if (@atomicLoad(u32, &self.shutdown, .acquire) != 0) return false;
         self.lock.lock();
-        if (self.q_count >= QUEUE_CAP) {
+        if (@atomicLoad(u32, &self.shutdown, .acquire) != 0 or self.q_count >= QUEUE_CAP) {
             self.lock.unlock();
             return false;
         }
@@ -190,7 +196,7 @@ pub const JobPool = struct {
 
             if (job) |j| {
                 j.func(j.ctx);
-                _ = @atomicRmw(u32, &self.in_flight, .Sub, 1, .release);
+                _ = @atomicRmw(u32, &self.in_flight, .Sub, 1, .acq_rel);
             } else {
                 if (@atomicLoad(u32, &self.shutdown, .acquire) != 0) return;
                 std.Thread.yield() catch {};
@@ -336,4 +342,36 @@ test "JobPool persistent worker threads execute 256 parallel tasks cleanly" {
     }
     pool.waitIdle();
     try std.testing.expectEqual(@as(u32, 256), @atomicLoad(u32, &counter, .acquire));
+}
+
+test "Regression: SpscRing len() stays bounded in 0..cap under concurrent push/pop" {
+    var ring = SpscRing(u64, 64){};
+    var done: u32 = 0;
+
+    const producer = try std.Thread.spawn(.{}, struct {
+        fn run(r: *SpscRing(u64, 64), flag: *u32) void {
+            var i: u64 = 0;
+            while (i < 20_000) {
+                if (r.push(i)) i += 1 else std.Thread.yield() catch {};
+            }
+            @atomicStore(u32, flag, 1, .release);
+        }
+    }.run, .{ &ring, &done });
+
+    const consumer = try std.Thread.spawn(.{}, struct {
+        fn run(r: *SpscRing(u64, 64)) void {
+            var got: u64 = 0;
+            while (got < 20_000) {
+                if (r.pop() != null) got += 1 else std.Thread.yield() catch {};
+            }
+        }
+    }.run, .{&ring});
+
+    while (@atomicLoad(u32, &done, .acquire) == 0) {
+        const l = ring.len();
+        try std.testing.expect(l <= 64);
+    }
+    producer.join();
+    consumer.join();
+    try std.testing.expectEqual(@as(usize, 0), ring.len());
 }

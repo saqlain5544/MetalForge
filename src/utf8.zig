@@ -108,7 +108,7 @@ pub fn prevCluster(bytes: []const u8, byte_index: usize) usize {
     var prev_zwj = false;
 
     while (i < limit) {
-        const d = decodeOne(bytes[i..limit]);
+        const d = decodeOne(bytes[i..]);
         if (d.len == 0) break;
         const is_ext = (i > 0) and (isCombining(d.cp) or prev_zwj);
         if (!is_ext) {
@@ -153,11 +153,10 @@ pub fn truncateClusters(bytes: []const u8, max_clusters: usize, out: []u8) usize
         i = next;
     }
 
-    if (i >= bytes.len) {
-        const n = @min(bytes.len, out.len - 1);
-        @memcpy(out[0..n], bytes[0..n]);
-        out[n] = 0;
-        return n;
+    if (i >= bytes.len and bytes.len < out.len) {
+        @memcpy(out[0..bytes.len], bytes);
+        out[bytes.len] = 0;
+        return bytes.len;
     }
 
     const avail = if (out.len > ellipsis.len + 1) out.len - ellipsis.len - 1 else 0;
@@ -167,7 +166,7 @@ pub fn truncateClusters(bytes: []const u8, max_clusters: usize, out: []u8) usize
         var walk: usize = 0;
         while (walk < cut) {
             const nxt = nextCluster(bytes, walk);
-            if (nxt > cut) break;
+            if (nxt <= walk or nxt > cut) break;
             walk = nxt;
         }
         cut = walk;
@@ -191,7 +190,16 @@ pub fn bidiIsolate(bytes: []const u8, out: []u8) usize {
         return 0;
     }
     const max_body = out.len - fsi.len - pdi.len - 1;
-    const body_len = @min(bytes.len, max_body);
+    var body_len = @min(bytes.len, max_body);
+    if (body_len < bytes.len) {
+        var walk: usize = 0;
+        while (walk < body_len) {
+            const nxt = nextCluster(bytes, walk);
+            if (nxt <= walk or nxt > body_len) break;
+            walk = nxt;
+        }
+        body_len = walk;
+    }
     @memcpy(out[0..fsi.len], fsi);
     @memcpy(out[fsi.len .. fsi.len + body_len], bytes[0..body_len]);
     @memcpy(out[fsi.len + body_len .. fsi.len + body_len + pdi.len], pdi);
@@ -285,4 +293,24 @@ test "Mixed Latin + Arabic + Emoji + BiDi isolation" {
     const n = bidiIsolate("صف الارتكاز", &iso);
     try std.testing.expect(std.mem.startsWith(u8, iso[0..n], "\xE2\x81\xA8"));
     try std.testing.expect(std.mem.endsWith(u8, iso[0..n], "\xE2\x81\xA9"));
+}
+
+test "Regression: truncateClusters & bidiIsolate never split UTF-8/clusters on small buffers" {
+    const vocalized = "بِالْعَمَلِ"; // 22 bytes, 6 clusters
+    // Small output buffer when max_clusters >= cluster_count must still truncate on valid cluster boundary
+    var small: [10]u8 = undefined;
+    const n1 = truncateClusters(vocalized, 20, &small);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(small[0..n1]));
+    try std.testing.expect(std.mem.endsWith(u8, small[0..n1], "\xE2\x80\xA6"));
+
+    // bidiIsolate on small buffer must preserve valid UTF-8 and PDI terminator
+    var small_iso: [12]u8 = undefined; // FSI(3) + body(<=5) + PDI(3) + NUL(1)
+    const n2 = bidiIsolate(vocalized, &small_iso);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(small_iso[0..n2]));
+    try std.testing.expect(std.mem.startsWith(u8, small_iso[0..n2], "\xE2\x81\xA8"));
+    try std.testing.expect(std.mem.endsWith(u8, small_iso[0..n2], "\xE2\x81\xA9"));
+
+    // prevCluster from inside a multi-byte combining mark returns start of the whole cluster
+    const ba_kasra = "بِ"; // 4 bytes: ba(2) + kasra(2)
+    try std.testing.expectEqual(@as(usize, 0), prevCluster(ba_kasra, 3));
 }

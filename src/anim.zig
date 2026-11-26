@@ -145,7 +145,14 @@ pub fn springCriticalStep(x: *f32, v: *f32, target: f32, omega: f32, dt_in: f32)
     if (!math.isFinite(target)) return;
     if (!math.isFinite(x.*)) x.* = target;
     if (!math.isFinite(v.*)) v.* = 0.0;
-    if (dt_in <= 0.0) return;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return;
+    if (!math.isFinite(omega)) {
+        if (omega > 0.0) {
+            x.* = target;
+            v.* = 0.0;
+        }
+        return;
+    }
     const dt = @min(dt_in, 0.12);
     if (omega <= 0.001) {
         x.* = target;
@@ -170,7 +177,8 @@ pub fn springStep(s: *Spring1D, target: f32, cfg: SpringConfig, dt_in: f32) void
     if (!math.isFinite(target)) return;
     if (!math.isFinite(s.x)) s.x = target;
     if (!math.isFinite(s.v)) s.v = 0.0;
-    if (dt_in <= 0.0) return;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return;
+    if (!math.isFinite(cfg.omega) or !math.isFinite(cfg.zeta)) return;
     const dt = @min(dt_in, 0.12);
 
     const w = cfg.omega;
@@ -188,6 +196,11 @@ pub fn springStep(s: *Spring1D, target: f32, cfg: SpringConfig, dt_in: f32) void
     const dx = s.x - target;
     const v0 = s.v;
     if (z < 1.0) {
+        if (z * w * dt > 40.0) {
+            s.x = target;
+            s.v = 0.0;
+            return;
+        }
         const wd = w * @sqrt(1.0 - z * z);
         const decay = @exp(-z * w * dt);
         const a_coeff = dx;
@@ -197,13 +210,20 @@ pub fn springStep(s: *Spring1D, target: f32, cfg: SpringConfig, dt_in: f32) void
         s.x = target + decay * (a_coeff * c + b_coeff * sn);
         s.v = decay * ((b_coeff * wd - z * w * a_coeff) * c - (a_coeff * wd + z * w * b_coeff) * sn);
     } else {
-        const sq = @sqrt(z * z - 1.0);
-        const r1 = -w * (z - sq);
-        const r2 = -w * (z + sq);
+        const z_clamped = @min(z, 1e6);
+        const sq = @sqrt(z_clamped * z_clamped - 1.0);
+        const z_plus_sq = z_clamped + sq;
+        const r1 = -w / z_plus_sq;
+        const r2 = -w * z_plus_sq;
+        if (-r1 * dt > 40.0) {
+            s.x = target;
+            s.v = 0.0;
+            return;
+        }
         const c2 = (v0 - r1 * dx) / (r2 - r1);
         const c1 = dx - c2;
         const e1 = @exp(r1 * dt);
-        const e2 = @exp(r2 * dt);
+        const e2 = @exp(@max(r2 * dt, -80.0));
         s.x = target + c1 * e1 + c2 * e2;
         s.v = c1 * r1 * e1 + c2 * r2 * e2;
     }
@@ -217,7 +237,8 @@ pub fn spring2DStep(s: *Spring2D, tx: f32, ty: f32, cfg: SpringConfig, dt_in: f3
     if (!math.isFinite(s.y)) s.y = ty;
     if (!math.isFinite(s.vx)) s.vx = 0;
     if (!math.isFinite(s.vy)) s.vy = 0;
-    if (dt_in <= 0.0) return;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return;
+    if (!math.isFinite(cfg.omega) or !math.isFinite(cfg.zeta)) return;
     const dt = @min(dt_in, 0.12);
 
     const w = cfg.omega;
@@ -235,6 +256,13 @@ pub fn spring2DStep(s: *Spring2D, tx: f32, ty: f32, cfg: SpringConfig, dt_in: f3
     }
     const dx = pos - tgt;
     if (@abs(z - 1.0) < 1e-4) {
+        if (w * dt > 40.0) {
+            s.x = tx;
+            s.y = ty;
+            s.vx = 0;
+            s.vy = 0;
+            return;
+        }
         const e: Vec2 = @splat(@exp(-w * dt));
         const wv: Vec2 = @splat(w);
         const dtv: Vec2 = @splat(dt);
@@ -366,20 +394,22 @@ export fn mf_scroll_init(sp: ?*ScrollPhysics, min_pos: f32, max_pos: f32) void {
 
 export fn mf_scroll_impulse(sp: ?*ScrollPhysics, delta_pos: f32, velocity_kick: f32) void {
     const p = sp orelse return;
-    p.pos += delta_pos;
-    p.vel = velocity_kick;
+    if (math.isFinite(delta_pos)) p.pos += delta_pos;
+    if (math.isFinite(velocity_kick)) p.vel = velocity_kick;
 }
 
 export fn mf_rubber_band(offset: f32, dimension: f32, coeff: f32) f32 {
-    if (dimension <= 1.0) return 0.0;
+    if (!math.isFinite(offset) or !math.isFinite(dimension) or dimension <= 1.0) return 0.0;
     const sign: f32 = if (offset < 0.0) -1.0 else 1.0;
-    const c = if (coeff > 0.0) coeff else 0.55;
+    const c = if (math.isFinite(coeff) and coeff > 0.0) coeff else 0.55;
     return sign * (1.0 - (1.0 / ((@abs(offset) * c / dimension) + 1.0))) * dimension;
 }
 
 export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     const p = sp orelse return false;
-    if (dt_in <= 0.0) return false;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return false;
+    if (!math.isFinite(p.pos)) p.pos = p.min_pos;
+    if (!math.isFinite(p.vel)) p.vel = 0.0;
     const dt = @min(dt_in, 0.1);
     if (p.pos < p.min_pos) {
         springCriticalStep(&p.pos, &p.vel, p.min_pos, p.rubber_omega, dt);
@@ -403,7 +433,7 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
         p.vel = 0.0;
         return false;
     }
-    const r = if (p.decel_rate > 0.1) p.decel_rate else 5.2;
+    const r = if (math.isFinite(p.decel_rate) and p.decel_rate > 0.1) p.decel_rate else 5.2;
     const decay = @exp(-r * dt);
     p.pos += p.vel * (1.0 - decay) / r;
     p.vel *= decay;
@@ -411,7 +441,13 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     return @abs(p.vel) >= 1.0 or p.pos < p.min_pos or p.pos > p.max_pos;
 }
 
-export fn mf_ease(kind: EaseKind, t: f32) f32 {
+fn parseEaseKind(raw: c_int) ?EaseKind {
+    if (raw < 0 or raw > @intFromEnum(EaseKind.out_elastic)) return null;
+    return @enumFromInt(raw);
+}
+
+export fn mf_ease(kind_raw: c_int, t: f32) f32 {
+    const kind = parseEaseKind(kind_raw) orelse return clampf(t, 0.0, 1.0);
     return ease(kind, t);
 }
 export fn mf_cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32, t: f32) f32 {
@@ -449,8 +485,8 @@ fn timelineAlloc(tl: *Timeline, from: f32, to: f32, duration: f32, delay: f32, e
         .to = to,
         .value = from,
         .elapsed = 0.0,
-        .delay = @max(delay, 0.0),
-        .duration = @max(duration, 0.001),
+        .delay = if (math.isFinite(delay)) @max(delay, 0.0) else 0.0,
+        .duration = if (math.isFinite(duration)) @max(duration, 0.001) else 0.001,
         .ease = ek,
         .active = true,
         .loop = loop,
@@ -459,11 +495,13 @@ fn timelineAlloc(tl: *Timeline, from: f32, to: f32, duration: f32, delay: f32, e
     return id;
 }
 
-export fn mf_timeline_start(tl: ?*Timeline, from: f32, to: f32, duration: f32, delay: f32, ek: EaseKind) u32 {
+export fn mf_timeline_start(tl: ?*Timeline, from: f32, to: f32, duration: f32, delay: f32, ek_raw: c_int) u32 {
+    const ek = parseEaseKind(ek_raw) orelse .linear;
     return timelineAlloc(tl orelse return 0, from, to, duration, delay, ek, false, false);
 }
 
-export fn mf_timeline_start_loop(tl: ?*Timeline, from: f32, to: f32, duration: f32, ek: EaseKind, ping_pong: bool) u32 {
+export fn mf_timeline_start_loop(tl: ?*Timeline, from: f32, to: f32, duration: f32, ek_raw: c_int, ping_pong: bool) u32 {
+    const ek = parseEaseKind(ek_raw) orelse .linear;
     return timelineAlloc(tl orelse return 0, from, to, duration, 0.0, ek, true, ping_pong);
 }
 
@@ -498,7 +536,7 @@ export fn mf_timeline_is_active(tl: ?*const Timeline, id: u32) bool {
 
 export fn mf_timeline_tick(tl: ?*Timeline, dt: f32) bool {
     const p = tl orelse return false;
-    if (dt <= 0.0) return false;
+    if (!math.isFinite(dt) or dt <= 0.0) return false;
     var any = false;
     for (&p.slots) |*tw| {
         if (!tw.active) continue;
@@ -509,11 +547,13 @@ export fn mf_timeline_tick(tl: ?*Timeline, dt: f32) bool {
             any = true;
             continue;
         }
-        var norm = t_eff / tw.duration;
+        const dur = @max(tw.duration, 0.001);
+        var norm = t_eff / dur;
         if (norm >= 1.0) {
             if (tw.loop) {
-                tw.elapsed = @mod(t_eff, tw.duration) + tw.delay;
-                if (tw.ping_pong) std.mem.swap(f32, &tw.from, &tw.to);
+                const cycles_f = @floor(norm);
+                tw.elapsed = @mod(t_eff, dur) + tw.delay;
+                if (tw.ping_pong and @mod(cycles_f, 2.0) >= 1.0) std.mem.swap(f32, &tw.from, &tw.to);
                 norm = @mod(norm, 1.0);
                 tw.value = tw.from + (tw.to - tw.from) * ease(tw.ease, norm);
                 any = true;
@@ -531,19 +571,22 @@ export fn mf_timeline_tick(tl: ?*Timeline, dt: f32) bool {
 
 export fn mf_shake_trigger(sh: ?*Shake, amount: f32, freq_hz: f32, decay_rate: f32) void {
     const p = sh orelse return;
-    p.trauma = clampf(p.trauma + amount, 0.0, 1.0);
-    p.freq_hz = if (freq_hz > 1.0) freq_hz else 26.0;
-    p.decay_rate = if (decay_rate > 0.1) decay_rate else 4.2;
+    const base_trauma = if (math.isFinite(p.trauma)) p.trauma else 0.0;
+    const add = if (math.isFinite(amount)) amount else 0.0;
+    p.trauma = clampf(base_trauma + add, 0.0, 1.0);
+    p.freq_hz = if (math.isFinite(freq_hz) and freq_hz > 1.0) freq_hz else 26.0;
+    p.decay_rate = if (math.isFinite(decay_rate) and decay_rate > 0.1) decay_rate else 4.2;
 }
 
 export fn mf_shake_step(sh: ?*Shake, dt: f32) bool {
     const p = sh orelse return false;
-    if (p.trauma <= 0.001) {
+    if (!math.isFinite(p.trauma) or p.trauma <= 0.001) {
         p.trauma = 0;
         p.offset_x = 0;
         p.offset_y = 0;
         return false;
     }
+    if (!math.isFinite(dt) or dt <= 0.0) return true;
     p.phase += dt * p.freq_hz * 2.0 * math.pi;
     p.trauma = @max(0.0, p.trauma - p.decay_rate * dt);
     const mag = p.trauma * p.trauma;
@@ -564,9 +607,9 @@ export fn mf_ripples_spawn(pool: ?*RipplePool, x: f32, y: f32, max_r: f32, dur: 
         .x = x,
         .y = y,
         .radius = 2.0,
-        .max_radius = if (max_r > 4.0) max_r else 48.0,
+        .max_radius = if (math.isFinite(max_r) and max_r > 4.0) max_r else 48.0,
         .age = 0.0,
-        .duration = if (dur > 0.05) dur else 0.42,
+        .duration = if (math.isFinite(dur) and dur > 0.05) dur else 0.42,
         .r = r,
         .g = g,
         .b = b,
@@ -577,7 +620,7 @@ export fn mf_ripples_spawn(pool: ?*RipplePool, x: f32, y: f32, max_r: f32, dur: 
 
 export fn mf_ripples_step(pool: ?*RipplePool, dt: f32) bool {
     const p = pool orelse return false;
-    if (dt <= 0.0) return false;
+    if (!math.isFinite(dt) or dt <= 0.0) return false;
     var any = false;
     for (&p.items) |*rp| {
         if (!rp.active) continue;
@@ -602,12 +645,13 @@ export fn mf_particles_burst(pool: ?*ParticlePool, x: f32, y: f32, count_in: c_i
     const p = pool orelse return;
     if (count_in <= 0) return;
     const count: usize = @min(@as(usize, @intCast(count_in)), MAX_PARTICLES);
+    const safe_life = if (math.isFinite(life) and life > 0.01) life else 0.5;
     for (0..count) |_| {
         const idx: usize = @intCast(@mod(p.cursor, MAX_PARTICLES));
         p.cursor = @mod(p.cursor + 1, MAX_PARTICLES);
         const ang = rand01(&p.rng_state) * 2.0 * math.pi;
         const spd = smin + (smax - smin) * rand01(&p.rng_state);
-        const lt = life * (0.65 + 0.7 * rand01(&p.rng_state));
+        const lt = safe_life * (0.65 + 0.7 * rand01(&p.rng_state));
         p.items[idx] = .{
             .x = x,
             .y = y,
@@ -638,7 +682,7 @@ export fn mf_particles_confetti(pool: ?*ParticlePool, x: f32, y: f32, count: c_i
     };
     const p = pool orelse return;
     if (count <= 0) return;
-    const n: usize = @intCast(count);
+    const n: usize = @min(@as(usize, @intCast(count)), MAX_PARTICLES);
     for (0..n) |_| {
         const c = xorshift32(&p.rng_state) % pal.len;
         mf_particles_burst(p, x, y, 1, 120.0, 360.0, 6.5, 0.95, 480.0, pal[c][0], pal[c][1], pal[c][2]);
@@ -647,7 +691,7 @@ export fn mf_particles_confetti(pool: ?*ParticlePool, x: f32, y: f32, count: c_i
 
 export fn mf_particles_step(pool: ?*ParticlePool, dt_in: f32) bool {
     const p = pool orelse return false;
-    if (dt_in <= 0.0) return false;
+    if (!math.isFinite(dt_in) or dt_in <= 0.0) return false;
     const dt = @min(dt_in, 0.05);
     var any = false;
     for (&p.items) |*pt| {
@@ -709,7 +753,7 @@ test "Easings, Bezier, Catmull-Rom, Timeline, Scroll & Pools" {
     try std.testing.expectApproxEqAbs(@as(f32, 15.0), catmullRom(0, 10, 20, 30, 0.5), 1e-4);
 
     var tl = Timeline{};
-    const id = mf_timeline_start(&tl, 0.0, 100.0, 0.5, 0.1, .out_cubic);
+    const id = mf_timeline_start(&tl, 0.0, 100.0, 0.5, 0.1, @intFromEnum(EaseKind.out_cubic));
     try std.testing.expect(mf_timeline_is_active(&tl, id));
     _ = mf_timeline_tick(&tl, 0.05);
     try std.testing.expectEqual(@as(f32, 0.0), mf_timeline_value(&tl, id, -1.0));
@@ -722,5 +766,53 @@ test "Easings, Bezier, Catmull-Rom, Timeline, Scroll & Pools" {
     mf_particles_confetti(&pp, 400, 300, 400);
     try std.testing.expect(mf_particles_step(&pp, 0.016));
     for (0..120) |_| _ = mf_particles_step(&pp, 0.02);
+    try std.testing.expect(!mf_particles_step(&pp, 0.02));
+}
+
+test "Regression: Springs NaN/Inf/overdamped, invalid C enum, ping-pong multi-period, shake negative dt" {
+    // NaN dt / omega / zeta and extreme overdamping must remain finite
+    var s1 = Spring1D{ .x = 10.0, .v = 2.0 };
+    springStep(&s1, 100.0, .{ .omega = math.nan(f32), .zeta = 1.0 }, 0.016);
+    springStep(&s1, 100.0, .{ .omega = 20.0, .zeta = math.inf(f32) }, 0.016);
+    springStep(&s1, 100.0, .{ .omega = 20.0, .zeta = 1.0 }, math.nan(f32));
+    try std.testing.expect(math.isFinite(s1.x) and math.isFinite(s1.v));
+
+    var s_over = Spring1D{ .x = 0.0, .v = 0.0 };
+    springStep(&s_over, 100.0, .{ .omega = 20.0, .zeta = 1e5 }, 0.016);
+    try std.testing.expect(math.isFinite(s_over.x) and math.isFinite(s_over.v));
+
+    var s2 = Spring2D{ .x = 0.0, .y = 0.0, .vx = 1.0, .vy = 1.0 };
+    spring2DStep(&s2, 50.0, 60.0, .{ .omega = 1e20, .zeta = 1.0 }, 0.016);
+    try std.testing.expectEqual(@as(f32, 50.0), s2.x);
+    try std.testing.expectEqual(@as(f32, 60.0), s2.y);
+
+    // Invalid C enum values must not panic/UB
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mf_ease(999, 0.5), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), mf_ease(-1, 0.5), 1e-5);
+
+    // Ping-pong crossing 2 full periods in one tick stays in forward direction
+    var tl = Timeline{};
+    const pid = mf_timeline_start_loop(&tl, 0.0, 100.0, 0.1, @intFromEnum(EaseKind.linear), true);
+    _ = mf_timeline_tick(&tl, 0.25); // 2.5 periods -> even swaps -> 50% of 0..100 = 50
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), mf_timeline_value(&tl, pid, -1.0), 1e-3);
+    // Crossing 1 full period (1.25) -> odd swaps -> 25% of 100..0 = 75
+    var tl2 = Timeline{};
+    const pid2 = mf_timeline_start_loop(&tl2, 0.0, 100.0, 0.1, @intFromEnum(EaseKind.linear), true);
+    _ = mf_timeline_tick(&tl2, 0.125);
+    try std.testing.expectApproxEqAbs(@as(f32, 75.0), mf_timeline_value(&tl2, pid2, -1.0), 1e-3);
+
+    // Negative/NaN dt on shake must not increase trauma or produce NaN
+    var sh = Shake{};
+    mf_shake_trigger(&sh, 0.5, 26.0, 4.0);
+    _ = mf_shake_step(&sh, -1.0);
+    try std.testing.expect(sh.trauma <= 0.5 + 1e-5);
+    _ = mf_shake_step(&sh, math.nan(f32));
+    try std.testing.expect(math.isFinite(sh.trauma) and math.isFinite(sh.offset_x));
+
+    // Particle burst with NaN lifetime must still expire cleanly
+    var pp = ParticlePool{};
+    mf_particles_init(&pp, 1);
+    mf_particles_burst(&pp, 0, 0, 4, 10, 20, 4, math.nan(f32), 100, 1, 1, 1);
+    for (0..100) |_| _ = mf_particles_step(&pp, 0.02);
     try std.testing.expect(!mf_particles_step(&pp, 0.02));
 }

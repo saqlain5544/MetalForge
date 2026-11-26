@@ -30,10 +30,12 @@ pub const Arena = extern struct {
 
     pub fn allocRaw(self: *Arena, size: usize, align_in: usize) ?*anyopaque {
         const ptr = self.base orelse return null;
-        if (size == 0) return null;
+        if (size == 0 or self.offset > self.capacity) return null;
         const al = if (align_in == 0) @as(usize, 8) else align_in;
+        if (!math.isPowerOfTwo(al)) return null;
         const cur = @intFromPtr(ptr) + self.offset;
-        const aligned_addr = std.mem.alignForward(usize, cur, al);
+        const sum = math.add(usize, cur, al - 1) catch return null;
+        const aligned_addr = sum & ~(al - 1);
         const aligned = aligned_addr - @intFromPtr(ptr);
         if (aligned > self.capacity or size > self.capacity - aligned) return null;
         self.offset = aligned + size;
@@ -55,19 +57,24 @@ pub const Kalman1D = extern struct {
         if (!math.isFinite(z)) return false;
         if (!self.initialized) {
             self.mean = z;
-            self.@"var" = self.r_measure;
+            self.@"var" = if (math.isFinite(self.r_measure) and self.r_measure > 0.0) self.r_measure else 900.0;
             self.observations = 1;
             self.initialized = true;
             return true;
         }
-        const pred_var = self.@"var" + self.q_process;
-        const innov_std = @sqrt(pred_var + self.r_measure);
+        const q = if (math.isFinite(self.q_process) and self.q_process >= 0.0) self.q_process else 0.0;
+        const r = if (math.isFinite(self.r_measure) and self.r_measure >= 0.0) self.r_measure else 0.0;
+        const cur_var = if (math.isFinite(self.@"var") and self.@"var" >= 0.0) self.@"var" else 0.0;
+        const pred_var = cur_var + q;
+        const denom = pred_var + r;
+        if (!(denom > 0.0) or !math.isFinite(denom)) return false;
+        const innov_std = @sqrt(denom);
         const innov = z - self.mean;
         if (self.observations >= 4 and @abs(innov) > self.gate_sigma * innov_std) {
             self.outliers += 1;
             return false;
         }
-        const gain = pred_var / (pred_var + self.r_measure);
+        const gain = pred_var / denom;
         self.mean += gain * innov;
         self.@"var" = @max(1e-4, (1.0 - gain) * pred_var);
         self.observations += 1;
@@ -93,17 +100,18 @@ pub const BetaBinomial = extern struct {
 
     pub fn mean(self: BetaBinomial) f32 {
         const s = self.alpha + self.beta;
-        return if (s > 0.0) self.alpha / s else 0.5;
+        return if (math.isFinite(s) and s > 0.0 and self.alpha >= 0.0) self.alpha / s else 0.5;
     }
 
     pub fn variance(self: BetaBinomial) f32 {
         const s = self.alpha + self.beta;
-        if (s <= 0.0) return 0.25;
+        if (!math.isFinite(s) or s <= 0.0 or self.alpha < 0.0 or self.beta < 0.0) return 0.25;
         return (self.alpha * self.beta) / (s * s * (s + 1.0));
     }
 
     pub fn lowerBound(self: BetaBinomial, z_score: f32) f32 {
-        const lb = self.mean() - z_score * @sqrt(self.variance());
+        if (!math.isFinite(z_score)) return self.mean();
+        const lb = self.mean() - z_score * @sqrt(@max(0.0, self.variance()));
         return @min(1.0, @max(0.0, lb));
     }
 
@@ -113,7 +121,8 @@ pub const BetaBinomial = extern struct {
             0.0
         else
             -(p * @log2(p) + (1.0 - p) * @log2(1.0 - p));
-        const unc = 1.0 / @sqrt(1.0 + 0.12 * (self.alpha + self.beta));
+        const s = @max(0.0, self.alpha + self.beta);
+        const unc = 1.0 / @sqrt(1.0 + 0.12 * s);
         return (1.0 - p) * 0.65 + h * 0.35 * unc;
     }
 };
@@ -135,7 +144,8 @@ pub fn wlsFit(x: []const f32, y: []const f32, w: ?[]const f32) LinearFit {
     var sxy: f64 = 0;
 
     for (0..n) |i| {
-        const wi: f64 = if (w) |ws| (if (i < ws.len and ws[i] > 0) @as(f64, ws[i]) else 1.0) else 1.0;
+        if (!math.isFinite(x[i]) or !math.isFinite(y[i])) return .{};
+        const wi: f64 = if (w) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0) @as(f64, ws[i]) else 1.0) else 1.0;
         const xi: f64 = x[i];
         const yi: f64 = y[i];
         sw += wi;
@@ -145,33 +155,38 @@ pub fn wlsFit(x: []const f32, y: []const f32, w: ?[]const f32) LinearFit {
         sxy += wi * xi * yi;
     }
     const denom = sw * sxx - sx * sx;
-    if (@abs(denom) < 1e-9 or sw <= 0.0) return .{};
+    if (!math.isFinite(denom) or @abs(denom) < 1e-9 or !math.isFinite(sw) or sw <= 0.0) return .{};
 
     const slope = (sw * sxy - sx * sy) / denom;
     const intercept = (sy - slope * sx) / sw;
+    if (!math.isFinite(slope) or !math.isFinite(intercept)) return .{};
     const ymean = sy / sw;
 
     var ss_tot: f64 = 0;
     var ss_res: f64 = 0;
     for (0..n) |i| {
-        const wi: f64 = if (w) |ws| (if (i < ws.len and ws[i] > 0) @as(f64, ws[i]) else 1.0) else 1.0;
+        const wi: f64 = if (w) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0) @as(f64, ws[i]) else 1.0) else 1.0;
         const pred = intercept + slope * @as(f64, x[i]);
         const err = @as(f64, y[i]) - pred;
         const dev = @as(f64, y[i]) - ymean;
         ss_res += wi * err * err;
         ss_tot += wi * dev * dev;
     }
-    const r2 = if (ss_tot > 1e-9) 1.0 - ss_res / ss_tot else 1.0;
+    const r2 = if (math.isFinite(ss_tot) and ss_tot > 1e-9) 1.0 - ss_res / ss_tot else 1.0;
+    const r2_clamped: f64 = if (math.isFinite(r2)) @min(1.0, @max(0.0, r2)) else 0.0;
     return .{
         .intercept = @floatCast(intercept),
         .slope = @floatCast(slope),
-        .r_squared = @floatCast(@min(1.0, @max(0.0, r2))),
+        .r_squared = @floatCast(r2_clamped),
         .valid = true,
     };
 }
 
 /// Comptime-parameterized bounded Ring Buffer for Zig consumers.
 pub fn GenericRingBuf(comptime T: type, comptime cap: usize) type {
+    comptime {
+        std.debug.assert(cap > 0);
+    }
     return struct {
         const Self = @This();
         data: [cap]T = @splat(0),
@@ -231,9 +246,9 @@ export fn mf_arena_alloc(a: ?*Arena, size: usize, align_in: usize) ?*anyopaque {
 export fn mf_kalman_init(k: ?*Kalman1D, q: f32, r: f32, gate: f32) void {
     const p = k orelse return;
     p.* = .{
-        .q_process = if (q > 0) q else 12.0,
-        .r_measure = if (r > 0) r else 900.0,
-        .gate_sigma = if (gate > 0) gate else 3.0,
+        .q_process = if (math.isFinite(q) and q > 0) q else 12.0,
+        .r_measure = if (math.isFinite(r) and r > 0) r else 900.0,
+        .gate_sigma = if (math.isFinite(gate) and gate > 0) gate else 3.0,
     };
 }
 export fn mf_kalman_update(k: ?*Kalman1D, z: f32) bool {
@@ -241,12 +256,15 @@ export fn mf_kalman_update(k: ?*Kalman1D, z: f32) bool {
 }
 export fn mf_kalman_stddev(k: ?*const Kalman1D) f32 {
     const p = k orelse return 0.0;
-    return if (p.initialized) @sqrt(@max(0.0, p.@"var")) else 0.0;
+    return if (p.initialized and math.isFinite(p.@"var")) @sqrt(@max(0.0, p.@"var")) else 0.0;
 }
 
 export fn mf_beta_init(b: ?*BetaBinomial, pa: f32, pb: f32) void {
     const p = b orelse return;
-    p.* = .{ .alpha = if (pa > 0) pa else 1.0, .beta = if (pb > 0) pb else 1.0 };
+    p.* = .{
+        .alpha = if (math.isFinite(pa) and pa > 0) pa else 1.0,
+        .beta = if (math.isFinite(pb) and pb > 0) pb else 1.0,
+    };
 }
 export fn mf_beta_observe(b: ?*BetaBinomial, ok: bool) void {
     (b orelse return).observe(ok);
@@ -284,9 +302,15 @@ export fn mf_ring_init(rb: ?*RingBuf, cap: c_int, alpha: f32) void {
 export fn mf_ring_push(rb: ?*RingBuf, v: f32) void {
     const p = rb orelse return;
     if (p.capacity <= 0 or !math.isFinite(v)) return;
-    p.data[@intCast(p.head)] = v;
-    p.head = @mod(p.head + 1, p.capacity);
-    if (p.count < p.capacity) p.count += 1;
+    const cap: c_int = @min(RING_MAX, p.capacity);
+    const head: c_int = @mod(p.head, cap);
+    p.data[@intCast(head)] = v;
+    p.head = @mod(head + 1, cap);
+    if (p.count < cap) {
+        p.count = @max(0, p.count) + 1;
+    } else {
+        p.count = cap;
+    }
     if (!p.ewma_init) {
         p.ewma = v;
         p.ewma_init = true;
@@ -298,21 +322,23 @@ export fn mf_ring_push(rb: ?*RingBuf, v: f32) void {
 export fn mf_ring_mean(rb: ?*const RingBuf) f32 {
     const p = rb orelse return 0.0;
     if (p.count <= 0) return 0.0;
+    const n: usize = @intCast(@min(p.count, RING_MAX));
     var sum: f64 = 0;
-    for (0..@intCast(p.count)) |i| sum += p.data[i];
-    return @floatCast(sum / @as(f64, @floatFromInt(p.count)));
+    for (0..n) |i| sum += p.data[i];
+    return @floatCast(sum / @as(f64, @floatFromInt(n)));
 }
 
 export fn mf_ring_stddev(rb: ?*const RingBuf) f32 {
     const p = rb orelse return 0.0;
     if (p.count < 2) return 0.0;
+    const n: usize = @intCast(@min(p.count, RING_MAX));
     const m: f64 = mf_ring_mean(p);
     var acc: f64 = 0;
-    for (0..@intCast(p.count)) |i| {
+    for (0..n) |i| {
         const d = @as(f64, p.data[i]) - m;
         acc += d * d;
     }
-    return @floatCast(@sqrt(acc / @as(f64, @floatFromInt(p.count))));
+    return @floatCast(@sqrt(acc / @as(f64, @floatFromInt(n))));
 }
 
 export fn mf_ring_cv(rb: ?*const RingBuf) f32 {
@@ -354,7 +380,7 @@ export fn mf_utf32_to_utf8(cp: u32, out: ?*[5]u8) c_int {
 }
 
 export fn mf_fnv1a(data: ?*const anyopaque, len: usize, seed: u64) u64 {
-    const ptr: [*]const u8 = @ptrCast(data orelse return seed);
+    const ptr: [*]const u8 = @ptrCast(data orelse return if (seed != 0) seed else 14695981039346656037);
     return fnv1a(ptr[0..len], seed);
 }
 
@@ -412,4 +438,42 @@ test "Kalman 3-sigma outlier gate, Beta-Binomial, WLS and UTF-8/32 roundtrip" {
         pos += l;
     }
     try std.testing.expectEqualStrings(sample, out[0..pos]);
+}
+
+test "Regression: Arena alignment, Kalman zero-var, WLS NaN/Inf, RingBuf bounds, FNV-1a null" {
+    // Non-power-of-two alignment and overflow must return null, never panic
+    var a = Arena.init(128).?;
+    defer a.deinit();
+    try std.testing.expect(a.allocRaw(16, 3) == null);
+    try std.testing.expect(a.allocRaw(16, 12) == null);
+    try std.testing.expect(a.allocRaw(16, @as(usize, 1) << 63) == null);
+
+    // Zero-initialized Kalman must not divide by zero or produce NaN
+    var kz = Kalman1D{ .q_process = 0, .r_measure = 0, .@"var" = 0, .initialized = true, .mean = 10.0 };
+    try std.testing.expect(!kz.update(20.0));
+    try std.testing.expect(math.isFinite(kz.mean) and math.isFinite(kz.@"var"));
+
+    // BetaBinomial NaN z_score and Inf init
+    var bb: BetaBinomial = undefined;
+    mf_beta_init(&bb, math.inf(f32), -5.0);
+    try std.testing.expect(math.isFinite(bb.lowerBound(math.nan(f32))));
+
+    // WLS with NaN/Inf inputs must return valid = false
+    const x_nan = [_]f32{ 0, math.nan(f32), 2 };
+    const y_ok = [_]f32{ 1, 2, 3 };
+    try std.testing.expect(!wlsFit(&x_nan, &y_ok, null).valid);
+    const x_ok = [_]f32{ 0, 1, 2 };
+    const w_inf = [_]f32{ 1, math.inf(f32), 1 };
+    const fit_w = wlsFit(&x_ok, &y_ok, &w_inf);
+    try std.testing.expect(fit_w.valid and math.isFinite(fit_w.slope) and math.isFinite(fit_w.intercept));
+
+    // RingBuf with out-of-range capacity/count must not OOB
+    var rb = RingBuf{ .capacity = 999, .count = 999, .head = -5 };
+    mf_ring_push(&rb, 42.0);
+    try std.testing.expect(rb.count <= RING_MAX);
+    try std.testing.expect(math.isFinite(mf_ring_mean(&rb)));
+    try std.testing.expect(math.isFinite(mf_ring_stddev(&rb)));
+
+    // FNV-1a null data with seed=0 matches empty-slice offset basis
+    try std.testing.expectEqual(fnv1a(&.{}, 0), mf_fnv1a(null, 0, 0));
 }
