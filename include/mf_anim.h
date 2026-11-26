@@ -43,6 +43,13 @@ void mf_spring_critical_step(float *x, float *v, float target, float omega, floa
 void mf_spring_step(MfSpring1D *s, float target, MfSpringConfig cfg, float dt);
 void mf_spring2d_step(MfSpring2D *s, float tx, float ty, MfSpringConfig cfg, float dt);
 
+/* Critically damped smooth chase helper for 1-line UI interpolation.
+ * Updates *velocity in-place and returns the new position without overshooting target.
+ * smooth_time: approximate convergence time in seconds (e.g. 0.15f).
+ * max_speed:   optional speed cap (<= 0 or INFINITY for unlimited). */
+float mf_smooth_damp(float current, float target, float *velocity,
+                     float smooth_time, float max_speed, float dt);
+
 /* Returns true if spring is within position & velocity settle tolerances */
 bool mf_spring_settled(const MfSpring1D *s, float target, float eps_x, float eps_v);
 bool mf_spring2d_settled(const MfSpring2D *s, float tx, float ty, float eps_x, float eps_v);
@@ -65,6 +72,40 @@ void mf_scroll_impulse(MfScrollPhysics *sp, float delta_pos, float velocity_kick
 bool mf_scroll_step(MfScrollPhysics *sp, float dt);
 /* Rubber-band resistance mapping for over-drag */
 float mf_rubber_band(float offset, float dimension, float coeff);
+
+/* Self-contained 1D/2D spring-driven scrollable viewport state (0% idle CPU when settled) */
+typedef struct {
+    float x, y;             /* Current scroll offset */
+    float vx, vy;           /* Current scroll velocity (pt/s) */
+    float content_w, content_h;
+    float viewport_w, viewport_h;
+    float decel_rate;       /* Exponential coast decay (default 5.2f) */
+    float rubber_omega;     /* Overscroll rubber-band spring omega (default 24.0f) */
+    float target_omega;     /* Smooth scroll_to & snap spring omega (default 18.0f) */
+    float rubber_coeff;     /* Drag rubber-band resistance (default 0.55f) */
+    float snap_x, snap_y;   /* Optional item snap detent step (0.0f = disabled) */
+    float target_x, target_y;
+    float drag_raw_x, drag_raw_y;
+    bool has_target_x;
+    bool has_target_y;
+    bool dragging;
+    bool active;
+} MfScrollView;
+
+void mf_scroll_view_init(MfScrollView *sv, float viewport_w, float viewport_h,
+                         float content_w, float content_h);
+void mf_scroll_view_set_bounds(MfScrollView *sv, float viewport_w, float viewport_h,
+                               float content_w, float content_h);
+void mf_scroll_view_set_snap(MfScrollView *sv, float snap_x, float snap_y);
+void mf_scroll_view_wheel(MfScrollView *sv, float dx, float dy, float vel_x, float vel_y);
+void mf_scroll_view_drag_begin(MfScrollView *sv);
+void mf_scroll_view_drag_move(MfScrollView *sv, float dx, float dy, float dt);
+/* release_vx/release_vy: explicit release velocity (pass NAN to use velocity tracked by drag_move) */
+void mf_scroll_view_drag_end(MfScrollView *sv, float release_vx, float release_vy);
+void mf_scroll_view_scroll_to(MfScrollView *sv, float target_x, float target_y, bool animated);
+/* Returns true while animating, false when fully settled (0% idle sleep) */
+bool mf_scroll_view_step(MfScrollView *sv, float dt);
+bool mf_scroll_view_is_active(const MfScrollView *sv);
 
 /* =========================================================================
  * 3. Easing Curves & Splines (Cubic Bezier, Catmull-Rom, Stagger)

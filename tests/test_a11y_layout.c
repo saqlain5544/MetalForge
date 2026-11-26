@@ -35,7 +35,36 @@ int main(void) {
     mf_layout_hstack((MfRect){ 0, 0, 410, 100 }, weights, 2, 10, cols);
     CHECK(fabsf(cols[0].w - 100.0f) < 1e-3f && fabsf(cols[1].w - 300.0f) < 1e-3f, "hstack flex weights");
 
-    /* 3. macOS OS Prefs & Crash-Safe Atomic File Write */
+    /* 3. O(1) Virtualized List Window (1,000,000 rows) */
+    MfVirtualRange vr = mf_layout_virtual_range(400.0f, 31999600.0f, 32.0f, 1000000u, 2u);
+    CHECK(vr.first_idx == 999985u && vr.last_idx == 1000000u, "1M-row virtual window bounds exact");
+    CHECK(fabsf(vr.first_y_offset - (-80.0f)) < 1e-3f, "1M-row virtual window offset exact");
+    CHECK(fabsf(vr.total_content_h - 32000000.0f) < 1.0f, "1M-row total height exact");
+
+    MfVirtualRange vbad = mf_layout_virtual_range(NAN, INFINITY, -1.0f, 100u, 2u);
+    CHECK(vbad.first_idx == 0u && vbad.last_idx == 0u && vbad.total_content_h == 0.0f, "virtual range NaN safe");
+
+    /* 4. Retina Pixel Snapping, Split-Pane, Aspect Fit/Fill, Intersection */
+    MfRect snap = mf_rect_snap_pixel((MfRect){ 10.3f, 20.6f, 100.4f, 1.0f }, 2.0f);
+    CHECK(fabsf(snap.x - 10.5f) < 1e-4f && fabsf(snap.y - 20.5f) < 1e-4f && fabsf(snap.w - 100.0f) < 1e-4f, "2x Retina edge snap");
+
+    MfSplitPaneResult sp = mf_layout_split_pane((MfRect){ 0, 0, 1008, 500 }, 0.05f, 200.0f, 300.0f, 8.0f, true);
+    CHECK(fabsf(sp.pane_a.w - 200.0f) < 1e-3f && fabsf(sp.divider.w - 8.0f) < 1e-3f && fabsf(sp.pane_b.w - 800.0f) < 1e-3f, "split pane clamps min_a");
+    CHECK(fabsf(sp.clamped_ratio - 0.2f) < 1e-4f, "split pane clamped_ratio exact");
+
+    MfRect fitted = mf_rect_fit_aspect((MfRect){ 0, 0, 800, 600 }, 1920.0f, 1080.0f, false);
+    CHECK(fabsf(fitted.w - 800.0f) < 1e-2f && fabsf(fitted.h - 450.0f) < 1e-2f, "aspect fit letterbox");
+    MfRect filled = mf_rect_fit_aspect((MfRect){ 0, 0, 800, 600 }, 1920.0f, 1080.0f, true);
+    CHECK(filled.w > 1066.0f && fabsf(filled.h - 600.0f) < 1e-2f, "aspect fill cover");
+
+    MfRect ra = { 10, 10, 100, 100 };
+    MfRect rb = { 60, 50, 100, 100 };
+    MfRect rc = { 300, 300, 20, 20 };
+    CHECK(mf_rect_intersects(ra, rb) && !mf_rect_intersects(ra, rc), "rect intersects");
+    MfRect inter = mf_rect_intersection(ra, rb);
+    CHECK(fabsf(inter.x - 60.0f) < 1e-4f && fabsf(inter.y - 50.0f) < 1e-4f && fabsf(inter.w - 50.0f) < 1e-4f && fabsf(inter.h - 60.0f) < 1e-4f, "rect intersection exact");
+
+    /* 5. macOS OS Prefs & Crash-Safe Atomic File Write */
     MfA11yPrefs prefs = mf_a11y_query_os_prefs();
     CHECK(prefs.font_scale >= 0.5f, "os a11y prefs queried cleanly");
     const char *tmpPath = "/tmp/mf_atomic_test.bin";

@@ -1,4 +1,5 @@
 const std = @import("std");
+const math = std.math;
 
 pub const Rect = extern struct {
     x: f32,
@@ -13,6 +14,24 @@ pub const EdgeInsets = extern struct {
     bottom: f32,
     left: f32,
 };
+
+pub const VirtualRange = extern struct {
+    first_idx: u32,
+    last_idx: u32,
+    first_y_offset: f32,
+    total_content_h: f32,
+};
+
+pub const SplitPaneResult = extern struct {
+    pane_a: Rect,
+    divider: Rect,
+    pane_b: Rect,
+    clamped_ratio: f32,
+};
+
+inline fn safeFinite(v: f32, fallback: f32) f32 {
+    return if (math.isFinite(v)) v else fallback;
+}
 
 pub fn inset(r: Rect, dx: f32, dy: f32) Rect {
     return .{
@@ -34,8 +53,8 @@ pub fn pad(r: Rect, p: EdgeInsets) Rect {
 
 pub fn splitTop(rem: *Rect, height: f32, gap: f32) Rect {
     const rem_h = @max(0.0, rem.h);
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
-    const h = @min(rem_h, if (std.math.isFinite(height)) @max(0.0, height) else 0.0);
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const h = @min(rem_h, if (math.isFinite(height)) @max(0.0, height) else 0.0);
     const top = Rect{ .x = rem.x, .y = rem.y, .w = @max(0.0, rem.w), .h = h };
     const adv = @min(rem_h, h + safe_gap);
     rem.y += adv;
@@ -45,8 +64,8 @@ pub fn splitTop(rem: *Rect, height: f32, gap: f32) Rect {
 
 pub fn splitBottom(rem: *Rect, height: f32, gap: f32) Rect {
     const rem_h = @max(0.0, rem.h);
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
-    const h = @min(rem_h, if (std.math.isFinite(height)) @max(0.0, height) else 0.0);
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const h = @min(rem_h, if (math.isFinite(height)) @max(0.0, height) else 0.0);
     const bot = Rect{ .x = rem.x, .y = rem.y + rem_h - h, .w = @max(0.0, rem.w), .h = h };
     const adv = @min(rem_h, h + safe_gap);
     rem.h = rem_h - adv;
@@ -55,8 +74,8 @@ pub fn splitBottom(rem: *Rect, height: f32, gap: f32) Rect {
 
 pub fn splitLeft(rem: *Rect, width: f32, gap: f32) Rect {
     const rem_w = @max(0.0, rem.w);
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
-    const w = @min(rem_w, if (std.math.isFinite(width)) @max(0.0, width) else 0.0);
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const w = @min(rem_w, if (math.isFinite(width)) @max(0.0, width) else 0.0);
     const left = Rect{ .x = rem.x, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
     const adv = @min(rem_w, w + safe_gap);
     rem.x += adv;
@@ -66,8 +85,8 @@ pub fn splitLeft(rem: *Rect, width: f32, gap: f32) Rect {
 
 pub fn splitRight(rem: *Rect, width: f32, gap: f32) Rect {
     const rem_w = @max(0.0, rem.w);
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
-    const w = @min(rem_w, if (std.math.isFinite(width)) @max(0.0, width) else 0.0);
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const w = @min(rem_w, if (math.isFinite(width)) @max(0.0, width) else 0.0);
     const right = Rect{ .x = rem.x + rem_w - w, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
     const adv = @min(rem_w, w + safe_gap);
     rem.w = rem_w - adv;
@@ -83,21 +102,189 @@ pub fn center(outer: Rect, w: f32, h: f32) Rect {
     };
 }
 
+/// Snap Rect edges to the physical pixel grid (backing_scale, e.g. 2.0 on Retina)
+/// so adjacent rects share exact pixel boundaries with zero subpixel shimmer.
+pub fn snapPixel(r: Rect, backing_scale: f32) Rect {
+    const rx = safeFinite(r.x, 0.0);
+    const ry = safeFinite(r.y, 0.0);
+    const rw = @max(0.0, safeFinite(r.w, 0.0));
+    const rh = @max(0.0, safeFinite(r.h, 0.0));
+    const s = if (math.isFinite(backing_scale) and backing_scale > 0.0) @min(backing_scale, 16.0) else 1.0;
+
+    const x0 = @round(rx * s) / s;
+    const y0 = @round(ry * s) / s;
+    const x1 = @round((rx + rw) * s) / s;
+    const y1 = @round((ry + rh) * s) / s;
+    return .{
+        .x = x0,
+        .y = y0,
+        .w = @max(0.0, x1 - x0),
+        .h = @max(0.0, y1 - y0),
+    };
+}
+
+/// Compute aspect-fit (fill == false, letterbox) or aspect-fill (fill == true, cover) rect centered inside outer.
+pub fn fitAspect(outer: Rect, content_w: f32, content_h: f32, fill: bool) Rect {
+    const ox = safeFinite(outer.x, 0.0);
+    const oy = safeFinite(outer.y, 0.0);
+    const ow = @max(0.0, safeFinite(outer.w, 0.0));
+    const oh = @max(0.0, safeFinite(outer.h, 0.0));
+    const safe_outer = Rect{ .x = ox, .y = oy, .w = ow, .h = oh };
+
+    if (!math.isFinite(content_w) or !math.isFinite(content_h) or content_w <= 0.0 or content_h <= 0.0 or ow <= 0.0 or oh <= 0.0) {
+        return center(safe_outer, 0.0, 0.0);
+    }
+    const sx = ow / content_w;
+    const sy = oh / content_h;
+    const scale = if (fill) @max(sx, sy) else @min(sx, sy);
+    return center(safe_outer, content_w * scale, content_h * scale);
+}
+
+pub fn intersects(a: Rect, b: Rect) bool {
+    if (!math.isFinite(a.x) or !math.isFinite(a.y) or !math.isFinite(a.w) or !math.isFinite(a.h)) return false;
+    if (!math.isFinite(b.x) or !math.isFinite(b.y) or !math.isFinite(b.w) or !math.isFinite(b.h)) return false;
+    if (a.w <= 0.0 or a.h <= 0.0 or b.w <= 0.0 or b.h <= 0.0) return false;
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(a.x + a.w, b.x + b.w);
+    const y1 = @min(a.y + a.h, b.y + b.h);
+    return x1 > x0 and y1 > y0;
+}
+
+pub fn intersection(a: Rect, b: Rect) Rect {
+    if (!intersects(a, b)) return .{ .x = 0.0, .y = 0.0, .w = 0.0, .h = 0.0 };
+    const x0 = @max(a.x, b.x);
+    const y0 = @max(a.y, b.y);
+    const x1 = @min(a.x + a.w, b.x + b.w);
+    const y1 = @min(a.y + a.h, b.y + b.h);
+    return .{ .x = x0, .y = y0, .w = x1 - x0, .h = y1 - y0 };
+}
+
+/// O(1) Virtualized List Window calculation with f64 intermediate precision & integer overflow safety.
+/// Enables 1,000,000+ row lists at 120Hz with zero heap allocations and zero subpixel jitter.
+pub fn virtualRange(viewport_h: f32, scroll_y: f32, row_h: f32, total_count: u32, overscan: u32) VirtualRange {
+    if (total_count == 0 or !math.isFinite(row_h) or row_h <= 0.0) {
+        return .{ .first_idx = 0, .last_idx = 0, .first_y_offset = 0.0, .total_content_h = 0.0 };
+    }
+    const row_d: f64 = @floatCast(row_h);
+    const total_d: f64 = @floatFromInt(total_count);
+    const total_h_d = total_d * row_d;
+    const max_f32_d: f64 = @floatCast(math.floatMax(f32));
+    const total_content_h: f32 = if (total_h_d >= max_f32_d) math.floatMax(f32) else @floatCast(total_h_d);
+
+    if (!math.isFinite(viewport_h) or viewport_h <= 0.0) {
+        return .{ .first_idx = 0, .last_idx = 0, .first_y_offset = 0.0, .total_content_h = total_content_h };
+    }
+
+    const scroll_d: f64 = if (math.isFinite(scroll_y)) @floatCast(scroll_y) else 0.0;
+    const vp_d: f64 = @floatCast(viewport_h);
+
+    const raw_start = @floor(scroll_d / row_d);
+    const raw_end = @ceil((scroll_d + vp_d) / row_d);
+
+    // Completely scrolled outside content bounds -> empty visible range
+    if (raw_end <= 0.0 or raw_start >= total_d) {
+        return .{
+            .first_idx = 0,
+            .last_idx = 0,
+            .first_y_offset = 0.0,
+            .total_content_h = total_content_h,
+        };
+    }
+
+    const clamped_start = @min(total_d, @max(0.0, raw_start));
+    const clamped_end = @min(total_d, @max(0.0, raw_end));
+
+    const vis_first: u32 = @intFromFloat(clamped_start);
+    const vis_last: u32 = @intFromFloat(clamped_end);
+
+    const first_idx: u32 = vis_first -| overscan;
+    const last_idx: u32 = @min(total_count, vis_last +| overscan);
+
+    if (first_idx >= last_idx) {
+        return .{
+            .first_idx = 0,
+            .last_idx = 0,
+            .first_y_offset = 0.0,
+            .total_content_h = total_content_h,
+        };
+    }
+
+    const first_y_d = @as(f64, @floatFromInt(first_idx)) * row_d - scroll_d;
+    const clamped_y_d = @min(max_f32_d, @max(-max_f32_d, first_y_d));
+    return .{
+        .first_idx = first_idx,
+        .last_idx = last_idx,
+        .first_y_offset = @floatCast(clamped_y_d),
+        .total_content_h = total_content_h,
+    };
+}
+
+/// Interactive Split-Pane Layout with minimum pane constraints & clamped ratio.
+/// horizontal == true:  pane_a (left) | divider | pane_b (right)
+/// horizontal == false: pane_a (top)  / divider / pane_b (bottom)
+pub fn splitPane(outer: Rect, ratio: f32, min_a: f32, min_b: f32, divider_thickness: f32, horizontal: bool) SplitPaneResult {
+    const ox = safeFinite(outer.x, 0.0);
+    const oy = safeFinite(outer.y, 0.0);
+    const ow = @max(0.0, safeFinite(outer.w, 0.0));
+    const oh = @max(0.0, safeFinite(outer.h, 0.0));
+
+    const total = if (horizontal) ow else oh;
+    const div = @min(total, @max(0.0, safeFinite(divider_thickness, 0.0)));
+    const avail = @max(0.0, total - div);
+    const safe_min_a = @max(0.0, safeFinite(min_a, 0.0));
+    const safe_min_b = @max(0.0, safeFinite(min_b, 0.0));
+    const safe_ratio = @min(1.0, @max(0.0, safeFinite(ratio, 0.5)));
+
+    var size_a: f32 = 0.0;
+    var size_b: f32 = 0.0;
+    var clamped_ratio: f32 = safe_ratio;
+
+    if (avail > 0.0) {
+        if (safe_min_a + safe_min_b > avail) {
+            const sum_min = safe_min_a + safe_min_b;
+            size_a = avail * (safe_min_a / sum_min);
+            size_b = avail - size_a;
+        } else {
+            const max_a = avail - safe_min_b;
+            size_a = @min(max_a, @max(safe_min_a, avail * safe_ratio));
+            size_b = avail - size_a;
+        }
+        clamped_ratio = size_a / avail;
+    }
+
+    if (horizontal) {
+        return .{
+            .pane_a = .{ .x = ox, .y = oy, .w = size_a, .h = oh },
+            .divider = .{ .x = ox + size_a, .y = oy, .w = div, .h = oh },
+            .pane_b = .{ .x = ox + size_a + div, .y = oy, .w = size_b, .h = oh },
+            .clamped_ratio = clamped_ratio,
+        };
+    } else {
+        return .{
+            .pane_a = .{ .x = ox, .y = oy, .w = ow, .h = size_a },
+            .divider = .{ .x = ox, .y = oy + size_a, .w = ow, .h = div },
+            .pane_b = .{ .x = ox, .y = oy + size_a + div, .w = ow, .h = size_b },
+            .clamped_ratio = clamped_ratio,
+        };
+    }
+}
+
 pub fn hstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
     const avail = @max(0.0, bounds.w - total_gap);
     var sum_w: f32 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         sum_w += w;
     }
-    if (!std.math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
+    if (!math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
     var cur_x = bounds.x;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         const cw = avail * (w / sum_w);
         out[i] = .{ .x = cur_x, .y = bounds.y, .w = cw, .h = bounds.h };
         cur_x += cw + safe_gap;
@@ -107,18 +294,18 @@ pub fn hstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: 
 pub fn vstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
-    const safe_gap = if (std.math.isFinite(gap)) @max(0.0, gap) else 0.0;
+    const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
     const avail = @max(0.0, bounds.h - total_gap);
     var sum_w: f32 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         sum_w += w;
     }
-    if (!std.math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
+    if (!math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
     var cur_y = bounds.y;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and std.math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
         const ch = avail * (w / sum_w);
         out[i] = .{ .x = bounds.x, .y = cur_y, .w = bounds.w, .h = ch };
         cur_y += ch + safe_gap;
@@ -209,6 +396,18 @@ export fn mf_rect_split_right(rem: ?*Rect, width: f32, gap: f32) Rect {
 export fn mf_rect_center(outer: Rect, w: f32, h: f32) Rect {
     return center(outer, w, h);
 }
+export fn mf_rect_snap_pixel(r: Rect, backing_scale: f32) Rect {
+    return snapPixel(r, backing_scale);
+}
+export fn mf_rect_fit_aspect(outer: Rect, content_w: f32, content_h: f32, fill: bool) Rect {
+    return fitAspect(outer, content_w, content_h, fill);
+}
+export fn mf_rect_intersects(a: Rect, b: Rect) bool {
+    return intersects(a, b);
+}
+export fn mf_rect_intersection(a: Rect, b: Rect) Rect {
+    return intersection(a, b);
+}
 export fn mf_layout_hstack(bounds: Rect, weights: ?[*]const f32, count: c_int, gap: f32, out: ?[*]Rect) void {
     if (count <= 0) return;
     const dst = out orelse return;
@@ -227,6 +426,12 @@ export fn mf_layout_grid_cell(bounds: Rect, cols: c_int, index: c_int, row_heigh
     const c: usize = if (cols > 0) @intCast(cols) else 1;
     const idx: usize = if (index >= 0) @intCast(index) else 0;
     return gridCell(bounds, c, idx, row_height, gx, gy);
+}
+export fn mf_layout_virtual_range(viewport_h: f32, scroll_y: f32, row_h: f32, total_count: u32, overscan: u32) VirtualRange {
+    return virtualRange(viewport_h, scroll_y, row_h, total_count, overscan);
+}
+export fn mf_layout_split_pane(outer: Rect, ratio: f32, min_a: f32, min_b: f32, divider_thickness: f32, horizontal: bool) SplitPaneResult {
+    return splitPane(outer, ratio, min_a, min_b, divider_thickness, horizontal);
 }
 
 // =========================================================================
@@ -252,6 +457,88 @@ test "Declarative Rect splits, Flexbox HStack/VStack and Grid" {
     try std.testing.expectApproxEqAbs(@as(f32, 112), c4.y, 1e-3);
 }
 
+test "O(1) Virtualized List Window for 1,000,000 rows, overscroll, and overflow safety" {
+    // 1,000,000 rows @ 32pt each = 32,000,000pt content height (scrolled near the bottom)
+    const vr = virtualRange(400.0, 31_999_600.0, 32.0, 1_000_000, 2);
+    try std.testing.expectEqual(@as(u32, 999_985), vr.first_idx);
+    try std.testing.expectEqual(@as(u32, 1_000_000), vr.last_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, -80.0), vr.first_y_offset, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 32_000_000.0), vr.total_content_h, 1.0);
+
+    // Negative rubber-band overscroll at top pushes first_y_offset positive
+    const top_ov = virtualRange(300.0, -50.0, 25.0, 100, 1);
+    try std.testing.expectEqual(@as(u32, 0), top_ov.first_idx);
+    try std.testing.expectEqual(@as(u32, 11), top_ov.last_idx);
+    try std.testing.expectApproxEqAbs(@as(f32, 50.0), top_ov.first_y_offset, 1e-3);
+
+    // Overflow & NaN/Inf resilience: u32 max count & huge overscan
+    const huge = virtualRange(500.0, 0.0, 20.0, math.maxInt(u32), math.maxInt(u32));
+    try std.testing.expectEqual(@as(u32, 0), huge.first_idx);
+    try std.testing.expectEqual(math.maxInt(u32), huge.last_idx);
+    try std.testing.expect(math.isFinite(huge.total_content_h));
+
+    const bad = virtualRange(math.nan(f32), math.inf(f32), -5.0, 1000, 2);
+    try std.testing.expectEqual(@as(u32, 0), bad.first_idx);
+    try std.testing.expectEqual(@as(u32, 0), bad.last_idx);
+    try std.testing.expectEqual(@as(f32, 0.0), bad.total_content_h);
+
+    // Scrolled completely past end returns empty range
+    const past = virtualRange(400.0, 50_000.0, 20.0, 100, 2);
+    try std.testing.expectEqual(@as(u32, 0), past.last_idx - past.first_idx);
+}
+
+test "Retina pixel snapping, split-pane layout, aspect fit/fill, and rect intersection" {
+    // 2x Retina pixel snapping aligns edges cleanly to 0.5pt multiples
+    const snapped = snapPixel(.{ .x = 10.3, .y = 20.6, .w = 100.4, .h = 1.0 }, 2.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 10.5), snapped.x, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.5), snapped.y, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), snapped.w, 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), snapped.h, 1e-5);
+    // Invalid backing_scale falls back to 1x
+    const s1 = snapPixel(.{ .x = 1.6, .y = 2.4, .w = 10.0, .h = 5.0 }, math.nan(f32));
+    try std.testing.expectEqual(@as(f32, 2.0), s1.x);
+    try std.testing.expectEqual(@as(f32, 2.0), s1.y);
+
+    // Horizontal split-pane with min constraints
+    const sp = splitPane(.{ .x = 10, .y = 20, .w = 1008, .h = 500 }, 0.05, 200, 300, 8, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 200.0), sp.pane_a.w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), sp.divider.w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 210.0), sp.divider.x, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 800.0), sp.pane_b.w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2), sp.clamped_ratio, 1e-4);
+
+    // Vertical split-pane when min_a + min_b > avail scales proportionally
+    const sp_tight = splitPane(.{ .x = 0, .y = 0, .w = 400, .h = 104 }, 0.5, 100, 300, 4, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 25.0), sp_tight.pane_a.h, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 75.0), sp_tight.pane_b.h, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), sp_tight.clamped_ratio, 1e-4);
+
+    // Aspect-Fit & Aspect-Fill (16:9 inside 800x600)
+    const outer = Rect{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    const fitted = fitAspect(outer, 1920, 1080, false);
+    try std.testing.expectApproxEqAbs(@as(f32, 800.0), fitted.w, 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 450.0), fitted.h, 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 75.0), fitted.y, 1e-2);
+
+    const filled = fitAspect(outer, 1920, 1080, true);
+    try std.testing.expectApproxEqAbs(@as(f32, 1066.6666), filled.w, 1e-2);
+    try std.testing.expectApproxEqAbs(@as(f32, 600.0), filled.h, 1e-2);
+
+    // AABB intersects & intersection
+    const ra = Rect{ .x = 10, .y = 10, .w = 100, .h = 100 };
+    const rb = Rect{ .x = 60, .y = 50, .w = 100, .h = 100 };
+    const rc = Rect{ .x = 200, .y = 200, .w = 50, .h = 50 };
+    try std.testing.expect(intersects(ra, rb));
+    try std.testing.expect(!intersects(ra, rc));
+    const inter = intersection(ra, rb);
+    try std.testing.expectEqual(@as(f32, 60), inter.x);
+    try std.testing.expectEqual(@as(f32, 50), inter.y);
+    try std.testing.expectEqual(@as(f32, 50), inter.w);
+    try std.testing.expectEqual(@as(f32, 60), inter.h);
+    const empty_inter = intersection(ra, rc);
+    try std.testing.expectEqual(@as(f32, 0), empty_inter.w);
+}
+
 test "Comptime UndoStack push, undo, redo and bounded rollover" {
     var hist = UndoStack(i32, 4){};
     hist.push(1);
@@ -274,8 +561,8 @@ test "Regression: split negative gap and hstack/vstack Inf weights" {
     try std.testing.expectEqual(@as(f32, 70), rem.h);
 
     var cols: [2]Rect = undefined;
-    const w_inf = [_]f32{ std.math.inf(f32), 1.0 };
+    const w_inf = [_]f32{ math.inf(f32), 1.0 };
     hstack(.{ .x = 0, .y = 0, .w = 200, .h = 50 }, &w_inf, 2, 0, &cols);
-    try std.testing.expect(std.math.isFinite(cols[0].w) and std.math.isFinite(cols[1].w));
+    try std.testing.expect(math.isFinite(cols[0].w) and math.isFinite(cols[1].w));
     try std.testing.expectApproxEqAbs(@as(f32, 100), cols[0].w, 1e-3);
 }

@@ -32,6 +32,14 @@ static int test_spring_timestep_invariance(void) {
     CHECK(max_x > 1.04f, "underdamped spring overshoots target");
     CHECK(mf_spring_settled(&bouncy, 1.0f, 1e-3f, 1e-2f), "underdamped spring settles cleanly");
 
+    /* SmoothDamp critically damped chase (no overshoot) */
+    float sd_pos = 0.0f, sd_vel = 0.0f;
+    for (int i = 0; i < 240; i++) {
+        sd_pos = mf_smooth_damp(sd_pos, 100.0f, &sd_vel, 0.12f, 0.0f, 1.0f / 120.0f);
+        CHECK(sd_pos <= 100.0f + 1e-4f, "smooth_damp does not overshoot");
+    }
+    CHECK(fabsf(sd_pos - 100.0f) < 1e-2f, "smooth_damp converges to target");
+
     /* NaN resilience */
     MfSpring1D bad = { NAN, INFINITY };
     mf_spring_step(&bad, 42.0f, mf_spring_snappy(), 1.0f / 120.0f);
@@ -49,6 +57,46 @@ static int test_easings_and_splines(void) {
     CHECK(fabsf(mf_catmull_rom(0.0f, 10.0f, 20.0f, 30.0f, 0.5f) - 15.0f) < 1e-4f, "Catmull-Rom linear midpoint");
     CHECK(mf_stagger_progress(0.0f, 3, 5, 0.4f) == 0.0f, "stagger start == 0");
     CHECK(mf_stagger_progress(1.0f, 3, 5, 0.4f) == 1.0f, "stagger end == 1");
+    return 0;
+}
+
+static int test_scroll_view(void) {
+    MfScrollView sv;
+    mf_scroll_view_init(&sv, 400.0f, 600.0f, 1200.0f, 3000.0f);
+    CHECK(!mf_scroll_view_is_active(&sv), "ScrollView starts idle");
+
+    /* Wheel momentum & settling */
+    mf_scroll_view_wheel(&sv, 0.0f, 16.0f, 0.0f, 1400.0f);
+    CHECK(mf_scroll_view_is_active(&sv), "ScrollView active after wheel");
+    int steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0f / 120.0f) && steps < 600) steps++;
+    CHECK(!mf_scroll_view_is_active(&sv), "ScrollView settles to 0% idle");
+    CHECK(sv.y > 150.0f && sv.y <= 2400.0f, "ScrollView coasts within bounds");
+
+    /* Rubber-band overscroll via drag + spring return */
+    mf_scroll_view_scroll_to(&sv, 0.0f, 0.0f, false);
+    mf_scroll_view_drag_begin(&sv);
+    mf_scroll_view_drag_move(&sv, 0.0f, -250.0f, 1.0f / 60.0f);
+    CHECK(sv.y < 0.0f && sv.y > -250.0f, "ScrollView rubber-bands negative drag");
+    mf_scroll_view_drag_end(&sv, 0.0f, 0.0f);
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0f / 120.0f) && steps < 400) steps++;
+    CHECK(!mf_scroll_view_is_active(&sv) && fabsf(sv.y) < 0.5f, "ScrollView rebounds to 0 and sleeps");
+
+    /* Animated scroll_to + snap detent */
+    mf_scroll_view_scroll_to(&sv, 500.0f, 900.0f, true);
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0f / 120.0f) && steps < 500) steps++;
+    CHECK(!mf_scroll_view_is_active(&sv) && fabsf(sv.x - 500.0f) < 0.5f && fabsf(sv.y - 900.0f) < 0.5f, "ScrollView animated scroll_to settles");
+
+    mf_scroll_view_set_snap(&sv, 0.0f, 100.0f);
+    mf_scroll_view_drag_begin(&sv);
+    mf_scroll_view_drag_move(&sv, 0.0f, 135.0f, 1.0f / 60.0f);
+    mf_scroll_view_drag_end(&sv, 0.0f, 80.0f);
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0f / 120.0f) && steps < 500) steps++;
+    float rem = fmodf(sv.y, 100.0f);
+    CHECK(!mf_scroll_view_is_active(&sv) && (rem < 0.5f || rem > 99.5f), "ScrollView snaps cleanly to item detent");
     return 0;
 }
 
@@ -74,7 +122,7 @@ static int test_timeline_scroll_pools(void) {
     for (int i = 0; i < 240; i++) mf_scroll_step(&sp, 1.0f / 120.0f);
     CHECK(fabsf(sp.pos - 0.0f) < 0.5f, "overscroll springs back to min_pos");
 
-    /* Bounded ripple & particle pools under stress */
+    /* Bounded ripple & SIMD particle pools under stress */
     MfRipplePool rp;
     mf_ripples_init(&rp);
     for (int i = 0; i < 100; i++) mf_ripples_spawn(&rp, 10, 20, 50, 0.3f, 0, 0.5f, 1, 1);
@@ -100,6 +148,7 @@ static int test_timeline_scroll_pools(void) {
 int main(void) {
     if (test_spring_timestep_invariance() != 0) return 1;
     if (test_easings_and_splines() != 0) return 1;
+    if (test_scroll_view() != 0) return 1;
     if (test_timeline_scroll_pools() != 0) return 1;
     printf("test_anim: %d checks PASSED\n", g_pass);
     return 0;
