@@ -66,7 +66,52 @@ static const char *kStyleMaterialNames[5] = {
     "Flat", "Glass", "Blur", "Bevel", "Alum"
 };
 
-static const MfCommandItem kStudioCommands[24] = {
+static const char *kCanvasToolNames[MF_CANVAS_TOOL_COUNT] = {
+    "Pen", "Marker", "Glow", "Line", "Rect", "Ellipse", "Arrow", "Eraser", "Pan"
+};
+
+static const char *kCanvasToolTips[MF_CANVAS_TOOL_COUNT] = {
+    "Pressure-sensitive calligraphic pen (drag to draw)",
+    "Translucent chisel highlighter marker",
+    "Multi-pass luminous neon glow brush",
+    "Straight vector line (hold Shift to snap 45°)",
+    "Vector rectangle (hold Shift for square)",
+    "Vector ellipse (hold Shift for circle)",
+    "Callout arrow with crisp arrowhead",
+    "Spatial stroke eraser (click or drag)",
+    "Pan infinite canvas (or hold Space/Option)"
+};
+
+static const uint32_t kCanvasSwatchHex[8] = {
+    0x38BDF8, /* Electric Cyan */
+    0x2DD4BF, /* Mint Teal */
+    0xFF6B2B, /* Tactile Orange */
+    0xF43F5E, /* Neon Rose */
+    0xA855F7, /* Ultraviolet */
+    0xFACC15, /* Solar Gold */
+    0x22C55E, /* Signal Green */
+    0xF8FAFC  /* Chalk White */
+};
+
+static const char *kCanvasSwatchNames[8] = {
+    "Electric Cyan", "Mint Teal", "Tactile Orange", "Neon Rose",
+    "Ultraviolet", "Solar Gold", "Signal Green", "Chalk White"
+};
+
+/* Distinct whitespace-only button labels for icon/swatch hit-boxes (unique FNV-1a hashes, 0 ink) */
+static const char *kCanvasSwatchIds[8] = {
+    " ", "  ", "   ", "    ", "     ", "      ", "       ", "        "
+};
+static const char *kCanvasLayerVisIds[MF_CANVAS_MAX_LAYERS] = {
+    "         ", "          ", "           ", "            ",
+    "             ", "              ", "               ", "                "
+};
+static const char *kCanvasLayerLockIds[MF_CANVAS_MAX_LAYERS] = {
+    "                 ", "                  ", "                   ", "                    ",
+    "                     ", "                      ", "                       ", "                        "
+};
+
+static const MfCommandItem kStudioCommands[25] = {
     { "tab_motion",   "Switch to Motion & Physics",          "Tab 1 · Analytical Springs, Splines & Particles",             "⌘1"      },
     { "tab_gpu",      "Switch to GPU & Shaders",             "Tab 2 · 13 SDF Modes, Aurora, Spectrum & MetalStats",       "⌘2"      },
     { "tab_utf8",     "Switch to UTF-8 & 100k Virtual",      "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",        "⌘3"      },
@@ -74,6 +119,7 @@ static const MfCommandItem kStudioCommands[24] = {
     { "tab_audio",    "Switch to Pro Audio Studio & UI",     "Tab 5 · 64-Band FFT, Karplus/FM/WAV, 4-Bus Mixer & FX",     "⌘5"      },
     { "tab_ide",      "Switch to IDE & v3 (Beyond GPUI)",    "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas",  "⌘K ⌘E"   },
     { "tab_graphs",   "Switch to SVGs & Graphs (v4.0)",      "Tab 7 · 100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery",  "⌘K ⌘G"   },
+    { "tab_canvas",   "Switch to Native GPU Canvas",         "Tab 8 · Infinite Zoom, 9 Tools, 8 Layers & SVG Export",     "⌘K ⌘C"   },
     { "style_cycle",  "Cycle Any-Style Preset",              "v4.0 Any-Style · Cycle all 7 built-in design token presets", "⌘K ⌘S"   },
     { "style_def",    "Style Preset: Default (Light/Dark)",  "v4.0 Any-Style · Classic adaptive macOS Light/Dark theme",  "S0"      },
     { "style_glass",  "Style Preset: Liquid Glass",          "v4.0 Any-Style · Translucent frosted glass & soft elevation","S1"      },
@@ -265,6 +311,14 @@ static const MfCommandItem kStudioCommands[24] = {
     MfNodeGraph         _nodeGraph;
     MfSvgDoc            _emblemDoc;
     BOOL                _svgStrokeIcons;
+
+    /* Tab 7 (Tab 8 in UI): Native GPU Drawing Canvas Studio */
+    BOOL                 _resourcesInitialized;
+    MfCanvas            *_canvas;
+    MfCanvasBrush        _canvasBrush;
+    BOOL                 _canvasShowGrid;
+    int                  _canvasColorIdx;
+    MfCanvasWidgetResult _canvasLastResult;
 }
 
 /* =========================================================================
@@ -615,6 +669,11 @@ static const MfCommandItem kStudioCommands[24] = {
             studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
             [_ui pushToast:"Chord ⌘K ⌘G · SVGs & Graphs Tab" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
             break;
+        case STUDIO_ACT_JUMP_CANVAS:
+            _tab = 7;
+            studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+            [_ui pushToast:"Chord ⌘K ⌘C · Native GPU Canvas" accentHex:kAccentPalette[_accentIdx] duration:1.8f];
+            break;
         case STUDIO_ACT_CYCLE_STYLE:
             [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES];
             break;
@@ -628,6 +687,7 @@ static const MfCommandItem kStudioCommands[24] = {
         case STUDIO_ACT_TAB_5: _tab = 4; break;
         case STUDIO_ACT_TAB_6: _tab = 5; break;
         case STUDIO_ACT_TAB_7: _tab = 6; break;
+        case STUDIO_ACT_TAB_8: _tab = 7; break;
         case STUDIO_ACT_LOAD_10K_ZIG:
             [self loadCode10kStress];
             break;
@@ -646,33 +706,34 @@ static const MfCommandItem kStudioCommands[24] = {
         case 4: _tab = 4; [_ui pushToast:"Switched to Pro Audio Studio & UI" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 5: _tab = 5; [_ui pushToast:"Switched to IDE & v3 (Beyond GPUI)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 6: _tab = 6; [_ui pushToast:"Switched to SVGs & Graphs (v4.0)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
-        case 7: [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES]; break;
-        case 8:  [self selectStylePresetIndex:0 showToast:YES]; break;
-        case 9:  [self selectStylePresetIndex:1 showToast:YES]; break;
-        case 10: [self selectStylePresetIndex:2 showToast:YES]; break;
-        case 11: [self selectStylePresetIndex:3 showToast:YES]; break;
-        case 12: [self selectStylePresetIndex:4 showToast:YES]; break;
-        case 13: [self selectStylePresetIndex:5 showToast:YES]; break;
-        case 14: [self selectStylePresetIndex:6 showToast:YES]; break;
-        case 15:
+        case 7: _tab = 7; [_ui pushToast:"Switched to Native GPU Canvas" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
+        case 8: [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES]; break;
+        case 9:  [self selectStylePresetIndex:0 showToast:YES]; break;
+        case 10: [self selectStylePresetIndex:1 showToast:YES]; break;
+        case 11: [self selectStylePresetIndex:2 showToast:YES]; break;
+        case 12: [self selectStylePresetIndex:3 showToast:YES]; break;
+        case 13: [self selectStylePresetIndex:4 showToast:YES]; break;
+        case 14: [self selectStylePresetIndex:5 showToast:YES]; break;
+        case 15: [self selectStylePresetIndex:6 showToast:YES]; break;
+        case 16:
             _stylePresetIdx = 0;
             _dark = !_dark;
             [self syncActiveTheme];
             [_ui pushToast:(_dark ? "Dark Theme Active" : "Light Theme Active") accentHex:kAccentPalette[_accentIdx] duration:2.0f];
             break;
-        case 16:
+        case 17:
             _perfHudOpen = !_perfHudOpen;
             [_ui pushToast:(_perfHudOpen ? "PerfHUD Overlay Enabled" : "PerfHUD Hidden") accentHex:0x10B981 duration:2.0f];
             break;
-        case 17:
+        case 18:
             _ui.highContrast = !_ui.highContrast;
             [_ui pushToast:(_ui.highContrast ? "High Contrast Enabled" : "High Contrast Off") accentHex:0x8B5CF6 duration:2.0f];
             break;
-        case 18:
+        case 19:
             _ui.reducedMotion = !_ui.reducedMotion;
             [_ui pushToast:(_ui.reducedMotion ? "Reduced Motion Enabled" : "Full 120Hz Springs") accentHex:0x0284C7 duration:2.0f];
             break;
-        case 19:
+        case 20:
             [self triggerKarplusChord];
             [self triggerFmRhodesChord];
             if (mf_audio_sample_is_valid(_demoSample)) {
@@ -680,26 +741,64 @@ static const MfCommandItem kStudioCommands[24] = {
             }
             [_ui pushToast:"Playing Karplus-Strong + FM + WAV Jam" accentHex:0x10B981 duration:2.0f];
             break;
-        case 20:
+        case 21:
             _delayWet = (_delayWet > 0.05f) ? 0.0f : 0.38f;
             [self applyAudioFxRack];
             [_ui pushToast:(_delayWet > 0.05f ? "Stereo Ping-Pong Delay ON" : "Stereo Delay Bypassed") accentHex:0xF59E0B duration:2.0f];
             break;
-        case 21:
+        case 22:
             _tab = 3;
             [self runV2BenchmarkSuite];
             [_ui pushToast:"NEON SIMD + ParallelFor Bench Done" accentHex:0x0284C7 duration:2.2f];
             break;
-        case 22:
+        case 23:
             _drawerOpen = YES;
             break;
-        case 23:
+        case 24:
             _modalOpen = YES;
             break;
         default:
             break;
     }
     studio_reactive_sync(&_reactive, _dark ? true : false, _tab, _accentIdx);
+}
+
+- (void)applyCanvasColorIndex:(int)idx {
+    int cidx = (idx >= 0 && idx < 8) ? idx : 0;
+    _canvasColorIdx = cidx;
+    uint32_t hex = kCanvasSwatchHex[cidx];
+    _canvasBrush.color[0] = ((hex >> 16) & 0xFF) / 255.0f;
+    _canvasBrush.color[1] = ((hex >> 8) & 0xFF) / 255.0f;
+    _canvasBrush.color[2] = (hex & 0xFF) / 255.0f;
+    _canvasBrush.color[3] = 1.0f;
+}
+
+- (void)exportCanvasSvgAction {
+    if (!_canvas) return;
+    static char sSvgExportBuf[131072]; /* Zero-heap fixed static export buffer (128 KB) */
+    size_t svgLen = 0;
+    if (!mf_canvas_export_svg(_canvas, sSvgExportBuf, sizeof(sSvgExportBuf), &svgLen) || svgLen == 0) {
+        [_ui pushToast:"SVG export failed or canvas empty" accentHex:0xEF4444 duration:2.0f];
+        return;
+    }
+    bool copied = mf_clipboard_set(sSvgExportBuf);
+    char savePath[512];
+    memset(savePath, 0, sizeof(savePath));
+    if (mf_dialog_save_file("Export Canvas as SVG", "metalforge_canvas.svg", savePath, sizeof(savePath))) {
+        if (mf_file_write_atomic(savePath, sSvgExportBuf, svgLen)) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Saved SVG (%zu bytes) + copied", svgLen);
+            [_ui pushToast:msg accentHex:0x10B981 duration:2.5f];
+        } else {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "Copied SVG (%zu bytes) · save failed", svgLen);
+            [_ui pushToast:msg accentHex:0xF59E0B duration:2.4f];
+        }
+    } else {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s SVG (%zu bytes)", copied ? "Copied" : "Exported", svgLen);
+        [_ui pushToast:msg accentHex:0x10B981 duration:2.4f];
+    }
 }
 
 - (void)initState {
@@ -884,9 +983,31 @@ static const MfCommandItem kStudioCommands[24] = {
     studio_setup_audio_node_graph(&_nodeGraph);
     studio_parse_emblem_svg(&_emblemDoc);
     _svgStrokeIcons = NO;
+
+    /* Tab 7 (Tab 8 in UI): Native GPU Drawing Canvas Studio */
+    _canvas = mf_canvas_create();
+    if (_canvas) {
+        mf_canvas_seed_demo(_canvas);
+        MfCanvasCamera cam = mf_canvas_get_camera(_canvas);
+        cam.zoom = 1.12f;
+        mf_canvas_set_camera(_canvas, cam);
+    }
+    _canvasBrush = mf_canvas_default_brush(MF_CANVAS_TOOL_PEN);
+    _canvasBrush.size = 7.0f;
+    _canvasBrush.opacity = 1.0f;
+    _canvasBrush.smoothing = 0.35f;
+    _canvasBrush.pressure_sensitivity = 0.85f;
+    _canvasBrush.filled = false;
+    _canvasBrush.layer_idx = (uint8_t)(_canvas ? mf_canvas_get_active_layer(_canvas) : 1u);
+    _canvasShowGrid = YES;
+    [self applyCanvasColorIndex:0];
+    memset(&_canvasLastResult, 0, sizeof(_canvasLastResult));
+    _resourcesInitialized = YES;
 }
 
 - (void)cleanupResources {
+    if (!_resourcesInitialized) return;
+    _resourcesInitialized = NO;
     if (mf_audio_sample_is_valid(_demoSample)) {
         mf_audio_sample_release(_demoSample);
         _demoSample = (MfSampleHandle){ 0, 0 };
@@ -900,6 +1021,11 @@ static const MfCommandItem kStudioCommands[24] = {
     if (_mpscQueue) { mf_mpsc_destroy(_mpscQueue);        _mpscQueue = NULL; }
     if (_jobPool)   { mf_jobpool_destroy(_jobPool);       _jobPool   = NULL; }
     if (_codeBuf)   { mf_textbuf_destroy(_codeBuf);       _codeBuf   = NULL; }
+    if (_canvas)    { mf_canvas_destroy(_canvas);         _canvas    = NULL; }
+}
+
+- (void)dealloc {
+    [self cleanupResources];
 }
 
 /* =========================================================================
@@ -3007,6 +3133,328 @@ static const MfCommandItem kStudioCommands[24] = {
 }
 
 /* =========================================================================
+ * Tab 7 (Tab 8 in UI): Native GPU Drawing Canvas Studio (9 Tools, 8 Layers,
+ * Infinite Retina Zoom, 1-Draw-Call AA Mesh, Coalesced Pressure & SVG Export)
+ * ========================================================================= */
+- (BOOL)drawCanvasTab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt {
+    (void)dt;
+    if (!_canvas) return NO;
+
+    /* Keep brush target layer synced with active layer */
+    uint32_t activeLayer = mf_canvas_get_active_layer(_canvas);
+    _canvasBrush.layer_idx = (uint8_t)activeLayer;
+
+    /* Split workspace: Main Canvas (left) + Sleek Tool & Layer Inspector (right, 294px) */
+    MfRect rightPanel = mf_rect_split_right(&area, 294.0f, 12.0f);
+    MfRect leftWork   = area;
+
+    /* ---------------------------------------------------------------------
+     * Left Column: 9-Tool Strip + Infinite GPU Drawing Canvas + Telemetry Bar
+     * --------------------------------------------------------------------- */
+    MfRect toolRow = mf_rect_split_top(&leftWork, 30.0f, 10.0f);
+    float toolWts[MF_CANVAS_TOOL_COUNT] = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    MfRect toolBtns[MF_CANVAS_TOOL_COUNT];
+    mf_layout_hstack(toolRow, toolWts, MF_CANVAS_TOOL_COUNT, 5.0f, toolBtns);
+    for (int t = 0; t < MF_CANVAS_TOOL_COUNT; t++) {
+        BOOL sel = (_canvasBrush.tool == (uint32_t)t);
+        if ([_ui button:kCanvasToolNames[t] rect:mf_r4(toolBtns[t])
+                variant:(sel ? MF_BTN_PRIMARY : MF_BTN_SECONDARY)]) {
+            _canvasBrush.tool = (uint32_t)t;
+        }
+        [_ui setTooltip:kCanvasToolTips[t] forRect:mf_r4(toolBtns[t])];
+    }
+
+    MfRect telRow  = mf_rect_split_bottom(&leftWork, 48.0f, 10.0f);
+    MfRect canvasR = leftWork;
+
+    /* Interactive Native GPU Drawing Canvas (1-Draw-Call AA Mesh + Blueprint Grid) */
+    _canvasLastResult = [_ui drawingCanvas:"studio_canvas"
+                                      rect:mf_r4(canvasR)
+                                    canvas:_canvas
+                                     brush:&_canvasBrush
+                                  showGrid:_canvasShowGrid];
+
+    /* Bottom Live Canvas Telemetry Strip (6 Crisp Pills) */
+    MfCanvasCamera cam = mf_canvas_get_camera(_canvas);
+    float telWts[6] = { 0.80f, 0.80f, 1.56f, 0.74f, 0.82f, 1.28f };
+    MfRect tp[6];
+    mf_layout_hstack(telRow, telWts, 6, 6.0f, tp);
+
+    char tv0[24], tv1[24], tv2[40], tv3[24], tv4[24], tv5[32];
+    snprintf(tv0, sizeof(tv0), "%u", mf_canvas_stroke_count(_canvas));
+    snprintf(tv1, sizeof(tv1), "%u", mf_canvas_point_count(_canvas));
+    snprintf(tv2, sizeof(tv2), "%uv / %ut", _canvasLastResult.visible_verts, _canvasLastResult.visible_tris);
+    snprintf(tv3, sizeof(tv3), "%u", _canvasLastResult.culled_strokes);
+    snprintf(tv4, sizeof(tv4), "%.0f%%", cam.zoom * 100.0f);
+    snprintf(tv5, sizeof(tv5), "%.0f, %.0f", _canvasLastResult.cursor_world_x, _canvasLastResult.cursor_world_y);
+
+    const char *tHdr[6] = { "STROKES", "POINTS", "1 DRAW CALL", "CULLED", "ZOOM", "WORLD (X, Y)" };
+    const char *tVal[6] = { tv0, tv1, tv2, tv3, tv4, tv5 };
+    float pillRad = (_stylePresetIdx > 0) ? [_ui currentStyle].radius_sm : 7.0f;
+    float pillBw  = (_stylePresetIdx > 0) ? fminf(1.8f, [_ui currentStyle].border_width) : 1.0f;
+    for (int i = 0; i < 6; i++) {
+        [ctx drawRoundedRect:mf_r4(tp[i]) fill:_ui.theme.pill border:_ui.theme.border
+                      radius:pillRad borderWidth:pillBw clip:mf_no_clip() overlay:NO];
+        [ctx drawText:tHdr[i] x:(tp[i].x + tp[i].w * 0.5f) y:(tp[i].y + 13.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:8.3f bold:YES color:_ui.theme.text_muted alpha:1.0f
+                 clip:mf_r4(tp[i]) overlay:NO];
+        simd_float4 vCol = (i == 2) ? _ui.theme.success : ((i == 4) ? _ui.theme.accent : _ui.theme.text_primary);
+        [ctx drawText:tVal[i] x:(tp[i].x + tp[i].w * 0.5f) y:(tp[i].y + 33.0f) align:MF_ALIGN_CENTER
+                 font:MF_FONT_MONO size:11.0f bold:YES color:vCol alpha:1.0f
+                 clip:mf_r4(tp[i]) overlay:NO];
+    }
+
+    /* ---------------------------------------------------------------------
+     * Right Column: Brush & Palette | Interactive Layer Stack | Actions & SVG
+     * --------------------------------------------------------------------- */
+    MfRect brushCard = mf_rect_split_top(&rightPanel, 276.0f, 12.0f);
+    MfRect layerCard = mf_rect_split_top(&rightPanel, 264.0f, 12.0f);
+    MfRect actCard   = rightPanel;
+
+    /* --- Card 1: Brush & Palette (8 Swatches, Size/Opacity/Smoothing, Toggles) --- */
+    [_ui card:mf_r4(brushCard) title:"Brush & Palette" elevation:8.0f];
+    MfRect bc = mf_rect_pad(brushCard, (MfEdgeInsets){ 38.0f, 12.0f, 10.0f, 12.0f });
+
+    /* 8 Curated Vibrant Color Swatches + Active Highlight Ring */
+    MfRect swRow = mf_rect_split_top(&bc, 28.0f, 9.0f);
+    float swWts[8] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+    MfRect swCells[8];
+    mf_layout_hstack(swRow, swWts, 8, 5.0f, swCells);
+    for (int i = 0; i < 8; i++) {
+        MfRect cell = swCells[i];
+        float dim = fminf(cell.w, cell.h);
+        MfRect swR = mf_rect_center(cell, dim, dim);
+        if ([_ui button:kCanvasSwatchIds[i] rect:mf_r4(swR) variant:MF_BTN_GHOST]) {
+            [self applyCanvasColorIndex:i];
+        }
+        [_ui setTooltip:kCanvasSwatchNames[i] forRect:mf_r4(swR)];
+
+        BOOL active = (i == _canvasColorIdx);
+        simd_float4 swCol = mf_rgba(kCanvasSwatchHex[i], 1.0f);
+        if (active) {
+            [ctx drawRoundedRect:mf_r4(swR) fill:simd_make_float4(0)
+                          border:_ui.theme.text_primary radius:(dim * 0.5f) borderWidth:2.0f
+                            clip:mf_no_clip() overlay:NO];
+            MfRect innerSw = mf_rect_inset(swR, 3.5f, 3.5f);
+            [ctx drawRoundedRect:mf_r4(innerSw) fill:swCol border:simd_make_float4(0)
+                          radius:(innerSw.w * 0.5f) borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+        } else {
+            MfRect innerSw = mf_rect_inset(swR, 2.0f, 2.0f);
+            [ctx drawRoundedRect:mf_r4(innerSw) fill:swCol border:_ui.theme.border
+                          radius:(innerSw.w * 0.5f) borderWidth:0.9f clip:mf_no_clip() overlay:NO];
+        }
+    }
+
+    /* Size, Opacity, Smoothing Sliders */
+    MfRect sSize = mf_rect_split_top(&bc, 36.0f, 6.0f);
+    [_ui slider:"Size" id:"cv_brush_size" rect:mf_r4(sSize)
+          value:&_canvasBrush.size min:1.0f max:48.0f format:"%.1f pt"];
+
+    MfRect sOpa = mf_rect_split_top(&bc, 36.0f, 6.0f);
+    float opPct = _canvasBrush.opacity * 100.0f;
+    if ([_ui slider:"Opacity" id:"cv_brush_opa" rect:mf_r4(sOpa)
+              value:&opPct min:5.0f max:100.0f format:"%.0f%%"]) {
+        _canvasBrush.opacity = opPct / 100.0f;
+    }
+
+    MfRect sSmo = mf_rect_split_top(&bc, 36.0f, 9.0f);
+    float smPct = _canvasBrush.smoothing * 100.0f;
+    if ([_ui slider:"Smoothing" id:"cv_brush_smooth" rect:mf_r4(sSmo)
+              value:&smPct min:0.0f max:95.0f format:"%.0f%%"]) {
+        _canvasBrush.smoothing = smPct / 100.0f;
+    }
+
+    /* Filled Shape & Grid Toggles */
+    MfRect tFill = mf_rect_split_top(&bc, 24.0f, 6.0f);
+    BOOL filledBool = _canvasBrush.filled ? YES : NO;
+    if ([_ui toggle:"Filled Shape" id:"cv_filled_tog" rect:mf_r4(tFill) value:&filledBool]) {
+        _canvasBrush.filled = filledBool ? true : false;
+    }
+    MfRect tGrid = mf_rect_split_top(&bc, 24.0f, 0.0f);
+    [_ui toggle:"Blueprint Grid" id:"cv_grid_tog" rect:mf_r4(tGrid) value:&_canvasShowGrid];
+
+    /* --- Card 2: Interactive Layer Stack (Select, Eye, Lock, Opacity Readout & Slider) --- */
+    uint32_t layerCount = mf_canvas_layer_count(_canvas);
+    if (layerCount == 0u) layerCount = 1u;
+    if (layerCount > MF_CANVAS_MAX_LAYERS) layerCount = MF_CANVAS_MAX_LAYERS;
+
+    char layerCardTitle[48];
+    snprintf(layerCardTitle, sizeof(layerCardTitle), "Layers (%u / %u)", layerCount, (unsigned)MF_CANVAS_MAX_LAYERS);
+    [_ui card:mf_r4(layerCard) title:layerCardTitle elevation:8.0f];
+    MfRect lc = mf_rect_pad(layerCard, (MfEdgeInsets){ 38.0f, 12.0f, 10.0f, 12.0f });
+
+    /* Bottom controls inside Layer Stack: Add/Clear Layer + Active Layer Opacity Slider */
+    MfRect layerActRow = mf_rect_split_bottom(&lc, 24.0f, 8.0f);
+    float halfW[2] = { 1.0f, 1.0f };
+    MfRect lActBtns[2];
+    mf_layout_hstack(layerActRow, halfW, 2, 6.0f, lActBtns);
+    if ([_ui button:"+ Add Layer" rect:mf_r4(lActBtns[0]) variant:MF_BTN_SECONDARY]) {
+        if (layerCount < MF_CANVAS_MAX_LAYERS) {
+            char newName[MF_CANVAS_LAYER_NAME_MAX];
+            snprintf(newName, sizeof(newName), "Layer %u", layerCount + 1u);
+            if (mf_canvas_layer_set(_canvas, layerCount, newName, true, false, 1.0f)) {
+                mf_canvas_set_active_layer(_canvas, layerCount);
+                activeLayer = layerCount;
+                _canvasBrush.layer_idx = (uint8_t)activeLayer;
+                layerCount = mf_canvas_layer_count(_canvas);
+            }
+        } else {
+            [_ui pushToast:"Max 8 layers reached" accentHex:0xF59E0B duration:1.8f];
+        }
+    }
+    if ([_ui button:"Clear Layer" rect:mf_r4(lActBtns[1]) variant:MF_BTN_SECONDARY]) {
+        if (mf_canvas_layer_clear(_canvas, activeLayer)) {
+            [_ui pushToast:"Cleared active layer" accentHex:kAccentPalette[_accentIdx] duration:1.6f];
+        }
+    }
+
+    MfRect layerOpaRow = mf_rect_split_bottom(&lc, 36.0f, 8.0f);
+    MfCanvasLayer activeL;
+    memset(&activeL, 0, sizeof(activeL));
+    if (mf_canvas_layer_get(_canvas, activeLayer, &activeL)) {
+        float lOpPct = activeL.opacity * 100.0f;
+        if ([_ui slider:"Active Layer Opacity" id:"cv_layer_opa" rect:mf_r4(layerOpaRow)
+                  value:&lOpPct min:0.0f max:100.0f format:"%.0f%%"]) {
+            mf_canvas_layer_set(_canvas, activeLayer, activeL.name, activeL.visible, activeL.locked, lOpPct / 100.0f);
+        }
+    }
+
+    /* Layer Rows (top-most painter layer first) */
+    float rowGap = (layerCount > 4u) ? 4.0f : 6.0f;
+    float rowH = fminf(36.0f, fmaxf(18.0f, (lc.h - (float)(layerCount - 1u) * rowGap) / (float)layerCount));
+    for (uint32_t row = 0; row < layerCount; row++) {
+        uint32_t idx = (layerCount - 1u) - row;
+        MfCanvasLayer lyr;
+        memset(&lyr, 0, sizeof(lyr));
+        if (!mf_canvas_layer_get(_canvas, idx, &lyr)) continue;
+
+        BOOL isActive = (idx == activeLayer);
+        MfRect rr = { lc.x, lc.y + (float)row * (rowH + rowGap), lc.w, rowH };
+        simd_float4 rowFill = isActive
+            ? mf_ui_color_mix(_ui.theme.surface, _ui.theme.accent, _dark ? 0.22f : 0.14f)
+            : _ui.theme.pill;
+        simd_float4 rowBord = isActive ? _ui.theme.accent : _ui.theme.border;
+        [ctx drawRoundedRect:mf_r4(rr) fill:rowFill border:rowBord
+                      radius:pillRad borderWidth:(isActive ? 1.5f : 0.9f) clip:mf_no_clip() overlay:NO];
+        if (isActive) {
+            [ctx drawRoundedRect:simd_make_float4(rr.x + 2.0f, rr.y + 5.0f, 3.0f, rr.h - 10.0f)
+                            fill:_ui.theme.accent border:simd_make_float4(0)
+                          radius:1.5f borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+        }
+
+        MfRect innerR = mf_rect_inset(rr, 7.0f, 3.0f);
+        float iconBtnW = fminf(24.0f, innerR.h + 2.0f);
+        MfRect visR  = mf_rect_split_left(&innerR, iconBtnW, 4.0f);
+        MfRect lockR = mf_rect_split_left(&innerR, iconBtnW, 5.0f);
+        MfRect opaR  = mf_rect_split_right(&innerR, 38.0f, 4.0f);
+        MfRect selR  = innerR;
+
+        /* Visibility Eye Toggle */
+        if ([_ui button:kCanvasLayerVisIds[idx] rect:mf_r4(visR) variant:MF_BTN_GHOST]) {
+            mf_canvas_layer_set(_canvas, idx, lyr.name, !lyr.visible, lyr.locked, lyr.opacity);
+            lyr.visible = !lyr.visible;
+        }
+        [_ui setTooltip:(lyr.visible ? "Hide layer" : "Show layer") forRect:mf_r4(visR)];
+        {
+            float eDim = fminf(15.0f, fminf(visR.w, visR.h) - 2.0f);
+            MfRect eIcon = mf_rect_center(visR, eDim, eDim);
+            simd_float4 eyeCol = lyr.visible
+                ? (isActive ? _ui.theme.accent : _ui.theme.text_primary)
+                : simd_make_float4(_ui.theme.text_muted.x, _ui.theme.text_muted.y, _ui.theme.text_muted.z, 0.42f);
+            [_ui svgPath:"M 2 12 Q 12 4 22 12 Q 12 20 2 12 Z"
+                 viewBox:simd_make_float4(0, 0, 24, 24)
+                    rect:mf_r4(eIcon)
+                    fill:simd_make_float4(0)
+                  stroke:eyeCol
+             strokeWidth:1.8f];
+            if (lyr.visible) {
+                float pSz = fmaxf(3.5f, eDim * 0.28f);
+                MfRect pup = mf_rect_center(eIcon, pSz, pSz);
+                [ctx drawRoundedRect:mf_r4(pup) fill:eyeCol border:simd_make_float4(0)
+                              radius:(pSz * 0.5f) borderWidth:0.0f clip:mf_no_clip() overlay:NO];
+            } else {
+                [ctx drawLineFrom:simd_make_float2(eIcon.x + 2.0f, eIcon.y + eIcon.h - 2.0f)
+                               to:simd_make_float2(eIcon.x + eIcon.w - 2.0f, eIcon.y + 2.0f)
+                            color:_ui.theme.danger thickness:1.5f dashed:0.0f flowSpeed:0.0f overlay:NO];
+            }
+        }
+
+        /* Lock Toggle */
+        if ([_ui button:kCanvasLayerLockIds[idx] rect:mf_r4(lockR) variant:MF_BTN_GHOST]) {
+            mf_canvas_layer_set(_canvas, idx, lyr.name, lyr.visible, !lyr.locked, lyr.opacity);
+            lyr.locked = !lyr.locked;
+        }
+        [_ui setTooltip:(lyr.locked ? "Unlock layer" : "Lock layer") forRect:mf_r4(lockR)];
+        {
+            float lDim = fminf(13.0f, fminf(lockR.w, lockR.h) - 2.0f);
+            MfRect lIcon = mf_rect_center(lockR, lDim, lDim);
+            simd_float4 lkCol = lyr.locked
+                ? _ui.theme.warning
+                : simd_make_float4(_ui.theme.text_muted.x, _ui.theme.text_muted.y, _ui.theme.text_muted.z, 0.36f);
+            [_ui svgIcon:MF_ICON_LOCK rect:mf_r4(lIcon) color:lkCol strokeWidth:(lyr.locked ? 0.0f : 1.5f)];
+        }
+
+        /* Click-to-Select Layer Label (clean ghost hit button inside highlighted row) */
+        char lyrLbl[48];
+        snprintf(lyrLbl, sizeof(lyrLbl), "L%u · %s", idx + 1u, lyr.name[0] ? lyr.name : "Layer");
+        if ([_ui button:lyrLbl rect:mf_r4(selR) variant:MF_BTN_GHOST]) {
+            mf_canvas_set_active_layer(_canvas, idx);
+            activeLayer = idx;
+            _canvasBrush.layer_idx = (uint8_t)idx;
+        }
+
+        /* Opacity Readout */
+        char opStr[16];
+        snprintf(opStr, sizeof(opStr), "%.0f%%", lyr.opacity * 100.0f);
+        [ctx drawText:opStr x:(opaR.x + opaR.w - 2.0f) y:(opaR.y + opaR.h * 0.5f) align:MF_ALIGN_RIGHT
+                 font:MF_FONT_MONO size:9.5f bold:YES
+                color:(isActive ? _ui.theme.accent : _ui.theme.text_muted) alpha:(lyr.visible ? 1.0f : 0.45f)
+                 clip:mf_no_clip() overlay:NO];
+    }
+
+    /* --- Card 3: Canvas Actions & Zero-Alloc SVG Export --- */
+    [_ui card:mf_r4(actCard) title:"Actions & SVG Export" elevation:8.0f];
+    MfRect ac = mf_rect_pad(actCard, (MfEdgeInsets){ 38.0f, 12.0f, 10.0f, 12.0f });
+
+    MfRect urRow = mf_rect_split_top(&ac, 28.0f, 7.0f);
+    MfRect urBtns[2];
+    mf_layout_hstack(urRow, halfW, 2, 7.0f, urBtns);
+    if ([_ui button:"↶ Undo" rect:mf_r4(urBtns[0]) variant:MF_BTN_SECONDARY]) {
+        if (mf_canvas_undo(_canvas)) [_ui pushToast:"Canvas Undo" accentHex:kAccentPalette[_accentIdx] duration:1.4f];
+    }
+    if ([_ui button:"↷ Redo" rect:mf_r4(urBtns[1]) variant:MF_BTN_SECONDARY]) {
+        if (mf_canvas_redo(_canvas)) [_ui pushToast:"Canvas Redo" accentHex:0x10B981 duration:1.4f];
+    }
+
+    MfRect utilRow = mf_rect_split_top(&ac, 28.0f, 8.0f);
+    float thirdW[3] = { 1.15f, 0.98f, 0.87f };
+    MfRect utilBtns[3];
+    mf_layout_hstack(utilRow, thirdW, 3, 6.0f, utilBtns);
+    if ([_ui button:"Reset View" rect:mf_r4(utilBtns[0]) variant:MF_BTN_SECONDARY]) {
+        mf_canvas_reset_view(_canvas);
+        [_ui pushToast:"Camera reset to 100%" accentHex:kAccentPalette[_accentIdx] duration:1.5f];
+    }
+    if ([_ui button:"Re-Seed" rect:mf_r4(utilBtns[1]) variant:MF_BTN_SECONDARY]) {
+        mf_canvas_seed_demo(_canvas);
+        MfCanvasCamera resetCam = mf_canvas_get_camera(_canvas);
+        resetCam.zoom = 1.12f;
+        mf_canvas_set_camera(_canvas, resetCam);
+        [_ui pushToast:"Re-seeded 3-layer vector demo" accentHex:0x10B981 duration:1.8f];
+    }
+    if ([_ui button:"Clear" rect:mf_r4(utilBtns[2]) variant:MF_BTN_DANGER]) {
+        mf_canvas_clear(_canvas);
+        [_ui pushToast:"Canvas cleared (⌘Z to undo)" accentHex:0xEF4444 duration:1.8f];
+    }
+
+    if ([_ui button:"Export SVG" rect:mf_r4(ac) variant:MF_BTN_PRIMARY]) {
+        [self exportCanvasSvgAction];
+    }
+    [_ui setTooltip:"Export vector canvas to zero-alloc SVG buffer (clipboard + Save dialog)" forRect:mf_r4(ac)];
+
+    return _canvasLastResult.drawing ? YES : NO;
+}
+
+/* =========================================================================
  * Main 120Hz Render Frame (with MfFrameProfiler + Named Spans + v2 Overlays)
  * ========================================================================= */
 - (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
@@ -3127,53 +3575,55 @@ static const MfCommandItem kStudioCommands[24] = {
                  clip:mf_no_clip() overlay:NO];
     }
 
-    /* 2. Left Navigation Sidebar (276px — fits 7 modules, Any-Style card, Telemetry & full SafetyBadge at 1.04x) */
+    /* 2. Left Navigation Sidebar (276px — fits all 8 modules, Any-Style card, Telemetry & full SafetyBadge at 1.04x) */
     float sideW = 276.0f;
     [ctx drawRoundedRect:simd_make_float4(0, 54.0f, sideW, h - 54.0f) fill:_ui.theme.surface
                   border:_ui.theme.border radius:0.0f borderWidth:chromeBorderW clip:mf_no_clip() overlay:NO];
 
-    [ctx drawText:"STUDIO MODULES (v4.0)" x:14.0f y:72.0f align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.8f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"STUDIO MODULES (v4.0)" x:14.0f y:69.0f align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
 
-    const char *navLabels[7] = {
+    const char *navLabels[8] = {
         "1 · Motion & Physics",
         "2 · GPU & Shaders",
         "3 · UTF-8 & Virtual",
         "4 · SIMD & Memory",
         "5 · Pro Audio & UI",
         "6 · IDE & v3",
-        "7 · SVGs & Graphs"
+        "7 · SVGs & Graphs",
+        "8 · Canvas"
     };
-    const char *navSubs[7] = {
+    const char *navSubs[8] = {
         "Springs · Splines · Particles",
         "13 SDF · Aurora · MetalStats",
         "BiDi · SplitPane · 100k List",
         "NEON · Slab · Intern · MPSC",
         "FFT · Pluck · FM · WAV · Mixer",
         "Editor · Flex · Blur · Chords",
-        "LTTB · OHLC · Donut · Nodes"
+        "LTTB · OHLC · Donut · Nodes",
+        "Infinite Zoom · 8 Layers · SVG"
     };
-    for (int i = 0; i < 7; i++) {
-        float ny = 84.0f + (float)i * 48.0f;
-        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 30.0f);
+    for (int i = 0; i < 8; i++) {
+        float ny = 80.0f + (float)i * 46.0f;
+        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 29.0f);
         if ([_ui button:navLabels[i] rect:nr variant:(i == _tab ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
             _tab = i;
         }
-        [ctx drawText:navSubs[i] x:20.0f y:(ny + 38.0f) align:MF_ALIGN_LEFT
-                 font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:navSubs[i] x:20.0f y:(ny + 36.5f) align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:8.8f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
     }
 
     /* Sidebar Any-Style Quick Preset & WCAG Contrast Card */
     MfThemeSpec curSpec = [_ui currentStyle];
     float sideCardRad = (_stylePresetIdx > 0) ? curSpec.radius_md : 10.0f;
     float sideCardBw  = (_stylePresetIdx > 0) ? fminf(2.2f, curSpec.border_width) : 1.0f;
-    simd_float4 stCardR = simd_make_float4(12.0f, h - 322.0f, sideW - 24.0f, 108.0f);
+    simd_float4 stCardR = simd_make_float4(12.0f, h - 296.0f, sideW - 24.0f, 106.0f);
     [ctx drawRoundedRect:stCardR fill:_ui.theme.pill border:_ui.theme.border
                   radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ANY-STYLE ENGINE (⌘K ⌘S)" x:(stCardR.x + 10.0f) y:(stCardR.y + 16.0f) align:MF_ALIGN_LEFT
+    [ctx drawText:"ANY-STYLE ENGINE (⌘K ⌘S)" x:(stCardR.x + 10.0f) y:(stCardR.y + 15.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
     if ([_ui dropdownButton:kStylePresetLabels[_stylePresetIdx] id:"side_style_dd"
-                       rect:simd_make_float4(stCardR.x + 10.0f, stCardR.y + 28.0f, stCardR.z - 20.0f, 26.0f)
+                       rect:simd_make_float4(stCardR.x + 10.0f, stCardR.y + 27.0f, stCardR.z - 20.0f, 26.0f)
                       items:styleItems selectedIndex:&_stylePresetIdx inView:ctx.view]) {
         [self selectStylePresetIndex:_stylePresetIdx showToast:YES];
     }
@@ -3189,17 +3639,17 @@ static const MfCommandItem kStudioCommands[24] = {
              (_stylePresetIdx > 0 ? curSpec.radius_md : 12.0f),
              (_stylePresetIdx > 0 ? curSpec.border_width : 1.0f),
              (_stylePresetIdx > 0 && curSpec.hard_shadow) ? "HardSh" : "SoftSh");
-    [ctx drawTextClipped:stMeta1 x:(stCardR.x + 10.0f) y:(stCardR.y + 70.0f) maxWidth:(stCardR.z - 20.0f)
+    [ctx drawTextClipped:stMeta1 x:(stCardR.x + 10.0f) y:(stCardR.y + 69.0f) maxWidth:(stCardR.z - 20.0f)
                     font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_primary alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:stMeta2 x:(stCardR.x + 10.0f) y:(stCardR.y + 90.0f) maxWidth:(stCardR.z - 20.0f)
+    [ctx drawTextClipped:stMeta2 x:(stCardR.x + 10.0f) y:(stCardR.y + 89.0f) maxWidth:(stCardR.z - 20.0f)
                     font:MF_FONT_MONO size:9.0f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
 
     /* Sidebar Bottom Live Engine Telemetry Card (v4.0 Atlas + Reactive Signals + Chords) */
     MFMetalStats mStats = ctx.stats;
-    simd_float4 telR = simd_make_float4(12.0f, h - 204.0f, sideW - 24.0f, 156.0f);
+    simd_float4 telR = simd_make_float4(12.0f, h - 182.0f, sideW - 24.0f, 138.0f);
     [ctx drawRoundedRect:telR fill:_ui.theme.pill border:_ui.theme.border
                   radius:sideCardRad borderWidth:sideCardBw clip:mf_no_clip() overlay:NO];
-    [ctx drawText:"ENGINE TELEMETRY v4.0" x:(telR.x + 10.0f) y:(telR.y + 17.0f) align:MF_ALIGN_LEFT
+    [ctx drawText:"ENGINE TELEMETRY v4.0" x:(telR.x + 10.0f) y:(telR.y + 15.0f) align:MF_ALIGN_LEFT
              font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.accent alpha:1.0f clip:mf_no_clip() overlay:NO];
     char t1[56], t2[56], t3[56], t4[56], t5[56];
     snprintf(t1, sizeof(t1), "View: %.0f×%.0f @%.0fx Retina", w, h, ctx.backingScale);
@@ -3208,15 +3658,15 @@ static const MfCommandItem kStudioCommands[24] = {
     snprintf(t4, sizeof(t4), "SigGen: #%llu · A11y: %u",
              (unsigned long long)mf_signal_dirty_generation(&_reactive.store),
              _ui.a11yTree->count);
-    snprintf(t5, sizeof(t5), "⌘K ⌘S Style · ⌘K ⌘G Graphs");
-    [ctx drawTextClipped:t1 x:(telR.x + 10.0f) y:(telR.y + 40.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_primary alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:t2 x:(telR.x + 10.0f) y:(telR.y + 62.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:t3 x:(telR.x + 10.0f) y:(telR.y + 84.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:t4 x:(telR.x + 10.0f) y:(telR.y + 106.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.8f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
-    [ctx drawTextClipped:t5 x:(telR.x + 10.0f) y:(telR.y + 134.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:0.95f overlay:NO];
+    snprintf(t5, sizeof(t5), "⌘K ⌘S Style · ⌘K ⌘C Canvas");
+    [ctx drawTextClipped:t1 x:(telR.x + 10.0f) y:(telR.y + 36.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_primary alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t2 x:(telR.x + 10.0f) y:(telR.y + 55.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t3 x:(telR.x + 10.0f) y:(telR.y + 74.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t4 x:(telR.x + 10.0f) y:(telR.y + 93.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.6f bold:NO color:_ui.theme.text_muted alpha:1.0f overlay:NO];
+    [ctx drawTextClipped:t5 x:(telR.x + 10.0f) y:(telR.y + 118.0f) maxWidth:(telR.z - 20.0f) font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.accent alpha:0.95f overlay:NO];
 
     /* Sidebar Footer Live Zero-Leak Safety Auditor Badge (w = 264px -> full unclipped text even at 1.04x!) */
-    [_ui safetyBadge:simd_make_float4(6.0f, h - 38.0f, sideW - 12.0f, 28.0f)];
+    [_ui safetyBadge:simd_make_float4(6.0f, h - 36.0f, sideW - 12.0f, 28.0f)];
     mf_profiler_end_span(&_profiler, spChrome);
 
     /* 3. Active Tab Content Area */
@@ -3229,7 +3679,8 @@ static const MfCommandItem kStudioCommands[24] = {
     else if (_tab == 3) anim = [self drawMathMemTab:ctx area:content];
     else if (_tab == 4) anim = [self drawAudioUiTab:ctx area:content];
     else if (_tab == 5) anim = [self drawIdeV3Tab:ctx area:content dt:dt];
-    else                anim = [self drawSvgGraphsTab:ctx area:content dt:dt];
+    else if (_tab == 6) anim = [self drawSvgGraphsTab:ctx area:content dt:dt];
+    else                anim = [self drawCanvasTab:ctx area:content dt:dt];
     mf_profiler_end_span(&_profiler, spTab);
 
     /* 4. Global Overlays (Drawer, Modal, ⌘K Command Palette, Frosted PerfHUD) */
@@ -3311,7 +3762,7 @@ static const MfCommandItem kStudioCommands[24] = {
                             open:&_paletteOpen
                            state:&_paletteState
                            items:kStudioCommands
-                           count:24
+                           count:25
                 outExecutedIndex:&execCmd]) {
         [_ui endCommandPalette];
     }
@@ -3338,10 +3789,24 @@ static const MfCommandItem kStudioCommands[24] = {
 }
 
 /* =========================================================================
- * Input & AppKit Delegate Routing
+ * Input & AppKit Delegate Routing (Coalesced Force Touch Pressure + Scroll)
  * ========================================================================= */
-- (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt    { (void)ctx; [_ui onMouseDownAt:pt]; }
-- (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt { (void)ctx; [_ui onMouseDraggedAt:pt]; }
+- (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt {
+    float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
+    [_ui onMouseDownAt:pt pressure:p];
+}
+- (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt pressure:(float)pressure {
+    (void)ctx;
+    [_ui onMouseDownAt:pt pressure:pressure];
+}
+- (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt {
+    float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
+    [_ui onMouseDraggedAt:pt pressure:p];
+}
+- (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt pressure:(float)pressure {
+    (void)ctx;
+    [_ui onMouseDraggedAt:pt pressure:pressure];
+}
 - (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt      { (void)ctx; [_ui onMouseUpAt:pt]; }
 - (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt   { (void)ctx; [_ui onMouseMovedAt:pt]; }
 
@@ -3349,6 +3814,9 @@ static const MfCommandItem kStudioCommands[24] = {
     (void)ctx; (void)pt;
     if (_tab == 0 && !_paletteOpen && !_drawerOpen && !_modalOpen) {
         mf_scroll_impulse(&_scrollPhys, -(float)deltaY * 1.5f, -(float)deltaY * 22.0f);
+        [self.gfx wake];
+    } else if (_tab == 7 && !_paletteOpen && !_drawerOpen && !_modalOpen) {
+        /* StudioMetalView scrollWheel: already routed deltaX/deltaY to [_ui onScrollDeltaX:deltaY:at:] */
         [self.gfx wake];
     }
 }
@@ -3359,6 +3827,17 @@ static const MfCommandItem kStudioCommands[24] = {
     BOOL cmd = ((mods & NSEventModifierFlagCommand) != 0);
     BOOL shift = ((mods & NSEventModifierFlagShift) != 0);
     NSString *chars = [e.charactersIgnoringModifiers lowercaseString];
+
+    /* Canvas O(1) Undo/Redo on Tab 8 (⌘Z / ⇧⌘Z) */
+    if (cmd && !_paletteOpen && _tab == 7 && [chars isEqualToString:@"z"]) {
+        if (shift) {
+            if (_canvas && mf_canvas_redo(_canvas)) [_ui pushToast:"Canvas Redo (⇧⌘Z)" accentHex:0x10B981 duration:1.6f];
+        } else {
+            if (_canvas && mf_canvas_undo(_canvas)) [_ui pushToast:"Canvas Undo (⌘Z)" accentHex:kAccentPalette[_accentIdx] duration:1.6f];
+        }
+        [self.gfx wake];
+        return;
+    }
 
     /* UndoStack shortcut when not editing in the v3 CodeEditor */
     if (cmd && !_paletteOpen && !(_tab == 5 && _codeFocused) && [chars isEqualToString:@"z"]) {
@@ -3525,10 +4004,27 @@ static const MfCommandItem kStudioCommands[24] = {
     BOOL ok11 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"11_v4_audio_neobrutal.png"]
                                         width:W height:H dt:(1.0f / 60.0f) time:6.95];
 
+    /* 12. v4.0 Native GPU Drawing Canvas Studio in Tactile Hardware Preset — 9 Tools, 8 Layers, 1-Draw-Call Mesh */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 7; _stylePresetIdx = (int)MF_STYLE_TACTILE_HARDWARE + 1;
+    _canvasShowGrid = YES;
+    _canvasBrush.tool = MF_CANVAS_TOOL_PEN;
+    [self applyCanvasColorIndex:0];
+    if (_canvas) {
+        mf_canvas_seed_demo(_canvas);
+        MfCanvasCamera cam = mf_canvas_get_camera(_canvas);
+        cam.zoom = 1.12f;
+        mf_canvas_set_camera(_canvas, cam);
+    }
+    [_ui onMouseMovedAt:NSMakePoint(760.0, 520.0)];
+    for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:7.2 + (double)i * 0.016];
+    BOOL ok12 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"12_v4_canvas_studio.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:7.55];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12) ? 0 : 1;
 }
 
 @end

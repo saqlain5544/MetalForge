@@ -11,6 +11,7 @@
 #include <time.h>
 #include <simd/simd.h>
 #include "mf_audio.h"
+#include "mf_canvas.h"
 #include "mf_charts.h"
 #include "mf_concurrent.h"
 #include "mf_flexbox.h"
@@ -430,8 +431,10 @@ typedef enum {
     STUDIO_ACT_TAB_5,
     STUDIO_ACT_TAB_6,
     STUDIO_ACT_TAB_7,
+    STUDIO_ACT_TAB_8,
     STUDIO_ACT_CYCLE_STYLE,
     STUDIO_ACT_JUMP_GRAPHS,
+    STUDIO_ACT_JUMP_CANVAS,
     STUDIO_ACT_LOAD_10K_ZIG
 } StudioKeyAction;
 
@@ -452,6 +455,8 @@ static inline void studio_keymap_setup(MfKeymap *km) {
                          STUDIO_ACT_CYCLE_STYLE, "Cycle Any-Style Preset");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'G', MF_MOD_CMD },
                          STUDIO_ACT_JUMP_GRAPHS, "Jump to SVGs & Graphs Tab");
+    mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'C', MF_MOD_CMD },
+                         STUDIO_ACT_JUMP_CANVAS, "Jump to GPU Drawing Canvas Tab");
     mf_keymap_bind_chord(km, "editor", cmdK, (MfKeyStroke){ 'L', MF_MOD_CMD },
                          STUDIO_ACT_LOAD_10K_ZIG, "Load 10k-Line Zig Stress Buffer");
 
@@ -466,6 +471,7 @@ static inline void studio_keymap_setup(MfKeymap *km) {
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '5', MF_MOD_CMD }, STUDIO_ACT_TAB_5, "Tab 5");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '6', MF_MOD_CMD }, STUDIO_ACT_TAB_6, "Tab 6");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '7', MF_MOD_CMD }, STUDIO_ACT_TAB_7, "Tab 7");
+    mf_keymap_bind_single(km, "global", (MfKeyStroke){ '8', MF_MOD_CMD }, STUDIO_ACT_TAB_8, "Tab 8");
 }
 
 /* =========================================================================
