@@ -15,6 +15,7 @@ pub const text_buffer = @import("text_buffer.zig");
 pub const svg = @import("svg.zig");
 pub const charts = @import("charts.zig");
 pub const style = @import("style.zig");
+pub const canvas = @import("canvas.zig");
 
 comptime {
     _ = anim;
@@ -34,6 +35,7 @@ comptime {
     _ = svg;
     _ = charts;
     _ = style;
+    _ = canvas;
 }
 
 test {

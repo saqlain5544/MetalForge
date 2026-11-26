@@ -18,6 +18,7 @@
 #include "mf_svg.h"
 #include "mf_charts.h"
 #include "mf_style.h"
+#include "mf_canvas.h"
 
 #ifdef __OBJC__
 #include "mf_metal.h"

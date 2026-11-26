@@ -9,6 +9,7 @@
 #include "mf_svg.h"
 #include "mf_charts.h"
 #include "mf_audio.h"
+#include "mf_canvas.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -707,6 +708,72 @@ int main(void) {
                us_per_block, x_realtime);
 
         mf_audio_reset_voices();
+    }
+
+    /* 17. Canvas 500-stroke tessellation (NEON AABB cull + Catmull-Rom variable-width ribbons) */
+    {
+        MfCanvas *c = mf_canvas_create();
+        MfCanvasVert *verts = (MfCanvasVert *)malloc(262144u * sizeof(MfCanvasVert));
+        uint32_t *indices = (uint32_t *)malloc(524288u * sizeof(uint32_t));
+        if (c && verts && indices) {
+            MfCanvasBrush pen = mf_canvas_default_brush(MF_CANVAS_TOOL_PEN);
+            pen.size = 4.5f;
+            pen.smoothing = 0.25f;
+            pen.pressure_sensitivity = 0.85f;
+            for (int s = 0; s < 500; s++) {
+                float bx, by;
+                if (s < 380) {
+                    bx = -540.0f + (float)(s % 20) * 54.0f;
+                    by = -340.0f + (float)(s / 20) * 36.0f;
+                } else {
+                    /* Offscreen strokes to exercise 4-wide NEON AABB frustum culling */
+                    int k = s - 380;
+                    bx = 2400.0f + (float)(k % 12) * 45.0f;
+                    by = 1800.0f + (float)(k / 12) * 45.0f;
+                }
+                (void)mf_canvas_stroke_begin(c, bx, by, 0.35f, pen);
+                for (int p = 1; p < 12; p++) {
+                    float fp = (float)p;
+                    (void)mf_canvas_stroke_point(
+                        c,
+                        bx + fp * 3.0f,
+                        by + sinf(fp * 0.65f + (float)s * 0.1f) * 9.0f,
+                        0.25f + 0.70f * sinf(fp * 0.26f),
+                        false);
+                }
+                (void)mf_canvas_stroke_end(c);
+            }
+
+            uint32_t vc = 0u, ic = 0u, culled = 0u;
+            /* Warmup */
+            for (int w = 0; w < 8; w++) {
+                (void)mf_canvas_tessellate_visible(c, 0.0f, 0.0f, 1280.0f, 800.0f,
+                                                   verts, 262144u, indices, 524288u,
+                                                   &vc, &ic, &culled);
+            }
+
+            const int ITERS = 200;
+            uint64_t t0 = mf_time_now_ns();
+            uint64_t total_tris = 0u;
+            float acc = 0.0f;
+            for (int it = 0; it < ITERS; it++) {
+                (void)mf_canvas_tessellate_visible(c, 0.0f, 0.0f, 1280.0f, 800.0f,
+                                                   verts, 262144u, indices, 524288u,
+                                                   &vc, &ic, &culled);
+                total_tris += (uint64_t)(ic / 3u);
+                if (vc > 0u) acc += verts[0].pos[0] + verts[vc - 1u].pos[1];
+            }
+            uint64_t dt = mf_time_now_ns() - t0;
+            g_sink_u64 += total_tris + culled;
+            g_sink_f32 += acc;
+            double ms_per_frame = ((double)dt / (double)ITERS) / 1e6;
+            double fps_cap = 1000.0 / ms_per_frame;
+            printf("[17] Canvas 500-stroke   : %8.3f ms/frame   (%.0f fps, %u verts, %u tris, %u culled)\n",
+                   ms_per_frame, fps_cap, vc, ic / 3u, culled);
+        }
+        free(verts);
+        free(indices);
+        mf_canvas_destroy(c);
     }
 
     return (g_sink_u64 == 0 && g_sink_f32 == 123456.0f) ? 1 : 0;

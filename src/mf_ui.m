@@ -3,9 +3,12 @@
 #import "mf_utf8.h"
 #import "mf_audio.h"
 #import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
 #include <ctype.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define MF_UI_WIDGET_HASH_MASK    (MF_UI_WIDGET_HASH_SIZE - 1u)
@@ -19,11 +22,22 @@
 #define MF_UI_SVG_MAX_STROKE_VTX  4096
 #define MF_UI_SVG_MAX_INDICES     12288
 #define MF_UI_VEC_MAX_VERTS       4096
+#define MF_UI_CANVAS_MAX_VERTS    32768u
+#define MF_UI_CANVAS_MAX_INDICES  65536u
 #define MF_UI_CHART_MAX_PTS       512
 #define MF_UI_FFT_MAX_N           512
 #define MF_UI_FFT_MAX_BINS        (MF_UI_FFT_MAX_N / 2 + 1)
 #define MF_UI_SPECTRUM_BANDS      64
 #define MF_UI_MAX_SPECTRUMS       4
+
+_Static_assert(sizeof(MfCanvasVert) == sizeof(MfVecVertex),
+               "MfCanvasVert must match 32-byte MfVecVertex for zero-copy GPU submission");
+_Static_assert(offsetof(MfCanvasVert, pos) == offsetof(MfVecVertex, pos),
+               "MfCanvasVert.pos offset must match MfVecVertex.pos");
+_Static_assert(offsetof(MfCanvasVert, edge_aa) == offsetof(MfVecVertex, edgeAA),
+               "MfCanvasVert.edge_aa offset must match MfVecVertex.edgeAA");
+_Static_assert(offsetof(MfCanvasVert, color) == offsetof(MfVecVertex, color),
+               "MfCanvasVert.color offset must match MfVecVertex.color");
 
 static inline float mf_ui_clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -429,6 +443,15 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     int32_t  _graphWireFromPort;
     float    _graphCycleFlashT;
     float    _graphPhase;
+
+    /* Native GPU Drawing Canvas scratch pool (allocated ONCE in init, freed in dealloc) */
+    MfCanvasVert *_canvasVerts;
+    uint32_t     *_canvasIndices;
+    uint64_t      _canvasActiveWid;
+    uint8_t       _canvasDragMode; /* 0=none, 1=draw, 2=erase, 3=pan */
+    NSPoint       _canvasLastPanPt;
+    NSPoint       _canvasLastSamplePt;
+    float         _canvasLastPressure;
 }
 
 - (BOOL)needsAnimation { return _needsAnim; }
@@ -476,8 +499,26 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         mf_a11y_init(&_a11y);
         [self syncOsAccessibilityPrefs];
         gfx.view.a11yTree = &_a11y;
+        _canvasVerts = (MfCanvasVert *)malloc((size_t)MF_UI_CANVAS_MAX_VERTS * sizeof(MfCanvasVert));
+        _canvasIndices = (uint32_t *)malloc((size_t)MF_UI_CANVAS_MAX_INDICES * sizeof(uint32_t));
+        if (!_canvasVerts || !_canvasIndices) {
+            free(_canvasVerts);
+            free(_canvasIndices);
+            _canvasVerts = NULL;
+            _canvasIndices = NULL;
+        }
+        _canvasActiveWid = 0;
+        _canvasDragMode = 0;
+        _canvasLastPressure = 1.0f;
     }
     return self;
+}
+
+- (void)dealloc {
+    free(_canvasVerts);
+    _canvasVerts = NULL;
+    free(_canvasIndices);
+    _canvasIndices = NULL;
 }
 
 - (BOOL)hitTestPoint:(NSPoint)pt rect:(simd_float4)r {
@@ -5727,6 +5768,389 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     }
 
     [_gfx popRoundedClipRect];
+    return res;
+}
+
+/* =========================================================================
+ * 22. Interactive Native GPU Drawing Canvas (Infinite Zoom, Coalesced Input)
+ * ========================================================================= */
+- (MfCanvasWidgetResult)drawingCanvas:(const char *)wid
+                                 rect:(simd_float4)r
+                               canvas:(MfCanvas *)canvas
+                                brush:(const MfCanvasBrush *)brush
+                             showGrid:(BOOL)showGrid {
+    MfCanvasWidgetResult res;
+    memset(&res, 0, sizeof(res));
+
+    if (!mf_ui_guard_rect(r)) return res;
+    if (!canvas) {
+        mf_safety_record_fault(MF_FAULT_NULL_GUARD);
+        return res;
+    }
+
+    const char *safeWid = wid ? wid : "drawing_canvas";
+    uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0xCA47A510ULL);
+
+    MfCanvasBrush effBrush = brush ? *brush : mf_canvas_default_brush(MF_CANVAS_TOOL_PEN);
+    if (effBrush.tool >= MF_CANVAS_TOOL_COUNT) effBrush.tool = MF_CANVAS_TOOL_PEN;
+    if (!isfinite(effBrush.size) || effBrush.size < 0.25f) effBrush.size = 4.5f;
+    if (effBrush.size > 256.0f) effBrush.size = 256.0f;
+    if (!isfinite(effBrush.opacity)) effBrush.opacity = 1.0f;
+    effBrush.opacity = mf_ui_clamp01(effBrush.opacity);
+    for (int i = 0; i < 4; i++) {
+        effBrush.color[i] = isfinite(effBrush.color[i]) ? mf_ui_clamp01(effBrush.color[i]) : 1.0f;
+    }
+
+    BOOL overlayBlocked = (_overlayActivePrev && !_overlayMode);
+    BOOL hovered = [self hitTestRect:r];
+    res.hovered = hovered ? true : false;
+
+    /* If an overlay opened while this canvas was actively drawing, commit cleanly and yield */
+    if (overlayBlocked && _canvasActiveWid == h) {
+        if (_canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas)) {
+            if (mf_canvas_stroke_end(canvas)) {
+                res.stroke_committed = true;
+            }
+        }
+        _canvasActiveWid = 0;
+        _canvasDragMode = 0;
+    }
+
+    NSEventModifierFlags mods = [NSEvent modifierFlags];
+    BOOL shiftHeld  = (mods & NSEventModifierFlagShift) != 0;
+    BOOL altHeld    = (mods & NSEventModifierFlagOption) != 0;
+    BOOL cmdHeld    = (mods & NSEventModifierFlagCommand) != 0;
+    BOOL middleDown = ([NSEvent pressedMouseButtons] & (1u << 2)) != 0;
+    BOOL spacePan   = (_focusedInputId == 0) &&
+                      CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)49);
+
+    /* 1. Scroll-Wheel / Trackpad Zoom-to-Cursor (blocked when overlays active) */
+    if (hovered && _hasScrollEvent && !overlayBlocked) {
+        if (fabsf(_scrollDeltaY) > 0.0001f) {
+            float clampedDy = fmaxf(-12.0f, fminf(12.0f, _scrollDeltaY));
+            float zoomFactor = expf(clampedDy * 0.045f);
+            mf_canvas_zoom_at(canvas, (float)_mouse.x, (float)_mouse.y,
+                              r.x, r.y, r.z, r.w, zoomFactor);
+            _needsAnim = YES;
+        } else if (fabsf(_scrollDeltaX) > 0.0001f && !cmdHeld) {
+            mf_canvas_pan_by(canvas, _scrollDeltaX * 4.0f, 0.0f);
+            _needsAnim = YES;
+        }
+        _scrollDeltaX = 0.0f;
+        _scrollDeltaY = 0.0f;
+        _hasScrollEvent = NO;
+    }
+
+    /* 2. Coalesced Sub-Frame Pointer Input (zero single-click drops, Force Touch pressure) */
+    if (!overlayBlocked) {
+        const MfPointerSample *samples = NULL;
+        uint32_t sampleCount = [self pointerSamples:&samples];
+
+        for (uint32_t si = 0; si < sampleCount; si++) {
+            const MfPointerSample s = samples[si];
+            if (!isfinite(s.x) || !isfinite(s.y)) continue;
+
+            if (s.kind == 1u) { /* Mouse Down */
+                NSPoint downPt = NSMakePoint(s.x, s.y);
+                BOOL insideDown = [self hitTestPoint:downPt rect:r];
+                if (insideDown && (_activeDragId == 0 || _activeDragId == h)) {
+                    /* Finalize any stale active stroke before starting fresh */
+                    if (_canvasActiveWid == h && _canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas)) {
+                        if (mf_canvas_stroke_end(canvas)) res.stroke_committed = true;
+                    }
+                    BOOL wantPan = (effBrush.tool == MF_CANVAS_TOOL_PAN) || altHeld || middleDown || spacePan;
+                    if (wantPan) {
+                        _canvasActiveWid = h;
+                        _canvasDragMode = 3;
+                        _canvasLastPanPt = downPt;
+                        if (_mouseDown) _activeDragId = h;
+                        else _dragConsumedRelease = YES;
+                        _needsAnim = YES;
+                    } else if (effBrush.tool == MF_CANVAS_TOOL_ERASER) {
+                        float wx = 0.0f, wy = 0.0f;
+                        if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
+                            MfCanvasCamera cam = mf_canvas_get_camera(canvas);
+                            float eraseR = fmaxf(effBrush.size * 0.5f, 4.0f / fmaxf(MF_CANVAS_MIN_ZOOM, cam.zoom));
+                            uint32_t erased = mf_canvas_erase_at(canvas, wx, wy, eraseR);
+                            if (erased > 0u) {
+                                _needsAnim = YES;
+                                if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 0.86f, 0.0f);
+                            }
+                        }
+                        _canvasActiveWid = h;
+                        _canvasDragMode = 2;
+                        _canvasLastSamplePt = downPt;
+                        if (_mouseDown) _activeDragId = h;
+                        else _dragConsumedRelease = YES;
+                    } else {
+                        float wx = 0.0f, wy = 0.0f;
+                        if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
+                            float p = (isfinite(s.pressure) && s.pressure > 0.0f) ? s.pressure : 1.0f;
+                            if (mf_canvas_stroke_begin(canvas, wx, wy, p, effBrush)) {
+                                _canvasActiveWid = h;
+                                _canvasDragMode = 1;
+                                _canvasLastSamplePt = downPt;
+                                _canvasLastPressure = p;
+                                if (_mouseDown) _activeDragId = h;
+                                else _dragConsumedRelease = YES;
+                                _needsAnim = YES;
+                            }
+                        }
+                    }
+                } else if (_canvasActiveWid == h) {
+                    if (_canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas)) {
+                        if (mf_canvas_stroke_end(canvas)) res.stroke_committed = true;
+                    }
+                    _canvasActiveWid = 0;
+                    _canvasDragMode = 0;
+                }
+            } else if (s.kind == 2u && _canvasActiveWid == h) { /* Mouse Drag */
+                if (_canvasDragMode == 3) {
+                    float dx = s.x - (float)_canvasLastPanPt.x;
+                    float dy = s.y - (float)_canvasLastPanPt.y;
+                    if (fabsf(dx) > 0.001f || fabsf(dy) > 0.001f) {
+                        mf_canvas_pan_by(canvas, dx, dy);
+                        _needsAnim = YES;
+                    }
+                    _canvasLastPanPt = NSMakePoint(s.x, s.y);
+                } else if (_canvasDragMode == 2) {
+                    float wx = 0.0f, wy = 0.0f;
+                    if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
+                        MfCanvasCamera cam = mf_canvas_get_camera(canvas);
+                        float eraseR = fmaxf(effBrush.size * 0.5f, 4.0f / fmaxf(MF_CANVAS_MIN_ZOOM, cam.zoom));
+                        if (mf_canvas_erase_at(canvas, wx, wy, eraseR) > 0u) {
+                            _needsAnim = YES;
+                        }
+                    }
+                    _canvasLastSamplePt = NSMakePoint(s.x, s.y);
+                } else if (_canvasDragMode == 1) {
+                    float wx = 0.0f, wy = 0.0f;
+                    if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
+                        float p = (isfinite(s.pressure) && s.pressure > 0.0f) ? s.pressure : _canvasLastPressure;
+                        if (mf_canvas_stroke_point(canvas, wx, wy, p, shiftHeld)) {
+                            _needsAnim = YES;
+                        }
+                        _canvasLastSamplePt = NSMakePoint(s.x, s.y);
+                        _canvasLastPressure = p;
+                    }
+                }
+            } else if (s.kind == 3u && _canvasActiveWid == h) { /* Mouse Up */
+                if (_canvasDragMode == 1) {
+                    float dx = s.x - (float)_canvasLastSamplePt.x;
+                    float dy = s.y - (float)_canvasLastSamplePt.y;
+                    if (dx * dx + dy * dy > 0.25f) {
+                        float wx = 0.0f, wy = 0.0f;
+                        if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
+                            float p = (isfinite(s.pressure) && s.pressure > 0.0f) ? s.pressure : _canvasLastPressure;
+                            (void)mf_canvas_stroke_point(canvas, wx, wy, p, shiftHeld);
+                        }
+                    }
+                    if (mf_canvas_has_active_stroke(canvas)) {
+                        if (mf_canvas_stroke_end(canvas)) {
+                            res.stroke_committed = true;
+                            _needsAnim = YES;
+                        }
+                    }
+                } else if (_canvasDragMode == 3) {
+                    float dx = s.x - (float)_canvasLastPanPt.x;
+                    float dy = s.y - (float)_canvasLastPanPt.y;
+                    if (fabsf(dx) > 0.001f || fabsf(dy) > 0.001f) {
+                        mf_canvas_pan_by(canvas, dx, dy);
+                        _needsAnim = YES;
+                    }
+                }
+                _canvasActiveWid = 0;
+                _canvasDragMode = 0;
+            }
+        }
+
+        /* Guard against mouse-up occurring outside the window without an up sample */
+        if (_canvasActiveWid == h && !_mouseDown) {
+            if (_canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas)) {
+                if (mf_canvas_stroke_end(canvas)) {
+                    res.stroke_committed = true;
+                    _needsAnim = YES;
+                }
+            }
+            _canvasActiveWid = 0;
+            _canvasDragMode = 0;
+        }
+    }
+
+    BOOL isDrawing = (_canvasActiveWid == h && _canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas));
+    BOOL isErasing = (_canvasActiveWid == h && _canvasDragMode == 2);
+    BOOL isPanning = (_canvasActiveWid == h && _canvasDragMode == 3);
+    res.drawing = isDrawing ? true : false;
+
+    if (isPanning || (hovered && !overlayBlocked && (effBrush.tool == MF_CANVAS_TOOL_PAN || altHeld || spacePan))) {
+        _desiredCursor = MF_CURSOR_POINTING_HAND;
+    }
+
+    /* Compute cursor world coordinates */
+    MfCanvasCamera cam = mf_canvas_get_camera(canvas);
+    float zoom = fmaxf(MF_CANVAS_MIN_ZOOM, fminf(MF_CANVAS_MAX_ZOOM, cam.zoom));
+    float cursorWX = cam.pan_x;
+    float cursorWY = cam.pan_y;
+    (void)mf_canvas_screen_to_world(canvas, (float)_mouse.x, (float)_mouse.y,
+                                    r.x, r.y, r.z, r.w, &cursorWX, &cursorWY);
+    res.cursor_world_x = cursorWX;
+    res.cursor_world_y = cursorWY;
+
+    /* 3. Theme-Aware Canvas Surface & Infinite Zoom-Adaptive Blueprint Grid */
+    float rad = _hasStyleSpec ? _styleSpec.radius_md : 12.0f;
+    float bw  = [self borderW:(_hasStyleSpec ? _styleSpec.border_width : 1.0f)];
+
+    if (_hasStyleSpec && _styleSpec.hard_shadow) {
+        [_gfx drawRoundedRect:simd_make_float4(r.x + _styleSpec.shadow_offset_x,
+                                               r.y + _styleSpec.shadow_offset_y, r.z, r.w)
+                         fill:mf_c4_to_f4(_styleSpec.shadow)
+                       border:simd_make_float4(0)
+                       radius:rad borderWidth:0.0f
+                         clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    simd_float4 bgCol;
+    simd_float4 gridCol;
+    float gridStyleMode = 0.0f; /* 0 = dot matrix, 1 = crosshairs */
+    if (_hasStyleSpec && _styleSpec.preset_id == MF_STYLE_HIGH_CONTRAST_AAA) {
+        bgCol = _theme.bg;
+        gridCol = simd_make_float4(_theme.border.x, _theme.border.y, _theme.border.z, 0.42f);
+    } else if (_hasStyleSpec && _styleSpec.preset_id == MF_STYLE_CYBERPUNK_HUD) {
+        bgCol = mf_rgba(0x060A14, 1.0f);
+        gridCol = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.24f);
+        gridStyleMode = 1.0f;
+    } else if (_theme.dark) {
+        bgCol = mf_ui_color_mix(_theme.bg, _theme.surface, 0.42f);
+        gridCol = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, 0.22f);
+    } else {
+        bgCol = mf_ui_color_mix(_theme.surface, _theme.bg, 0.30f);
+        gridCol = mf_rgba(0x0F172A, 0.16f);
+    }
+
+    if (showGrid) {
+        float gridSpacing = 24.0f * zoom;
+        while (gridSpacing < 14.0f) gridSpacing *= 2.0f;
+        while (gridSpacing > 56.0f) gridSpacing *= 0.5f;
+        float majorSp = gridSpacing * 4.0f;
+        float offX = fmodf(cam.pan_x * zoom - r.z * 0.5f, majorSp);
+        float offY = fmodf(cam.pan_y * zoom - r.w * 0.5f, majorSp);
+        if (!isfinite(offX)) offX = 0.0f;
+        if (!isfinite(offY)) offY = 0.0f;
+
+        MfRectStyle gridStyle = {
+            .fill         = bgCol,
+            .secondary    = gridCol,
+            .border       = _theme.border,
+            .radius       = rad,
+            .border_width = bw,
+            .softness     = 0.85f,
+            .mode         = MF_SDF_BLUEPRINT_GRID,
+            .extra        = simd_make_float4(gridSpacing, offX, offY, gridStyleMode)
+        };
+        [_gfx drawRect:r style:gridStyle clip:mf_no_clip() overlay:_overlayMode];
+    } else {
+        [_gfx drawRoundedRect:r fill:bgCol border:_theme.border
+                       radius:rad borderWidth:bw clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    /* 4. Hardware Rounded Clip + 1-Draw-Call GPU Canvas Mesh Tessellation */
+    [_gfx pushRoundedClipRect:r radius:rad];
+
+    if (_canvasVerts && _canvasIndices) {
+        uint32_t maxV = _overlayMode ? 6144u : 30720u;
+        uint32_t maxI = _overlayMode ? 12288u : 61440u;
+        uint32_t vCount = 0u, iCount = 0u, culled = 0u;
+        if (mf_canvas_tessellate_visible(canvas, r.x, r.y, r.z, r.w,
+                                         _canvasVerts, maxV,
+                                         _canvasIndices, maxI,
+                                         &vCount, &iCount, &culled)) {
+            if (vCount > 0u && iCount >= 3u) {
+                if (_overlayMode) {
+                    [_gfx drawOverlayTriangles:(const MfVecVertex *)_canvasVerts
+                                   vertexCount:vCount
+                                       indices:_canvasIndices
+                                    indexCount:iCount];
+                } else {
+                    [_gfx drawTriangles:(const MfVecVertex *)_canvasVerts
+                            vertexCount:vCount
+                                indices:_canvasIndices
+                             indexCount:iCount];
+                }
+            }
+            res.visible_verts  = vCount;
+            res.visible_tris   = iCount / 3u;
+            res.culled_strokes = culled;
+        }
+    }
+
+    /* 5. Live Brush / Eraser Cursor Ring Preview */
+    if ((hovered || isDrawing || isErasing) && !overlayBlocked && !isPanning &&
+        effBrush.tool != MF_CANVAS_TOOL_PAN && !altHeld && !spacePan) {
+        float maxDiam = fmaxf(12.0f, fminf(r.z, r.w) * 0.85f);
+        float diam = fmaxf(5.0f, fminf(maxDiam, effBrush.size * zoom));
+        float halfD = diam * 0.5f;
+        float mx = (float)_mouse.x;
+        float my = (float)_mouse.y;
+
+        if (effBrush.tool == MF_CANVAS_TOOL_ERASER) {
+            simd_float4 eFill = simd_make_float4(_theme.danger.x, _theme.danger.y, _theme.danger.z, 0.14f);
+            simd_float4 eBord = simd_make_float4(_theme.danger.x, _theme.danger.y, _theme.danger.z, 0.90f);
+            [_gfx drawRoundedRect:simd_make_float4(mx - halfD, my - halfD, diam, diam)
+                             fill:eFill border:eBord radius:halfD borderWidth:1.5f
+                             clip:mf_no_clip() overlay:_overlayMode];
+        } else {
+            simd_float4 bc = simd_make_float4(effBrush.color[0], effBrush.color[1], effBrush.color[2], 1.0f);
+            simd_float4 contrastRing = _theme.dark ? mf_rgba(0x000000, 0.45f) : mf_rgba(0xFFFFFF, 0.65f);
+            [_gfx drawRoundedRect:simd_make_float4(mx - halfD - 1.0f, my - halfD - 1.0f, diam + 2.0f, diam + 2.0f)
+                             fill:simd_make_float4(0) border:contrastRing
+                           radius:(halfD + 1.0f) borderWidth:1.0f
+                             clip:mf_no_clip() overlay:_overlayMode];
+            [_gfx drawRoundedRect:simd_make_float4(mx - halfD, my - halfD, diam, diam)
+                             fill:simd_make_float4(bc.x, bc.y, bc.z, 0.10f)
+                           border:simd_make_float4(bc.x, bc.y, bc.z, 0.88f)
+                           radius:halfD borderWidth:1.35f
+                             clip:mf_no_clip() overlay:_overlayMode];
+            if (diam >= 14.0f) {
+                [_gfx drawRoundedRect:simd_make_float4(mx - 1.5f, my - 1.5f, 3.0f, 3.0f)
+                                 fill:bc border:simd_make_float4(0)
+                               radius:1.5f borderWidth:0.0f
+                                 clip:mf_no_clip() overlay:_overlayMode];
+            }
+        }
+    }
+
+    /* 6. Subtle Zoom & World Coordinates HUD Pill (bottom-right) */
+    if (r.z >= 180.0f && r.w >= 72.0f) {
+        char hudBuf[64];
+        snprintf(hudBuf, sizeof(hudBuf), "%.0f%%  ·  %.0f, %.0f",
+                 zoom * 100.0f, cursorWX, cursorWY);
+        float pillW = [_gfx measureTextWidth:hudBuf font:MF_FONT_MONO size:10.0f bold:YES] + 18.0f;
+        float pillH = 20.0f;
+        simd_float4 pillR = simd_make_float4(r.x + r.z - pillW - 10.0f,
+                                             r.y + r.w - pillH - 10.0f,
+                                             pillW, pillH);
+        simd_float4 pillFill = simd_make_float4(_theme.surface_elevated.x,
+                                                _theme.surface_elevated.y,
+                                                _theme.surface_elevated.z, 0.88f);
+        [_gfx drawRoundedRect:pillR fill:pillFill border:_theme.border
+                       radius:6.0f borderWidth:[self borderW:0.85f]
+                         clip:mf_no_clip() overlay:_overlayMode];
+        [_gfx drawText:hudBuf x:(pillR.x + pillR.z * 0.5f) y:(pillR.y + pillR.w * 0.5f)
+                 align:MF_ALIGN_CENTER font:MF_FONT_MONO size:10.0f bold:YES
+                 color:_theme.text_muted alpha:0.95f
+                  clip:mf_no_clip() overlay:_overlayMode];
+    }
+
+    [_gfx popRoundedClipRect];
+
+    /* 7. VoiceOver Accessibility Registration */
+    char a11yVal[64];
+    snprintf(a11yVal, sizeof(a11yVal), "%u strokes, %.0f%% zoom",
+             mf_canvas_stroke_count(canvas), zoom * 100.0f);
+    [self registerA11yId:h role:MF_A11Y_GROUP rect:r label:safeWid valueText:a11yVal
+                     num:(float)mf_canvas_stroke_count(canvas) min:0.0f max:(float)MF_CANVAS_MAX_STROKES
+                 checked:NO selected:(isDrawing ? YES : NO)];
+
     return res;
 }
 

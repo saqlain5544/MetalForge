@@ -15,6 +15,7 @@
 #include "mf_svg.h"
 #include "mf_charts.h"
 #include "mf_audio.h"
+#include "mf_canvas.h"
 
 #ifndef MF_SDF_FROSTED_GLASS
 #define MF_SDF_FROSTED_GLASS MF_MAT_GLASS
@@ -249,6 +250,17 @@ typedef struct {
     bool cycle_rejected;
 } MfNodeGraphResult;
 
+typedef struct {
+    bool hovered;
+    bool drawing;
+    bool stroke_committed;
+    uint32_t visible_verts;
+    uint32_t visible_tris;
+    uint32_t culled_strokes;
+    float cursor_world_x;
+    float cursor_world_y;
+} MfCanvasWidgetResult;
+
 @interface MFUICtx : NSObject
 
 @property (nonatomic, weak) MFMetalContext *gfx;
@@ -427,6 +439,13 @@ typedef struct {
 - (void)spectrumAnalyzer:(const char *)wid rect:(simd_float4)rect title:(const char *)title
                 colorLow:(simd_float4)colorLow colorHigh:(simd_float4)colorHigh;
 - (MfNodeGraphResult)nodeGraph:(const char *)wid rect:(simd_float4)rect graph:(MfNodeGraph *)graph;
+
+/* Interactive Native GPU Drawing Canvas (Infinite Zoom, Coalesced Input, 1-Draw-Call AA Mesh) */
+- (MfCanvasWidgetResult)drawingCanvas:(const char *)wid
+                                 rect:(simd_float4)rect
+                               canvas:(MfCanvas *)canvas
+                                brush:(const MfCanvasBrush *)brush
+                             showGrid:(BOOL)showGrid;
 
 @end
 
