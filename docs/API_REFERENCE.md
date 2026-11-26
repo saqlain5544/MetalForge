@@ -36,6 +36,72 @@ Full SVG path `d` parser, bounded XML `<svg>` document loader, adaptive Bezier/a
 
 ---
 
+## 1a. Native GPU Drawing Canvas (`include/mf_canvas.h` / `src/canvas.zig`)
+
+Zero-per-frame-heap infinite-zoom (`0.05×..64×`) vector drawing canvas with 9 tools, 8-layer stack, non-destructive O(1) undo/redo, 4-wide ARM64 NEON AABB frustum culling, Catmull-Rom variable-width AA ribbons, exact 32-byte `MfVecVertex` GPU mesh output, guaranteed single-click dot stamping, and zero-alloc `<svg>` export.
+
+### Constants, Enums & Types
+- Capacity & zoom constants: `MF_CANVAS_MAX_LAYERS` (`8`), `MF_CANVAS_MAX_STROKES` (`1024`), `MF_CANVAS_MAX_POINTS` (`65536`), `MF_CANVAS_MAX_UNDO` (`256`), `MF_CANVAS_ACTIVE_MAX_POINTS` (`4096`), `MF_CANVAS_LAYER_NAME_MAX` (`32`), `MF_CANVAS_MIN_ZOOM` (`0.05f`), `MF_CANVAS_MAX_ZOOM` (`64.0f`).
+- `MfCanvasTool` (Zig: `canvas.Tool`, `MF_CANVAS_TOOL_COUNT = 9`):
+  - `MF_CANVAS_TOOL_PEN` (`0`), `MF_CANVAS_TOOL_MARKER` (`1`), `MF_CANVAS_TOOL_GLOW_BRUSH` (`2`), `MF_CANVAS_TOOL_LINE` (`3`), `MF_CANVAS_TOOL_RECT` (`4`), `MF_CANVAS_TOOL_ELLIPSE` (`5`), `MF_CANVAS_TOOL_ARROW` (`6`), `MF_CANVAS_TOOL_ERASER` (`7`), `MF_CANVAS_TOOL_PAN` (`8`), `MF_CANVAS_TOOL_COUNT` (`9`).
+- Types:
+  - `MfCanvasVert` (Zig: `canvas.CanvasVert`, exact 32-byte ABI match with `MfVecVertex`): `float pos[2]`, `float edge_aa`, `float _pad`, `float color[4]`.
+  - `MfCanvasCamera` (Zig: `canvas.Camera`): `pan_x`, `pan_y`, `zoom` (`[0.05 .. 64.0]`).
+  - `MfCanvasBrush` (Zig: `canvas.Brush`): `tool` (`MfCanvasTool`), `color[4]` (straight RGBA `[0..1]`), `size`, `opacity`, `smoothing` (`[0..1]`), `pressure_sensitivity` (`[0..1]`), `filled` (`RECT` / `ELLIPSE`), `layer_idx` (`[0..7]`), `_pad[2]`.
+  - `MfCanvasPoint` (Zig: `canvas.Point`): `x`, `y`, `width`, `pressure`.
+  - `MfCanvasLayer` (Zig: `canvas.Layer`): `name[MF_CANVAS_LAYER_NAME_MAX]`, `opacity`, `visible`, `locked`, `_pad[2]`.
+  - `MfCanvasStroke` (Zig: `canvas.Stroke`): `point_offset`, `point_count`, `tool`, `color[4]`, `size`, `opacity`, `min_x`, `min_y`, `max_x`, `max_y`, `hidden_by_op`, `layer_idx`, `filled`, `visible`, `_pad`.
+  - `MfCanvasUndoOp` (Zig: `canvas.UndoOp`): `stroke_idx`, `group_id`, `op_id`, `watermark`, `kind`, `layer_mask`, `_pad[2]`.
+  - `MfCanvas` (Zig: `canvas.Canvas`): `revision`, `magic`, `generation`, `camera`, `layer_count`, `active_layer`, `stroke_count`, `point_count`, `undo_cursor`, `undo_len`, `next_op_id`, `next_group_id`, `active_point_count`, `active_brush`, `stab_x`, `stab_y`, `last_raw_x`, `last_raw_y`, `smooth_pressure`, `has_active`, `active_erasing`, `heap_owned`, `_pad0`, `layers[MF_CANVAS_MAX_LAYERS]`, `strokes[MF_CANVAS_MAX_STROKES]`, SoA NEON AABBs (`aabb_min_x`, `aabb_min_y`, `aabb_max_x`, `aabb_max_y` `[MF_CANVAS_MAX_STROKES]`), `undo_ops[MF_CANVAS_MAX_UNDO]`, `active_points[MF_CANVAS_ACTIVE_MAX_POINTS]`, `points[MF_CANVAS_MAX_POINTS]`.
+
+### Lifecycle, Camera & Brush Presets
+| C-ABI Signature | Zig Symbol | Purpose |
+|---|---|---|
+| `MfCanvas *mf_canvas_create(void)` | `canvas.create` | Allocate and initialize a generation-stamped `MfCanvas` via `page_allocator` |
+| `void mf_canvas_destroy(MfCanvas *canvas)` | `canvas.destroy` | Invalidate magic/generation and release heap-owned `MfCanvas` (safe on `NULL` or double-destroy) |
+| `void mf_canvas_init(MfCanvas *canvas)` | `canvas.init` | Initialize a caller-owned `MfCanvas` in place (3 default layers: Background, Vector Ink, Annotations) |
+| `size_t mf_canvas_struct_size(void)` | `@sizeOf(canvas.Canvas)` | Return exact byte size of `MfCanvas` for ABI validation |
+| `bool mf_canvas_screen_to_world(const MfCanvas *canvas, float screen_x, float screen_y, float vp_x, float vp_y, float vp_w, float vp_h, float *out_world_x, float *out_world_y)` | `canvas.screenToWorld` | Map logical screen coordinates inside viewport `(vp_x, vp_y, vp_w, vp_h)` to infinite world coordinates |
+| `bool mf_canvas_world_to_screen(const MfCanvas *canvas, float world_x, float world_y, float vp_x, float vp_y, float vp_w, float vp_h, float *out_screen_x, float *out_screen_y)` | `canvas.worldToScreen` | Map world coordinates to logical screen coordinates inside viewport |
+| `void mf_canvas_zoom_at(MfCanvas *canvas, float screen_x, float screen_y, float vp_x, float vp_y, float vp_w, float vp_h, float zoom_factor)` | `canvas.zoomAt` | Anchor-preserving zoom-to-cursor clamped to `[MF_CANVAS_MIN_ZOOM, MF_CANVAS_MAX_ZOOM]` |
+| `void mf_canvas_pan_by(MfCanvas *canvas, float screen_dx, float screen_dy)` | `canvas.panBy` | Pan camera by logical screen delta `(screen_dx, screen_dy)` scaled by current zoom |
+| `void mf_canvas_reset_view(MfCanvas *canvas)` | `canvas.resetView` | Reset camera to `(pan_x = 0, pan_y = 0, zoom = 1.0)` |
+| `MfCanvasCamera mf_canvas_get_camera(const MfCanvas *canvas)` | `canvas.Canvas.camera` | Read current `MfCanvasCamera` (default identity camera if invalid) |
+| `void mf_canvas_set_camera(MfCanvas *canvas, MfCanvasCamera cam)` | `canvas.Canvas.camera` | Set camera with finite/zoom clamping and revision bump |
+| `MfCanvasBrush mf_canvas_default_brush(uint32_t tool)` | `canvas.defaultBrush` | Return tuned default `MfCanvasBrush` preset for any `MfCanvasTool` |
+
+### Drawing Input, Eraser, 8-Layer Stack & O(1) Undo/Redo
+| C-ABI Signature | Zig Symbol | Purpose |
+|---|---|---|
+| `bool mf_canvas_stroke_begin(MfCanvas *canvas, float world_x, float world_y, float pressure, MfCanvasBrush brush)` | `canvas.strokeBegin` | Begin a stroke or erase session at `(world_x, world_y)` with Force Touch pressure (respects locked layers) |
+| `bool mf_canvas_stroke_point(MfCanvas *canvas, float world_x, float world_y, float pressure, bool constrain_shift)` | `canvas.strokePoint` | Append stabilized freehand point (velocity pressure fallback if `<= 0`) or update constrained shape endpoint (`constrain_shift`) |
+| `bool mf_canvas_stroke_end(MfCanvas *canvas)` | `canvas.strokeEnd` | Commit active stroke into storage + SoA AABBs + undo ring (commits single-click dots cleanly, never drops zero-drag clicks) |
+| `uint32_t mf_canvas_erase_at(MfCanvas *canvas, float world_x, float world_y, float radius)` | `canvas.eraseAt` | Non-destructively erase visible strokes on unlocked layers intersecting circle `(world_x, world_y, radius)`; returns erased count |
+| `bool mf_canvas_layer_set(MfCanvas *canvas, uint32_t idx, const char *name, bool visible, bool locked, float opacity)` | `canvas.layerSet` | Update layer `idx` (`0..7`) name (optional), visibility, lock state, and opacity |
+| `bool mf_canvas_layer_get(const MfCanvas *canvas, uint32_t idx, MfCanvasLayer *out_layer)` | `canvas.Canvas.layers` | Copy `MfCanvasLayer` descriptor for `idx` into `out_layer` |
+| `bool mf_canvas_layer_clear(MfCanvas *canvas, uint32_t idx)` | `canvas.layerClear` | Undoably hide all visible strokes on unlocked layer `idx` |
+| `uint32_t mf_canvas_layer_count(const MfCanvas *canvas)` | `canvas.Canvas.layer_count` | Number of active layers (`<= MF_CANVAS_MAX_LAYERS`) |
+| `bool mf_canvas_set_active_layer(MfCanvas *canvas, uint32_t idx)` | `canvas.Canvas.active_layer` | Select active target layer `idx` (`0..7`) |
+| `uint32_t mf_canvas_get_active_layer(const MfCanvas *canvas)` | `canvas.Canvas.active_layer` | Query current active layer index |
+| `bool mf_canvas_undo(MfCanvas *canvas)` | `canvas.undo` | O(1) non-destructive undo of the latest stroke, erase group, or clear batch |
+| `bool mf_canvas_redo(MfCanvas *canvas)` | `canvas.redo` | O(1) non-destructive redo of the next undone operation group |
+| `bool mf_canvas_can_undo(const MfCanvas *canvas)` | `canvas.Canvas.undo_cursor` | Query whether at least one undo operation is available |
+| `bool mf_canvas_can_redo(const MfCanvas *canvas)` | `canvas.Canvas.undo_len` | Query whether at least one redo operation is available |
+| `void mf_canvas_clear(MfCanvas *canvas)` | `canvas.clearCanvas` | Undoably clear all visible strokes on unlocked layers |
+
+### Inspection, NEON Frustum-Culled GPU Tessellation, SVG Export & Demo Seed
+| C-ABI Signature | Zig Symbol | Purpose |
+|---|---|---|
+| `uint32_t mf_canvas_stroke_count(const MfCanvas *canvas)` | `canvas.visibleStrokeCount` | Count of currently visible committed strokes |
+| `uint32_t mf_canvas_point_count(const MfCanvas *canvas)` | `canvas.Canvas.point_count` | Total committed stroke points stored (`<= MF_CANVAS_MAX_POINTS`) |
+| `bool mf_canvas_has_active_stroke(const MfCanvas *canvas)` | `canvas.Canvas.has_active` | Query whether an uncommitted live stroke is in progress |
+| `uint64_t mf_canvas_revision(const MfCanvas *canvas)` | `canvas.Canvas.revision` | Monotonic mutation revision counter for dirty/caching checks |
+| `bool mf_canvas_tessellate_visible(const MfCanvas *canvas, float vp_x, float vp_y, float vp_w, float vp_h, MfCanvasVert *out_verts, uint32_t max_verts, uint32_t *out_indices, uint32_t max_indices, uint32_t *out_vert_count, uint32_t *out_index_count, uint32_t *out_culled_strokes)` | `canvas.tessellateVisible` | 4-wide NEON SoA AABB frustum cull + Catmull-Rom/shape/disc tessellation into 32-byte `MfCanvasVert` (`== MfVecVertex`) buffers |
+| `bool mf_canvas_export_svg(const MfCanvas *canvas, char *out_buf, size_t cap, size_t *out_len)` | `canvas.exportSvg` | Zero-alloc vector `<svg>` serializer writing NUL-terminated SVG into caller-owned `out_buf` |
+| `void mf_canvas_seed_demo(MfCanvas *canvas)` | `canvas.seedDemo` | Populate canvas with a rich multi-layer demo scene (glow strokes, shapes, arrows, single-click starlight dots) |
+
+---
+
 ## 2. Charts, Radix-2 Real FFT & Interactive DAG Node-Graph (`include/mf_charts.h` / `src/charts.zig`)
 
 Zero-allocation, NaN/Inf/NULL-guarded data visualization kernels, in-place Radix-2 Real FFT, and bounded interactive cycle-guarded DAG Node-Graph.
@@ -325,9 +391,11 @@ Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON pri
 | `14` | `MF_MAT_SQUIGGLE` / `MF_SDF_SQUIGGLE` | Analytical sine-wave diagnostic underline (`extra` = wavelength, amplitude, thickness, phase) |
 
 ### Types, Telemetry & Helpers
-- `MF_MAX_CLIP_STACK` (`16`), `MfFontKind` (`MF_FONT_SANS`, `MF_FONT_MONO`, `MF_FONT_ROUNDED`, `MF_FONT_ARABIC`), `MfTextAlign` (`MF_ALIGN_LEFT`, `MF_ALIGN_CENTER`, `MF_ALIGN_RIGHT`), `MfRectStyle`, `mf_rgba(hex, a)`, `mf_no_clip()`
+- `MF_MAX_CLIP_STACK` (`16`), `MF_MAX_POINTER_SAMPLES` (`64`), `MfFontKind` (`MF_FONT_SANS`, `MF_FONT_MONO`, `MF_FONT_ROUNDED`, `MF_FONT_ARABIC`), `MfTextAlign` (`MF_ALIGN_LEFT`, `MF_ALIGN_CENTER`, `MF_ALIGN_RIGHT`), `MfRectStyle`, `mf_rgba(hex, a)`, `mf_no_clip()`.
+- **Coalesced Sub-Frame Force Touch Pointer Sample**:
+  - `MfPointerSample` (`float x, y, pressure; uint8_t kind; /* 0=move, 1=down, 2=drag, 3=up */ uint8_t _pad[3];`).
 - **v4.0 2D Vector Mesh Vertex**:
-  - `MfVecVertex` (`simd_float2 pos; float edgeAA; float _pad; simd_float4 color;` — 32-byte aligned)
+  - `MfVecVertex` (`simd_float2 pos; float edgeAA; float _pad; simd_float4 color;` — 32-byte aligned, ABI-identical to `MfCanvasVert`)
   - `static inline MfVecVertex mf_vec_vertex(simd_float2 pos, simd_float4 color, float edgeAA);`
 - `MFMetalStats`:
   - Timing & geometry: `lastGpuMs`, `lastCpuEncodeMs`, `sdfCount`, `overlaySdfCount`, `lineCount`, `particleCount`, `textQuadCount`, `drawCalls`, `culledCount`
@@ -336,10 +404,15 @@ Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON pri
   - 2048×2048 R8 Glyph Atlas: `atlasGlyphCount`, `atlasOccupancy`, `atlasHits`, `atlasMisses`, `atlasGlyphInstances`, `atlasDrawCalls`
   - **v4.0 2D Vector Mesh & Safety**: `vecVertices`, `vecTriangles`, `vecDrawCalls`, `unbalancedClipPops`
 - C helper: `MFMetalStats mf_metal_get_stats(MFMetalContext *ctx);`
-- Protocols & View: `@protocol MFMetalSceneDelegate` (`metalContext:updateAndDrawWithDt:time:` + optional `mouseDownAt:`, `mouseDraggedAt:`, `mouseUpAt:`, `mouseMovedAt:`, `scrollDeltaY:at:`, `keyDownWithEvent:`), `@interface MFMetalView : MTKView` (`metalContext`, `a11yTree`).
+- Protocols & View:
+  - `@protocol MFMetalSceneDelegate`: required `metalContext:updateAndDrawWithDt:time:`, plus optional `mouseDownAt:`, `mouseDownAt:pressure:`, `mouseDraggedAt:`, `mouseDraggedAt:pressure:`, `mouseUpAt:`, `mouseMovedAt:`, `scrollDeltaY:at:`, `keyDownWithEvent:`.
+  - `@interface MFMetalView : MTKView` (`metalContext`, `a11yTree`; implements `acceptsFirstMouse:` → `YES` for immediate click-through on inactive windows).
 
 ### `MFMetalContext` Methods
-- **Lifecycle**: `- (instancetype)initWithView:(MFMetalView *)view;`, `- (void)wake;`, `@property (readonly) MFMetalStats stats;`
+- **Lifecycle & Coalesced Pointer Input**:
+  - `- (instancetype)initWithView:(MFMetalView *)view;`, `- (void)wake;`
+  - Properties: `delegate`, `view`, `device`, `viewportWidth`, `viewportHeight`, `backingScale`, `lastFrameMs`, `smoothedFps`, `clearColor`, `mousePos`, `mouseDown`, `lastPointerPressure`, `stats` (`MFMetalStats`).
+  - `- (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;` *(returns sub-frame pointer samples queued since previous frame, up to `MF_MAX_POINTER_SAMPLES`)*
 - **Hardware Scissor & Rounded-Corner SDF Clipping Stack**:
   - `- (void)pushClipRect:(simd_float4)rect;` / `- (void)popClipRect;`
   - `- (void)pushRoundedClipRect:(simd_float4)rect radius:(float)radius;` / `- (void)popRoundedClipRect;`
@@ -374,22 +447,26 @@ Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON pri
 - Capacity constants: `MF_UI_MAX_WIDGET_STATES` (`512`), `MF_UI_WIDGET_HASH_SIZE` (`1024`), `MF_UI_MAX_SCROLL_STATES` (`32`), `MF_UI_MAX_TOASTS` (`4`).
 - Theme, color & fuzzy match: `MfTheme`, `mf_theme_light(accent_hex)`, `mf_theme_dark(accent_hex)`, `mf_ui_color_mix(a, b, t)`, `mf_ui_fuzzy_match(query, candidate)`, `MfButtonVariant` (`MF_BTN_PRIMARY`, `MF_BTN_SECONDARY`, `MF_BTN_GHOST`, `MF_BTN_DANGER`, `MF_BTN_PILL`).
 - Widget state types: `MfWidgetAnimState`, `MfToast`, `MfTextInputState`, `MfScrollAreaInfo`, `MfVirtualListInfo`, `MfVirtualRowResult`, `mf_virtual_list_row_rect`, `MfCommandItem`, `MfCommandPaletteState`, `MfKeymapMatch`, `MfCodeEditorConfig`, `MfCodeEditorResult`, `mf_code_editor_config_default`, `MfFlexTextMeasureCtx`, `mf_ui_flex_measure_text`.
-- **v4.0 Any-Style, Chart & Node-Graph Types**:
+- **v4.0 Any-Style, Chart, Node-Graph & Drawing Canvas Types**:
   - `MfBoxStyle` (`fill`, `secondary`, `border`, `shadow_color`, `border_width`, `radius`, `shadow_offset_x`, `shadow_offset_y`, `shadow_blur`, `backdrop_blur`, `material`, `hard_shadow`, `gradient_v`, `gradient_h`)
   - `MfBoxStyle mf_box_style_from_theme(const MfThemeSpec *spec);`
   - `MfLineChartSeries` (`name`, `values`, `count`, `color`, `fill_area`)
   - `typedef MfOhlcBar MfOhlcCandle;`
   - `MfDonutItem` (`label`, `value`, `color`)
   - `MfNodeGraphResult` (`selected_node`, `hovered_node`, `edge_created`, `cycle_rejected`)
+  - `MfCanvasWidgetResult` (`hovered`, `drawing`, `stroke_committed`, `visible_verts`, `visible_tris`, `culled_strokes`, `cursor_world_x`, `cursor_world_y`)
 
 ### `MFUICtx` Properties, Lifecycle & Input Routing
 - Properties: `gfx`, `theme`, `overlayMode`, `soundEnabled`, `hapticsEnabled`, `reducedMotion`, `highContrast`, `fontScale`, `needsAnimation` (readonly), `a11yTree` (readonly), `flexTree` (readonly), `scrollDeltaX` (readonly), `scrollDeltaY` (readonly).
 - `- (instancetype)initWithMetalContext:(MFMetalContext *)gfx;`
-- `- (void)beginFrameWithDt:(float)dt;` / `- (void)endFrame;` *(automatically unwinds any unclosed scroll, overlay, drawer, modal, command palette, or style scopes)*
+- `- (void)beginFrameWithDt:(float)dt;` / `- (void)endFrame;` *(automatically unwinds any unclosed scroll, overlay, drawer, modal, command palette, or style scopes, and clears per-frame coalesced pointer samples)*
 - `- (void)syncOsAccessibilityPrefs;` / `- (void)announce:(const char *)utf8;`
-- `- (void)onMouseDownAt:(NSPoint)pt;` / `onMouseDraggedAt:` / `onMouseUpAt:` / `onMouseMovedAt:`
+- `- (void)onMouseDownAt:(NSPoint)pt;` / `- (void)onMouseDownAt:(NSPoint)pt pressure:(float)pressure;`
+- `- (void)onMouseDraggedAt:(NSPoint)pt;` / `- (void)onMouseDraggedAt:(NSPoint)pt pressure:(float)pressure;`
+- `- (void)onMouseUpAt:(NSPoint)pt;` / `- (void)onMouseMovedAt:(NSPoint)pt;`
 - `- (void)onScrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt;` / `- (void)onScrollDeltaX:(CGFloat)deltaX deltaY:(CGFloat)deltaY at:(NSPoint)pt;`
 - `- (void)onKeyDown:(NSEvent *)event;`
+- `- (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;` *(per-frame coalesced sub-frame pointer samples, cleared at `endFrame`)*
 
 ### v4.0 Any-Style Design Tokens, Safety Auditor, GPU SVG & Charts / FFT / Node-Graph
 - **Universal Any-Style Design Token & Scoped Styling API**:
@@ -411,6 +488,8 @@ Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON pri
   - `- (void)donutChart:(const char *)wid rect:(simd_float4)rect title:(const char *)title items:(const MfDonutItem *)items count:(int)count innerRatio:(float)innerRatio;`
   - `- (void)spectrumAnalyzer:(const char *)wid rect:(simd_float4)rect title:(const char *)title colorLow:(simd_float4)colorLow colorHigh:(simd_float4)colorHigh;`
   - `- (MfNodeGraphResult)nodeGraph:(const char *)wid rect:(simd_float4)rect graph:(MfNodeGraph *)graph;`
+- **Interactive Native GPU Drawing Canvas (Infinite Zoom, Coalesced Input, 1-Draw-Call AA Mesh)**:
+  - `- (MfCanvasWidgetResult)drawingCanvas:(const char *)wid rect:(simd_float4)rect canvas:(MfCanvas *)canvas brush:(const MfCanvasBrush *)brush showGrid:(BOOL)showGrid;`
 
 ### Core Controls, Data Display, Code Editor, Flexbox, Virtualization & Overlays
 - **Interactive Controls**: `button:rect:variant:`, `toggle:id:rect:value:`, `slider:id:rect:value:min:max:format:`, `segmentedControl:rect:labels:count:selected:`, `accordionHeader:id:rect:expanded:animProgress:`, `dropdownButton:id:rect:items:selectedIndex:inView:`, `textInput:id:rect:state:`.

@@ -4,12 +4,13 @@ MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per
 
 ```mermaid
 flowchart TD
-    App["macOS App / MetalForge Studio (ObjC / C / Zig)"] --> UI["mf_ui.m (Any-Style UI Kit, SVG, Charts/FFT/NodeGraph, CodeEditor, Auto-Unwind)"]
+    App["macOS App / MetalForge Studio (ObjC / C / Zig)"] --> UI["mf_ui.m (Any-Style UI Kit, drawingCanvas:, SVG, Charts/FFT/NodeGraph, CodeEditor, Fast-Tap & Auto-Unwind)"]
     App --> ZigCore["Zig 0.17 Core (src/root.zig)"]
-    UI --> Metal["mf_metal.m (MTKView, 7 Pipelines, 2D Vector Mesh, Rounded Clip, Dual-Kawase Blur)"]
+    UI --> Metal["mf_metal.m (MTKView acceptsFirstMouse, 64-Sample Pointer Ring, 7 Pipelines, 2D Vector Mesh, Rounded Clip, Dual-Kawase Blur)"]
     UI --> Platform["mf_platform.m (VoiceOver, Clipboard, Haptics, Cursors, Dialogs)"]
     UI --> ZigCore
 
+    ZigCore --> Canvas["canvas.zig (Infinite Zoom, 9 Tools, 8 Layers, O(1) Undo, 4-Wide NEON AABB Cull, Catmull-Rom AA Mesh, SVG Export)"]
     ZigCore --> SVG["svg.zig (Zero-Alloc SVG Path/XML, Triangulator, AA Stroke, 32 Icons)"]
     ZigCore --> Charts["charts.zig (1M-pt LTTB, OHLC, Donut, 1024-pt Real FFT, DAG NodeGraph)"]
     ZigCore --> Style["style.zig (6 Aesthetic Presets, Oklab Lerp, StyleStack, Atomic SafetyStats)"]
@@ -42,6 +43,7 @@ flowchart TD
     Metal -. "MFMetalStats (GPU/CPU ms, Atlas, VecMesh, Clip Unwinds)" .-> UI
     Metal --> Shaders["mf_shaders.metal (7 Visual Pipelines, 15 SDF Modes, Zero-Copy .incbin)"]
     Metal --> VecMesh["Single-Draw-Call 2D Vector Mesh Pipeline (mf_vec_vs / mf_vec_fs)"]
+    Canvas -. "32B MfCanvasVert == MfVecVertex (Direct 1-Draw-Call Upload)" .-> VecMesh
     Metal --> Atlas["2048x2048 R8 Shelf-Packed Glyph Atlas (1-Draw-Call Instanced Text)"]
     Metal --> CoreText["CoreText BGRA8 O(1) Hash + Intrusive LRU Cache (Arabic/CJK/Emoji Fallback)"]
     Metal --> Kawase["Half/Quarter-Res Dual-Kawase Backdrop Blur (0.00ms When Unused)"]
@@ -66,6 +68,68 @@ MetalForge v4.0 expands `MFMetalContext` to **7 visual Metal render pipelines** 
   - Contiguous `drawTriangles:` / `drawOverlayTriangles:` submissions sharing identical hardware scissor and rounded-clip state merge automatically via `mf_vec_batch_append`, issuing a single `drawIndexedPrimitives:` call per clip region.
   - `drawConvexPolygon:count:color:` emits a triangulated convex fill plus a 1px feathered outer AA fringe ring; `drawSmoothPolyline:count:thickness:color:closed:` emits a 4-vertex-per-joint mitered core + outer AA feather ribbon.
   - Telemetry is reported live in `MFMetalStats.vecVertices`, `vecTriangles`, and `vecDrawCalls`.
+
+---
+
+## 1a. Native GPU Drawing Canvas Pipeline (`src/canvas.zig` + `MFUICtx drawingCanvas:`)
+
+`src/canvas.zig` and `MFUICtx drawingCanvas:rect:canvas:brush:showGrid:` form a zero-per-frame-heap infinite-zoom (`0.05×..64×`) vector drawing engine that feeds directly into the single-draw-call 2D Vector Mesh Metal pipeline (`mf_vec_vs` / `mf_vec_fs`):
+
+```mermaid
+flowchart LR
+    Input["Coalesced MfPointerSample Ring (64/frame, Force Touch Pressure)"] --> Widget["MFUICtx drawingCanvas: (Scroll Zoom, Pan, Eraser, Stroke Replay)"]
+    Widget --> Core["canvas.zig (Stab + Velocity Pressure Fallback, 8 Layers, O(1) Undo)"]
+    Core --> NEON["4-Wide NEON SoA AABB Cull (@Vector(4, f32) aabb_min/max_x/y)"]
+    NEON --> Tess["Catmull-Rom Adaptive Ribbon / Shape / Disc Tessellator (Stack spine_buf)"]
+    Tess --> Scratch["MFUICtx Scratch Pool (32B MfCanvasVert == MfVecVertex)"]
+    Scratch --> MetalVec["MFMetalContext drawTriangles: (1 drawIndexedPrimitives: Call + Rounded SDF Clip)"]
+    Core -. "Zero-Alloc SvgWriter" .-> SVGOut["Caller-Owned <svg> Buffer (mf_canvas_export_svg)"]
+```
+
+- **Bounded Storage & Generational Lifecycle**:
+  - `MfCanvas` stores strictly bounded fixed arrays (`MF_CANVAS_MAX_LAYERS = 8`, `MF_CANVAS_MAX_STROKES = 1024`, `MF_CANVAS_MAX_POINTS = 65536`, `MF_CANVAS_MAX_UNDO = 256`, `MF_CANVAS_ACTIVE_MAX_POINTS = 4096`) and can be heap-allocated via `mf_canvas_create()` (`page_allocator`, stamped with `CANVAS_MAGIC = 0x4D464356` and an atomic `generation` counter, invalidated to `0xDEADC417` on `mf_canvas_destroy()`) or initialized in-place in caller memory via `mf_canvas_init()`.
+- **9 Tools, Stabilizer, Force Touch & Single-Click Dot Guarantee**:
+  - Supports `PEN`, `MARKER`, `GLOW_BRUSH`, `LINE`, `RECT`, `ELLIPSE`, `ARROW` (`Shift` snaps lines/arrows to 45° increments and rectangles/ellipses to squares/circles), `ERASER`, and `PAN`.
+  - Freehand tools apply zoom-scaled distance deduplication, exponential coordinate stabilization (`alpha = 1 - smoothing * 0.82`), and Force Touch pressure smoothing — falling back automatically to velocity-derived pressure (`0.88` on slow drags → `0.28` on fast flicks) when non-pressure mice supply `<= 0` or `NaN`.
+  - **Zero Dropped Single-Clicks**: A single-point stroke (`pts.len == 1`) or sub-pixel shape (`d2 < 0.25`) always commits cleanly and tessellates via `MeshBuilder.emitDisc` as a crisp antialiased dot for every drawing tool.
+- **Non-Destructive O(1) Undo/Redo**:
+  - `MfCanvasUndoOp` records grouped `add_stroke`, `erase_stroke`, and `clear_batch` entries with `op_id` / `group_id` / `hidden_by_op` flags so undo/redo flips stroke visibility in O(1) without shifting point buffers; starting a new stroke after undo reclaims dead redo-tail strokes and points before checking capacity.
+- **4-Wide NEON SoA AABB Frustum Culling → Direct 32-Byte GPU Upload**:
+  - World-space stroke AABBs (padded by stroke half-width, glow halo, or arrowhead size) are stored in four contiguous Structure-of-Arrays buffers (`aabb_min_x`, `aabb_min_y`, `aabb_max_x`, `aabb_max_y`).
+  - `mf_canvas_tessellate_visible` tests 4 strokes per iteration with `@Vector(4, f32)` against the camera's world-space frustum `[vp_min_x..vp_max_x] × [vp_min_y..vp_max_y]`, then walks layers `0..7` back-to-front plus the live `active_points` stroke on top.
+  - Freehand curves subdivide adaptively (1–6 Catmull-Rom substeps per segment) into a stack-only `spine_buf` and emit miter-clamped variable-width core + AA feather ribbons (`edge_aa = 1.0` interior, `0.0` outer fringe).
+  - Compile-time assertions guarantee **`@sizeOf(CanvasVert) == 32`** and exact field offsets matching `MfVecVertex` (`pos` @ 0, `edge_aa` @ 8, `_pad` @ 12, `color` @ 16). `MFUICtx` allocates its reusable scratch pool (`30,720` base / `6,144` overlay vertices; `61,440` / `12,288` indices) **once in `initWithMetalContext:`** (freed in `dealloc`), casts `_canvasVerts` directly to `(const MfVecVertex *)`, and submits the entire canvas inside `pushRoundedClipRect:radius:` via a **single `drawTriangles:` / `drawOverlayTriangles:` GPU draw call** — achieving **0.102 ms/frame (9,841 fps)** for 500 strokes (29,572 verts, 38,658 tris, 120 culled).
+- **Theme-Aware Infinite Grid, HUD & Zero-Alloc SVG Export**:
+  - `drawingCanvas:` renders a zoom-adaptive `MF_SDF_BLUEPRINT_GRID` background (spacing kept in `[14, 56]` logical pts via power-of-2 octaves), a live world-scaled brush/eraser cursor ring, a bottom-right zoom & world-coordinate HUD pill, and VoiceOver registration (`MF_A11Y_GROUP`).
+  - `mf_canvas_export_svg` serializes all visible strokes/layers into a caller-provided buffer via a zero-alloc `SvgWriter` (with size query or overflow detection).
+
+---
+
+## 1b. Coalesced 64-Sample Force Touch Pointer Ring & Same-Frame Fast-Tap Input Architecture (`src/mf_metal.m` + `src/mf_ui.m`)
+
+Traditional immediate-mode UIs sample only the latest cursor position once per display frame, causing dropped trackpad taps when `mouseDown` and `mouseUp` arrive in the same 8.3ms (120Hz) interval, missed first clicks on unfocused macOS windows, polygonal ink corners during fast strokes, and drag-release leaks across widgets. MetalForge eliminates all four failure modes:
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: endFrame clears edge flags & pointerSamples
+    Idle --> Pressed: mouseDown (kind=1) sets _mouseDownPos, _hadPressThisFrame, _pressedWidgetId
+    Pressed --> Dragging: mouseDragged (kind=2) appends MfPointerSample & locks _activeDragId
+    Pressed --> SameFrameTap: mouseUp (kind=3) before frame ticks (_hadPress && _hadRelease)
+    Dragging --> Released: mouseUp (kind=3) sets _dragConsumedRelease = (_activeDragId != 0)
+    SameFrameTap --> Idle: Widgets hit-test _mouseDownPos/_mouseUpPos; canvas replays down+up -> dot stamped
+    Released --> Idle: Click fires iff !_dragConsumedRelease & up hits pressed widget
+```
+
+- **First-Click Activation (`MFMetalView`)**: `-acceptsFirstMouse:` returns `YES`, ensuring clicks on an inactive window immediately register as live pointer input instead of being swallowed by AppKit window activation.
+- **Bounded 64-Sample Sub-Frame Pointer Ring (`MF_MAX_POINTER_SAMPLES = 64`)**:
+  - Every `mouseDown:`, `mouseDragged:`, `mouseUp:`, and `mouseMoved:` event in `MFMetalContext` converts Cocoa bottom-left coordinates to top-left logical points, extracts Force Touch `NSEvent.pressure` (falling back to `1.0f` on down/drag and `0.0f` on up/move), updates `lastPointerPressure`, and appends a 16-byte `MfPointerSample { x, y, pressure, kind }` (`0=move, 1=down, 2=drag, 3=up`) to `_pointerSamples[64]` (FIFO shifting on overflow, reset to `0` at end of frame).
+  - `MFMetalContext` forwards pressure-aware callbacks (`metalContext:mouseDownAt:pressure:`, `metalContext:mouseDraggedAt:pressure:`) when implemented by `MFMetalSceneDelegate`, gracefully falling back to legacy `mouseDownAt:` / `mouseDraggedAt:`.
+  - `MFUICtx` mirrors the ring via `onMouseDownAt:pressure:`, `onMouseDraggedAt:pressure:`, `onMouseUpAt:`, `onMouseMovedAt:`, and exposes `[ui pointerSamples:&samples]` for any custom widget.
+- **Zero Same-Frame Fast-Tap & Zero Drag-Leak State Machine (`MFUICtx`)**:
+  - Separates press and release positions (`_mouseDownPos`, `_mouseUpPos`, `_hasMouseDownPos`) and frame-edge latches (`_mouseJustPressed`, `_mouseJustReleased`, `_hadPressThisFrame`, `_hadReleaseThisFrame`, `isTapThisFrame`).
+  - `trackPressForId:rect:` latches `_pressedWidgetId` against `_mouseDownPos`, while `clickReleasedForId:rect:` validates `_mouseUpPos` against the pressed widget and rejects releases consumed by a drag (`_dragConsumedRelease`).
+  - Sliders, scrollbar thumbs, split-pane dividers, code editor selections, node-graph drags, and `drawingCanvas:` only acquire `_activeDragId` when `_mouseDown` remains `YES`; if a same-frame tap already released, they consume the tap cleanly (`_dragConsumedRelease = YES`) without stranding `_activeDragId`.
+  - `drawingCanvas:` replays all coalesced `MfPointerSample` entries in strict chronological order (`kind=1` begin → `kind=2` drag points → `kind=3` end), plus an outside-window mouse-up guard (`_canvasActiveWid == h && !_mouseDown`), guaranteeing fast single-frame taps always stamp dots and rapid strokes preserve full sub-frame smoothness.
 
 ---
 
@@ -233,5 +297,5 @@ Text rendering in `src/mf_metal.m` + `src/mf_shaders.metal` delivers single-draw
 ## 10. Hardened Allocators, ARM64 NEON SIMD, 120Hz Physics, Concurrency & Telemetry
 
 - **Memory Allocators (`src/memory.zig`)**: Double-buffered 64B-aligned `FrameArena`, guard-canaried (`MFSLABHD`/`MFSLABTL`) generational `SlabPool` (**188.74 M pairs/s**), comptime `FixedPool(T, cap)`, and O(1) FNV-1a `StringInterner` (**92.44 M lookups/s**).
-- **Fixed GPU & UI Queues**: `MFMetalContext` owns fixed capacities (`MF_MAX_SDF = 2048`, `MF_MAX_OV_SDF = 512`, `MF_MAX_LINES = 1024`, `MF_MAX_OV_LINES = 256`, `MF_MAX_QUADS = 1024`, `MF_MAX_OV_QUADS = 512`, `MF_MAX_PART_GPU = 512`, `MF_MAX_VEC_VERTS = 32768`, `MF_MAX_VEC_INDICES = 65536`, `MF_MAX_OV_VEC_VERTS = 8192`, `MF_MAX_OV_VEC_INDICES = 16384`, `MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`, `MF_MAX_CLIP_BATCHES = 512`). `MFUICtx` owns a 512-slot FNV-1a open-addressing widget table (`MF_UI_WIDGET_HASH_SIZE = 1024`), 32 scroll states, 4 toasts, 256 a11y nodes, a 16-level `MfStyleStack`, reusable SVG/chart scratch buffers, and an embedded 2,048-node `MfFlexTree`.
+- **Fixed GPU & UI Queues**: `MFMetalContext` owns fixed capacities (`MF_MAX_SDF = 2048`, `MF_MAX_OV_SDF = 512`, `MF_MAX_LINES = 1024`, `MF_MAX_OV_LINES = 256`, `MF_MAX_QUADS = 1024`, `MF_MAX_OV_QUADS = 512`, `MF_MAX_PART_GPU = 512`, `MF_MAX_VEC_VERTS = 32768`, `MF_MAX_VEC_INDICES = 65536`, `MF_MAX_OV_VEC_VERTS = 8192`, `MF_MAX_OV_VEC_INDICES = 16384`, `MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`, `MF_MAX_CLIP_BATCHES = 512`, `MF_MAX_POINTER_SAMPLES = 64`). `MFUICtx` owns a 512-slot FNV-1a open-addressing widget table (`MF_UI_WIDGET_HASH_SIZE = 1024`), 32 scroll states, 4 toasts, 256 a11y nodes, a 16-level `MfStyleStack`, a 64-sample `MfPointerSample` ring, reusable SVG/chart/canvas scratch buffers (canvas vertex/index pools allocated once in `initWithMetalContext:`), and an embedded 2,048-node `MfFlexTree`.
 - **ARM64 NEON SIMD, 120Hz Physics, Concurrency & Telemetry**: Finite-guarded `@Vector(4, f32)` / `@Vector(16, u8)` primitives (`cull_rects` **1,573.7 M rects/s**, `minmax_f32` **38.46 GB/s**, `is_ascii` **64.33 GB/s**), exact closed-form springs + `MfScrollView` rubber-band physics, overflow-safe `f64` 1M-row `VirtualList`, wait-free `SpscRing` / `TripleBuffer`, Vyukov `MpscQueue` (**6.94 M msgs/s**), `JobPool.parallel_for` (**4.45x** speedup), and `mach_absolute_time` `MfFrameProfiler` + `MFMetalStats` + `MfSafetyStats` rendered live in `PerfHUD` and `safetyBadge:`.
