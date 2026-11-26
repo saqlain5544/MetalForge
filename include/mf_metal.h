@@ -13,8 +13,10 @@
  * ========================================================================= */
 typedef enum {
     MF_MAT_FLAT = 0,          /* Crisp flat rounded rect with optional border */
-    MF_MAT_GRADIENT_V = 1,    /* Vertical top-to-bottom linear gradient (fill -> secondary) */
-    MF_MAT_GRADIENT_H = 2,    /* Horizontal left-to-right linear gradient */
+    MF_MAT_GRADIENT_V = 1,    /* Vertical top-to-bottom perceptual Oklab gradient (fill -> secondary) + IGN dither */
+    MF_MAT_GRAD_V = 1,
+    MF_MAT_GRADIENT_H = 2,    /* Horizontal left-to-right perceptual Oklab gradient + IGN dither */
+    MF_MAT_GRAD_H = 2,
     MF_MAT_BEVEL_KEY = 3,     /* Sculpted concave bevel + top specular rim */
     MF_MAT_ALUMINUM = 4,      /* Anodized unibody aluminum sheen */
     MF_MAT_GLASS = 5,         /* Frosted glass highlight + inner luminous rim */
@@ -31,7 +33,9 @@ typedef enum {
     MF_MAT_BACKDROP_BLUR = 13, /* Real-time half-res Dual-Kawase GPU backdrop blur (extra.x = blurStrength, extra.y = satBoost) */
     MF_SDF_BACKDROP_BLUR = 13,
     MF_MAT_SQUIGGLE = 14,      /* Analytical sine-wave diagnostic underline (extra: wavelength, amplitude, thickness, phase) */
-    MF_SDF_SQUIGGLE = 14
+    MF_SDF_SQUIGGLE = 14,
+    MF_MAT_OKLCH_WHEEL = 15,   /* Analytical GPU OKLCH Perceptual Color Wheel / Hue-Chroma Disc (extra: L, maxC, hueDeg, style) */
+    MF_SDF_OKLCH_WHEEL = 15
 } MfMaterialMode;
 
 #define MF_MAX_CLIP_STACK 16
@@ -181,6 +185,9 @@ static inline simd_float4 mf_no_clip(void) {
                   radius:(float)rad elevation:(float)elev dark:(BOOL)dark clip:(simd_float4)clip overlay:(BOOL)overlay;
 - (void)drawRadialRing:(simd_float4)rect progress:(float)progress01 ringWidth:(float)rw
             trackColor:(simd_float4)track fillColor:(simd_float4)fill clip:(simd_float4)clip overlay:(BOOL)overlay;
+- (void)drawOklchWheel:(simd_float4)rect lightness:(float)L maxChroma:(float)maxC
+           selectedHue:(float)hueDeg style:(float)wheelStyle
+                  clip:(simd_float4)clip overlay:(BOOL)overlay;
 - (void)drawBackdropBlurRect:(simd_float4)rect radius:(float)radius
                         tint:(simd_float4)tint blurStrength:(float)blurStrength;
 

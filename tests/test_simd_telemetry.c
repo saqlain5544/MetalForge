@@ -1,8 +1,10 @@
 #include "mf_simd.h"
 #include "mf_telemetry.h"
 #include "mf_utf8.h"
+#include "mf_version.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int g_pass = 0;
@@ -158,6 +160,158 @@ int main(void) {
     CHECK(mf_mem_budget_track_alloc(NULL, 128), "global budget alloc");
     CHECK(mf_mem_budget_track_free(NULL, 128), "global budget free");
     CHECK(mf_mem_budget_stats(NULL).current_bytes == 0, "global budget balanced");
+
+    /* 8. Version & ABI contract verification */
+    CHECK(MF_VERSION_MAJOR == 5 && MF_VERSION_MINOR == 0 && MF_VERSION_PATCH == 0,
+          "MF_VERSION_* macros == 5.0.0");
+    CHECK(strcmp(mf_version_string(), MF_VERSION_STRING) == 0, "mf_version_string matches header");
+    CHECK(mf_abi_version() == MF_ABI_VERSION && mf_abi_is_compatible(), "mf_abi_version matches header");
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+    /* 9. Hand-Tuned ARM64 NEON ASM vs Zig Parity across all tail lengths + NaN handling */
+    const size_t lens[] = { 0, 1, 3, 4, 7, 15, 16, 17, 63, 64, 65, 1025 };
+    const size_t num_lens = sizeof(lens) / sizeof(lens[0]);
+
+    static float buf_a[1040];
+    static float buf_b[1040];
+    static float buf_mm[1040];
+    static uint8_t buf_ascii[1040];
+    static float rx[1040], ry[1040], rw[1040], rh[1040];
+    static MfRect aos_rects[1040];
+    static uint8_t vis_asm[1040], vis_zig[1040], vis_aos[1040];
+
+    for (size_t i = 0; i < 1040; i++) {
+        buf_a[i] = sinf((float)(i + 1) * 0.137f) * 10.0f;
+        buf_b[i] = cosf((float)(i + 1) * 0.271f) * 5.0f;
+        buf_mm[i] = ((i % 19) == 7) ? NAN : (sinf((float)(i + 1) * 0.23f) * 250.0f - 17.5f);
+        buf_ascii[i] = (uint8_t)(' ' + (i % 95));
+
+        /* Deterministic mix of inside, outside, touching, zero-size, and NaN rects */
+        if ((i % 29) == 13) {
+            rx[i] = NAN; ry[i] = 20.0f; rw[i] = 10.0f; rh[i] = 10.0f;
+        } else if ((i % 11) == 5) {
+            rx[i] = 30.0f; ry[i] = 30.0f; rw[i] = 0.0f; rh[i] = 15.0f;
+        } else {
+            rx[i] = (float)((int)(i * 37 % 200) - 40);
+            ry[i] = (float)((int)(i * 53 % 200) - 40);
+            rw[i] = (float)((i * 13 % 40) + 1);
+            rh[i] = (float)((i * 17 % 40) + 1);
+        }
+        aos_rects[i] = (MfRect){ rx[i], ry[i], rw[i], rh[i] };
+    }
+
+    for (size_t li = 0; li < num_lens; li++) {
+        size_t n = lens[li];
+
+        /* 9a. minmax_f32 parity (with scattered NaNs) */
+        float z_mn = 123.0f, z_mx = -123.0f;
+        float a_mn = 456.0f, a_mx = -456.0f;
+        bool z_ok = mf_simd_minmax_f32(buf_mm, n, &z_mn, &z_mx);
+        bool a_ok = mf_asm_minmax_f32(buf_mm, n, &a_mn, &a_mx);
+        CHECK(z_ok == a_ok, "ASM vs Zig minmax_f32 bool parity");
+        if (z_ok) {
+            CHECK(a_mn == z_mn && a_mx == z_mx, "ASM vs Zig minmax_f32 exact value parity");
+        }
+
+        /* 9b. dot_f32 parity */
+        float z_dot = mf_simd_dot_f32(buf_a, buf_b, n);
+        float a_dot = mf_asm_dot_f32(buf_a, buf_b, n);
+        float tol = 1e-3f * (1.0f + fabsf(z_dot));
+        CHECK(fabsf(a_dot - z_dot) <= tol, "ASM vs Zig dot_f32 parity");
+
+        /* 9c. is_ascii parity (pure ASCII + injected non-ASCII at start/mid/end) */
+        CHECK(mf_asm_is_ascii(buf_ascii, n) == mf_simd_is_ascii(buf_ascii, n),
+              "ASM vs Zig is_ascii true parity");
+        CHECK(mf_asm_is_ascii(buf_ascii, n) == true, "ASM is_ascii true on pure ASCII");
+        if (n > 0) {
+            size_t probes[3] = { 0, n / 2, n - 1 };
+            for (int p = 0; p < 3; p++) {
+                size_t idx = probes[p];
+                uint8_t saved = buf_ascii[idx];
+                buf_ascii[idx] = 0x80;
+                bool z_asc = mf_simd_is_ascii(buf_ascii, n);
+                bool a_asc = mf_asm_is_ascii(buf_ascii, n);
+                buf_ascii[idx] = saved;
+                CHECK(!a_asc && a_asc == z_asc, "ASM vs Zig is_ascii detects 0x80");
+            }
+        }
+
+        /* 9d. cull_rects_aabb parity (ASM SoA vs Zig SoA vs Zig AoS) */
+        memset(vis_asm, 0xCC, n);
+        memset(vis_zig, 0xDD, n);
+        memset(vis_aos, 0xEE, n);
+        MfRect clip_p = { 10.0f, 10.0f, 100.0f, 100.0f };
+        size_t c_asm = mf_asm_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, vis_asm);
+        size_t c_zig = mf_simd_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, vis_zig);
+        size_t c_aos = mf_simd_cull_rects(aos_rects, n, clip_p, vis_aos);
+        CHECK(c_asm == c_zig && c_asm == c_aos, "ASM vs Zig cull_rects_aabb count parity");
+        if (n > 0) {
+            CHECK(memcmp(vis_asm, vis_zig, n) == 0 && memcmp(vis_asm, vis_aos, n) == 0,
+                  "ASM vs Zig cull_rects_aabb mask byte-for-byte parity");
+        }
+        CHECK(mf_asm_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, NULL) == c_asm,
+              "ASM cull_rects_aabb accepts NULL out_vis");
+    }
+
+    /* NaN & NULL safety edge cases for all 5 ASM kernels */
+    {
+        float all_nan_17[17];
+        for (int i = 0; i < 17; i++) all_nan_17[i] = NAN;
+        float mn2 = 0.0f, mx2 = 0.0f;
+        CHECK(!mf_asm_minmax_f32(all_nan_17, 17, &mn2, &mx2), "ASM minmax_f32 false on all-NaN");
+        all_nan_17[16] = -42.25f;
+        CHECK(mf_asm_minmax_f32(all_nan_17, 17, &mn2, &mx2) && mn2 == -42.25f && mx2 == -42.25f,
+              "ASM minmax_f32 finds lone finite element in scalar tail");
+        CHECK(!mf_asm_minmax_f32(NULL, 16, &mn2, &mx2), "ASM minmax_f32 NULL data safe");
+        CHECK(mf_asm_minmax_f32(all_nan_17, 17, NULL, NULL), "ASM minmax_f32 NULL out ptrs safe");
+
+        CHECK(mf_asm_dot_f32(NULL, buf_b, 16) == 0.0f && mf_asm_dot_f32(buf_a, NULL, 16) == 0.0f,
+              "ASM dot_f32 NULL safe");
+        CHECK(mf_asm_is_ascii(NULL, 16) && mf_asm_is_ascii(buf_ascii, 0), "ASM is_ascii NULL/0 safe");
+        /* Unaligned ASCII offsets 0..15 with 0x80 sweep across 131 bytes */
+        uint8_t unaligned_buf[148];
+        memset(unaligned_buf, 'Z', sizeof(unaligned_buf));
+        for (size_t off = 0; off < 16; off++) {
+            CHECK(mf_asm_is_ascii(unaligned_buf + off, 131), "ASM is_ascii unaligned true");
+            unaligned_buf[off + 130] = 0xFF;
+            CHECK(!mf_asm_is_ascii(unaligned_buf + off, 131), "ASM is_ascii unaligned tail detect");
+            unaligned_buf[off + 130] = 'Z';
+        }
+
+        /* Invalid / NaN clip rect zeros out_vis and returns 0 */
+        memset(vis_asm, 1, 17);
+        CHECK(mf_asm_cull_rects_aabb(rx, ry, rw, rh, 17, NAN, 0.0f, 100.0f, 100.0f, vis_asm) == 0,
+              "ASM cull_rects_aabb guards NaN clip");
+        for (int i = 0; i < 17; i++) CHECK(vis_asm[i] == 0, "ASM cull_rects_aabb zeros vis on NaN clip");
+        CHECK(mf_asm_cull_rects_aabb(NULL, ry, rw, rh, 17, 0.0f, 0.0f, 10.0f, 10.0f, vis_asm) == 0,
+              "ASM cull_rects_aabb guards NULL pointer");
+    }
+
+    /* 9e. spring_step4_crit ASM vs Zig exact parity */
+    {
+        float x_asm[4] = { 0.0f, 2.5f, -7.25f, 14.0f };
+        float v_asm[4] = { 0.0f, 1.5f, -3.0f, 0.25f };
+        float x_zig[4] = { 0.0f, 2.5f, -7.25f, 14.0f };
+        float v_zig[4] = { 0.0f, 1.5f, -3.0f, 0.25f };
+        const float tgt[4] = { 1.0f, -1.0f, 5.0f, 0.0f };
+        const float omega = 36.0f;
+        const float dt = 1.0f / 120.0f;
+        const float e = expf(-omega * dt);
+
+        mf_asm_spring_step4_crit(NULL, v_asm, tgt, omega, dt, e); /* NULL safe */
+        for (int step = 0; step < 120; step++) {
+            mf_asm_spring_step4_crit(x_asm, v_asm, tgt, omega, dt, e);
+            mf_simd_spring_step4_crit(x_zig, v_zig, tgt, omega, dt, e);
+            for (int k = 0; k < 4; k++) {
+                CHECK(fabsf(x_asm[k] - x_zig[k]) < 1e-5f && fabsf(v_asm[k] - v_zig[k]) < 1e-4f,
+                      "ASM vs Zig spring_step4_crit exact parity");
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            CHECK(fabsf(x_asm[k] - tgt[k]) < 1e-2f, "ASM spring_step4_crit converges to target");
+        }
+    }
+#endif
 
     printf("test_simd_telemetry: %d checks PASSED\n", g_pass);
     return 0;

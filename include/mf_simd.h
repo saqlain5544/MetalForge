@@ -43,6 +43,37 @@ void  mf_simd_lerp_batch(const float *a, const float *b, float *out, size_t coun
 /* 16-byte NEON ASCII fast check */
 bool mf_simd_is_ascii(const uint8_t *ptr, size_t len);
 
+/* 4-wide NEON SoA AABB frustum culling & 4-wide critical spring step (Zig references) */
+size_t mf_simd_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs,
+                               size_t count, float cx, float cy, float cw, float ch,
+                               uint8_t *out_vis);
+void   mf_simd_spring_step4_crit(float x4[4], float v4[4], const float target4[4],
+                                 float omega, float dt, float exp_neg_wdt);
+
+/* =========================================================================
+ * Hand-Tuned Apple Silicon ARM64 NEON Assembly Kernels (src/arm64_asm.S)
+ * Darwin Mach-O arm64 ABI, strict AAPCS64 callee-saved discipline.
+ * ========================================================================= */
+#if defined(__aarch64__) || defined(_M_ARM64)
+/* 4x unrolled 16-float/iter IEEE 754-2008 NaN-ignoring min/max (fminnm/fmaxnm + fminnmv/fmaxnmv). */
+bool   mf_asm_minmax_f32(const float *data, size_t count, float *out_min, float *out_max);
+
+/* 4-accumulator NEON FMA dot product (fmla v.4s + faddp horizontal reduction). */
+float  mf_asm_dot_f32(const float *a, const float *b, size_t count);
+
+/* 64-byte/iter NEON ASCII validator (ldp q0,q1 + ldp q2,q3 + orr + umaxv). */
+bool   mf_asm_is_ascii(const uint8_t *ptr, size_t len);
+
+/* 4-wide NEON SoA AABB frustum culling; writes 1/0 to out_vis (nullable), returns visible count. */
+size_t mf_asm_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs,
+                              size_t count, float cx, float cy, float cw, float ch,
+                              uint8_t *out_vis);
+
+/* Branchless 4-wide NEON critically-damped analytical spring step (~12 NEON instructions). */
+void   mf_asm_spring_step4_crit(float x4[4], float v4[4], const float target4[4],
+                                float omega, float dt, float exp_neg_wdt);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

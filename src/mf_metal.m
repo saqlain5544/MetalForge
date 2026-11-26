@@ -1777,6 +1777,25 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     [self drawRect:rect style:st clip:clip overlay:ov];
 }
 
+- (void)drawOklchWheel:(simd_float4)rect lightness:(float)L maxChroma:(float)maxC
+           selectedHue:(float)hueDeg style:(float)wheelStyle
+                  clip:(simd_float4)clip overlay:(BOOL)ov {
+    if (!mf_is_finite_f4(rect) || rect.z <= 0.0f || rect.w <= 0.0f) return;
+    float safeL = isfinite(L) ? fmaxf(0.05f, fminf(0.98f, L)) : 0.72f;
+    float safeC = isfinite(maxC) ? fmaxf(0.01f, fminf(0.40f, maxC)) : 0.22f;
+    float safeH = isfinite(hueDeg) ? hueDeg : 0.0f;
+    float safeS = isfinite(wheelStyle) ? wheelStyle : 0.0f;
+    MfRectStyle st = {
+        .fill = simd_make_float4(1.0f, 1.0f, 1.0f, 1.0f),
+        .secondary = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .border = simd_make_float4(1.0f, 1.0f, 1.0f, 0.28f),
+        .radius = 0.0f, .border_width = 1.0f, .softness = 0.85f,
+        .mode = MF_MAT_OKLCH_WHEEL,
+        .extra = simd_make_float4(safeL, safeC, safeH, safeS)
+    };
+    [self drawRect:rect style:st clip:clip overlay:ov];
+}
+
 - (void)drawBackdropBlurRect:(simd_float4)rect radius:(float)radius
                         tint:(simd_float4)tint blurStrength:(float)blurStrength {
     if (!mf_is_finite_f4(rect) || !mf_is_finite_f4(tint)) return;
