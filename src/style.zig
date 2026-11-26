@@ -1,17 +1,16 @@
 const std = @import("std");
 const math = std.math;
+pub const oklch = @import("oklch.zig");
+
+comptime {
+    _ = oklch;
+}
 
 pub const STACK_MAX_DEPTH: usize = 16;
 pub const PRESET_COUNT: usize = 6;
 
 pub const Vec4 = @Vector(4, f32);
-
-pub const Color4 = extern struct {
-    r: f32 = 0.0,
-    g: f32 = 0.0,
-    b: f32 = 0.0,
-    a: f32 = 1.0,
-};
+pub const Color4 = oklch.Color4;
 
 pub const StylePresetId = enum(u32) {
     liquid_glass = 0,
@@ -97,8 +96,10 @@ pub const SafetyStats = extern struct {
     total_faults: u64 = 0,
 };
 
+pub const FaultCallback = *const fn (fault_kind: u32, user_data: ?*anyopaque) callconv(.c) void;
+
 // =========================================================================
-// Lock-Free Global Safety & Resource Leak Auditor
+// Lock-Free Global Safety & Resource Leak Auditor + Atomic Fault Hook
 // =========================================================================
 var g_live_resources = std.atomic.Value(u64).init(0);
 var g_peak_resources = std.atomic.Value(u64).init(0);
@@ -108,6 +109,19 @@ var g_bounds_guard_hits = std.atomic.Value(u64).init(0);
 var g_nan_guard_hits = std.atomic.Value(u64).init(0);
 var g_stale_handle_rejects = std.atomic.Value(u64).init(0);
 var g_total_faults = std.atomic.Value(u64).init(0);
+
+var g_fault_cb = std.atomic.Value(usize).init(0);
+var g_fault_user_data = std.atomic.Value(usize).init(0);
+threadlocal var g_in_fault_cb: bool = false;
+
+/// Registers (or clears with `null`) a lock-free telemetry callback fired on
+/// every `MF_FAULT_*` event without crashing.
+pub fn safetySetFaultCallback(cb: ?FaultCallback, user_data: ?*anyopaque) void {
+    // Disarm callback before updating user_data so concurrent readers never observe mismatched pairs.
+    g_fault_cb.store(0, .release);
+    g_fault_user_data.store(if (user_data) |p| @intFromPtr(p) else 0, .release);
+    g_fault_cb.store(if (cb) |f| @intFromPtr(f) else 0, .release);
+}
 
 pub fn safetyRecordFault(fault_kind: u32) void {
     switch (fault_kind) {
@@ -119,6 +133,16 @@ pub fn safetyRecordFault(fault_kind: u32) void {
         else => _ = g_bounds_guard_hits.fetchAdd(1, .monotonic),
     }
     _ = g_total_faults.fetchAdd(1, .monotonic);
+
+    const cb_addr = g_fault_cb.load(.acquire);
+    if (cb_addr != 0 and !g_in_fault_cb) {
+        const ud_addr = g_fault_user_data.load(.acquire);
+        const cb: FaultCallback = @ptrFromInt(cb_addr);
+        const ud: ?*anyopaque = if (ud_addr != 0) @ptrFromInt(ud_addr) else null;
+        g_in_fault_cb = true;
+        defer g_in_fault_cb = false;
+        cb(fault_kind, ud);
+    }
 }
 
 pub fn safetyTrackResource(delta: i64) void {
@@ -187,23 +211,8 @@ pub fn safetyReset() void {
 }
 
 // =========================================================================
-// Perceptual Oklab Interpolation & WCAG 2.1 Contrast Computation
+// Color Helpers & WCAG 2.1 Contrast (delegated to oklch.zig)
 // =========================================================================
-inline fn sanitizeUnit(x: f32) f32 {
-    if (!math.isFinite(x)) return 0.0;
-    return @min(1.0, @max(0.0, x));
-}
-
-inline fn srgbChanToLinear(c: f32) f32 {
-    const x = sanitizeUnit(c);
-    return if (x <= 0.04045) x / 12.92 else math.pow(f32, (x + 0.055) / 1.055, 2.4);
-}
-
-inline fn linearChanToSrgb(c: f32) f32 {
-    const x = sanitizeUnit(c);
-    return if (x <= 0.0031308) x * 12.92 else 1.055 * math.pow(f32, x, 1.0 / 2.4) - 0.055;
-}
-
 inline fn rgbaHex(hex: u32, a: f32) Color4 {
     return .{
         .r = @as(f32, @floatFromInt((hex >> 16) & 0xFF)) / 255.0,
@@ -213,66 +222,13 @@ inline fn rgbaHex(hex: u32, a: f32) Color4 {
     };
 }
 
-fn relativeLuminance(c: Color4) f32 {
-    const r = srgbChanToLinear(c.r);
-    const g = srgbChanToLinear(c.g);
-    const b = srgbChanToLinear(c.b);
-    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+inline fn withAlpha(c: Color4, a: f32) Color4 {
+    return .{ .r = c.r, .g = c.g, .b = c.b, .a = a };
 }
 
-/// Computes WCAG 2.1 contrast ratio in [1.0, 21.0].
+/// Computes WCAG 2.1 contrast ratio in `[1.0, 21.0]`.
 pub fn contrastRatio(fg: Color4, bg: Color4) f32 {
-    const l1 = relativeLuminance(fg);
-    const l2 = relativeLuminance(bg);
-    const hi = @max(l1, l2);
-    const lo = @min(l1, l2);
-    return (hi + 0.05) / (lo + 0.05);
-}
-
-fn srgbToOklabVec(c: Color4) Vec4 {
-    const r = srgbChanToLinear(c.r);
-    const g = srgbChanToLinear(c.g);
-    const b = srgbChanToLinear(c.b);
-    const l = @max(0.0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-    const m = @max(0.0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-    const s = @max(0.0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
-    const l_ = math.cbrt(l);
-    const m_ = math.cbrt(m);
-    const s_ = math.cbrt(s);
-    return .{
-        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-        sanitizeUnit(c.a),
-    };
-}
-
-fn oklabVecToSrgb(lab: Vec4) Color4 {
-    const L = lab[0];
-    const a = lab[1];
-    const b = lab[2];
-    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
-    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
-    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
-    const l = l_ * l_ * l_;
-    const m = m_ * m_ * m_;
-    const s = s_ * s_ * s_;
-    const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    const bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-    return .{
-        .r = linearChanToSrgb(r),
-        .g = linearChanToSrgb(g),
-        .b = linearChanToSrgb(bl),
-        .a = sanitizeUnit(lab[3]),
-    };
-}
-
-fn oklabLerpColor(a: Color4, b: Color4, t: f32) Color4 {
-    const la = srgbToOklabVec(a);
-    const lb = srgbToOklabVec(b);
-    const tv: Vec4 = @splat(t);
-    return oklabVecToSrgb(la + (lb - la) * tv);
+    return oklch.contrastWcag(fg, bg);
 }
 
 inline fn lerpF32(a: f32, b: f32, t: f32) f32 {
@@ -282,7 +238,7 @@ inline fn lerpF32(a: f32, b: f32, t: f32) f32 {
 }
 
 // =========================================================================
-// 6 Radically Distinct Built-In Design Presets
+// 6 Radically Distinct Built-In Design Presets (OKLCH-Verified Harmony)
 // =========================================================================
 pub fn stylePreset(preset_id: u32) ThemeSpec {
     var spec: ThemeSpec = switch (preset_id) {
@@ -364,7 +320,7 @@ pub fn stylePreset(preset_id: u32) ThemeSpec {
             .overlay = rgbaHex(0x04050C, 0.78),
             .text_primary = rgbaHex(0xEBF8FF, 1.0),
             .text_secondary = rgbaHex(0x8BE9FD, 0.90),
-            .text_muted = rgbaHex(0x6D729E, 0.90),
+            .text_muted = rgbaHex(0x7C82B4, 0.92),
             .accent = rgbaHex(0x00F0FF, 1.0), // Electric Cyan
             .accent2 = rgbaHex(0xFF2A85, 1.0), // Neon Magenta
             .success = rgbaHex(0x39FF14, 1.0),
@@ -434,7 +390,7 @@ pub fn stylePreset(preset_id: u32) ThemeSpec {
             .overlay = rgbaHex(0x101215, 0.72),
             .text_primary = rgbaHex(0xF1F3F5, 1.0),
             .text_secondary = rgbaHex(0xB8C0CC, 1.0),
-            .text_muted = rgbaHex(0x828B99, 1.0),
+            .text_muted = rgbaHex(0x96A0B0, 1.0),
             .accent = rgbaHex(0xFF5500, 1.0), // Teenage Engineering Safety Orange
             .accent2 = rgbaHex(0x2EE66B, 1.0), // Hardware LED Green
             .success = rgbaHex(0x2EE66B, 1.0),
@@ -503,7 +459,88 @@ pub fn stylePreset(preset_id: u32) ThemeSpec {
     return spec;
 }
 
-/// Perceptually uniform Oklab interpolation between any two themes for 120Hz aesthetic morphing.
+/// Re-skins any base structural aesthetic (`Liquid Glass`, `Neobrutalist`,
+/// `Cyberpunk HUD`, `Swiss Minimal`, `Tactile Hardware`, `WCAG AAA`) with a
+/// mathematically harmonious, WCAG-verified OKLCH palette from any seed hue & chroma.
+pub fn styleFromOklchSeed(hue_deg: f32, chroma: f32, dark: bool, base_structure: u32) ThemeSpec {
+    var h = hue_deg;
+    var c = chroma;
+    if (!math.isFinite(h) or !math.isFinite(c)) {
+        safetyRecordFault(@intFromEnum(SafetyFaultKind.nan_guard));
+        if (!math.isFinite(h)) h = 230.0;
+        if (!math.isFinite(c)) c = 0.18;
+    }
+
+    var base_id = base_structure;
+    if (base_id >= PRESET_COUNT) {
+        safetyRecordFault(@intFromEnum(SafetyFaultKind.bounds_guard));
+        base_id = @intFromEnum(StylePresetId.liquid_glass);
+    }
+
+    var spec = stylePreset(base_id);
+    const pal = oklch.paletteFromSeed(h, c, dark);
+
+    // Base palette mapping
+    spec.bg = pal.bg;
+    spec.surface = withAlpha(pal.surface, spec.surface.a);
+    spec.elevated = withAlpha(pal.elevated, spec.elevated.a);
+    spec.overlay = withAlpha(pal.overlay, spec.overlay.a);
+    spec.text_primary = pal.ink_primary;
+    spec.text_secondary = withAlpha(pal.ink_secondary, spec.text_secondary.a);
+    spec.text_muted = withAlpha(pal.ink_muted, spec.text_muted.a);
+    spec.accent = pal.accent;
+    spec.accent2 = pal.accent_secondary;
+    spec.success = pal.success;
+    spec.warning = pal.warning;
+    spec.danger = pal.danger;
+    spec.border = pal.border;
+    spec.shadow = if (dark) rgbaHex(0x020408, 0.45) else rgbaHex(0x0B0E14, 0.10);
+
+    // Preserve each structural aesthetic's signature material & border/shadow identity
+    switch (base_id) {
+        @intFromEnum(StylePresetId.liquid_glass) => {
+            spec.border = if (dark) rgbaHex(0xFFFFFF, 0.20) else withAlpha(pal.ink_primary, 0.14);
+            spec.shadow = if (dark) rgbaHex(0x02050D, 0.45) else rgbaHex(0x0C1322, 0.14);
+        },
+        @intFromEnum(StylePresetId.neobrutalist) => {
+            spec.border = pal.ink_primary;
+            spec.shadow = pal.ink_primary;
+        },
+        @intFromEnum(StylePresetId.cyberpunk_hud) => {
+            spec.border = withAlpha(pal.accent, 0.68);
+            spec.shadow = withAlpha(pal.accent, 0.28);
+        },
+        @intFromEnum(StylePresetId.swiss_minimal) => {
+            spec.shadow = if (dark) rgbaHex(0x000000, 0.35) else rgbaHex(0x000000, 0.06);
+        },
+        @intFromEnum(StylePresetId.tactile_hardware) => {
+            spec.shadow = if (dark) rgbaHex(0x0B0C0E, 0.58) else rgbaHex(0x181B20, 0.18);
+        },
+        @intFromEnum(StylePresetId.high_contrast_aaa) => {
+            // Pure high-contrast ground + strictly >= 7.0:1 WCAG AAA on every foreground token!
+            spec.bg = if (dark) rgbaHex(0x000000, 1.0) else rgbaHex(0xFFFFFF, 1.0);
+            spec.surface = spec.bg;
+            spec.elevated = if (dark) rgbaHex(0x121212, 1.0) else rgbaHex(0xEFEFEF, 1.0);
+            spec.text_primary = if (dark) rgbaHex(0xFFFFFF, 1.0) else rgbaHex(0x000000, 1.0);
+            spec.text_secondary = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.ink_secondary), spec.surface, 7.0));
+            spec.text_muted = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.ink_muted), spec.surface, 7.0));
+            spec.accent = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.accent), spec.surface, 7.0));
+            spec.accent2 = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.accent_secondary), spec.surface, 7.0));
+            spec.success = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.success), spec.surface, 7.0));
+            spec.warning = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.warning), spec.surface, 7.0));
+            spec.danger = oklch.oklchToSrgb(oklch.ensureContrast(oklch.srgbToOklch(pal.danger), spec.surface, 7.0));
+            spec.border = spec.text_primary;
+            spec.shadow = rgbaHex(0x000000, 0.0);
+        },
+        else => {},
+    }
+
+    spec.contrast_ratio = contrastRatio(spec.text_primary, spec.surface);
+    return spec;
+}
+
+/// Perceptually uniform OKLCH interpolation between any two themes for 120Hz aesthetic morphing.
+/// Preserves chroma vividness across hue transitions without passing through muddy gray.
 pub fn styleLerp(a: *const ThemeSpec, b: *const ThemeSpec, t_in: f32) ThemeSpec {
     var t: f32 = t_in;
     if (!math.isFinite(t)) {
@@ -513,20 +550,20 @@ pub fn styleLerp(a: *const ThemeSpec, b: *const ThemeSpec, t_in: f32) ThemeSpec 
     t = @max(0.0, @min(1.0, t));
 
     var out = ThemeSpec{
-        .bg = oklabLerpColor(a.bg, b.bg, t),
-        .surface = oklabLerpColor(a.surface, b.surface, t),
-        .elevated = oklabLerpColor(a.elevated, b.elevated, t),
-        .overlay = oklabLerpColor(a.overlay, b.overlay, t),
-        .text_primary = oklabLerpColor(a.text_primary, b.text_primary, t),
-        .text_secondary = oklabLerpColor(a.text_secondary, b.text_secondary, t),
-        .text_muted = oklabLerpColor(a.text_muted, b.text_muted, t),
-        .accent = oklabLerpColor(a.accent, b.accent, t),
-        .accent2 = oklabLerpColor(a.accent2, b.accent2, t),
-        .success = oklabLerpColor(a.success, b.success, t),
-        .warning = oklabLerpColor(a.warning, b.warning, t),
-        .danger = oklabLerpColor(a.danger, b.danger, t),
-        .border = oklabLerpColor(a.border, b.border, t),
-        .shadow = oklabLerpColor(a.shadow, b.shadow, t),
+        .bg = oklch.colorLerp(a.bg, b.bg, t),
+        .surface = oklch.colorLerp(a.surface, b.surface, t),
+        .elevated = oklch.colorLerp(a.elevated, b.elevated, t),
+        .overlay = oklch.colorLerp(a.overlay, b.overlay, t),
+        .text_primary = oklch.colorLerp(a.text_primary, b.text_primary, t),
+        .text_secondary = oklch.colorLerp(a.text_secondary, b.text_secondary, t),
+        .text_muted = oklch.colorLerp(a.text_muted, b.text_muted, t),
+        .accent = oklch.colorLerp(a.accent, b.accent, t),
+        .accent2 = oklch.colorLerp(a.accent2, b.accent2, t),
+        .success = oklch.colorLerp(a.success, b.success, t),
+        .warning = oklch.colorLerp(a.warning, b.warning, t),
+        .danger = oklch.colorLerp(a.danger, b.danger, t),
+        .border = oklch.colorLerp(a.border, b.border, t),
+        .shadow = oklch.colorLerp(a.shadow, b.shadow, t),
 
         .border_width = lerpF32(a.border_width, b.border_width, t),
         .shadow_offset_x = lerpF32(a.shadow_offset_x, b.shadow_offset_x, t),
@@ -602,6 +639,10 @@ export fn mf_style_preset(preset_id: u32) ThemeSpec {
         safetyRecordFault(@intFromEnum(SafetyFaultKind.bounds_guard));
     }
     return stylePreset(preset_id);
+}
+
+export fn mf_style_from_oklch_seed(hue_deg: f32, chroma: f32, dark: bool, base_structure: u32) ThemeSpec {
+    return styleFromOklchSeed(hue_deg, chroma, dark, base_structure);
 }
 
 export fn mf_style_lerp(a: ?*const ThemeSpec, b: ?*const ThemeSpec, t: f32) ThemeSpec {
@@ -680,15 +721,22 @@ export fn mf_safety_reset() void {
     safetyReset();
 }
 
+export fn mf_safety_set_fault_callback(callback: ?FaultCallback, user_data: ?*anyopaque) void {
+    safetySetFaultCallback(callback, user_data);
+}
+
 // =========================================================================
 // Zig Native Unit Tests
 // =========================================================================
-test "All 6 built-in design presets have distinct identities and valid WCAG contrast" {
+test "All 6 built-in design presets have distinct identities and OKLCH-verified WCAG/APCA contrast" {
     var specs: [PRESET_COUNT]ThemeSpec = undefined;
     for (0..PRESET_COUNT) |i| {
         specs[i] = stylePreset(@intCast(i));
         try std.testing.expectEqual(@as(u32, @intCast(i)), specs[i].preset_id);
-        try std.testing.expect(specs[i].contrast_ratio >= 4.5); // Every preset meets at least WCAG AA!
+        try std.testing.expect(specs[i].contrast_ratio >= 7.0); // Every preset meets WCAG AAA on primary text!
+        try std.testing.expect(contrastRatio(specs[i].text_secondary, specs[i].surface) >= 4.5);
+        try std.testing.expect(contrastRatio(specs[i].text_muted, specs[i].surface) >= 4.5);
+        try std.testing.expect(@abs(oklch.contrastApca(specs[i].text_primary, specs[i].surface)) >= 75.0);
     }
 
     // Specific aesthetic hallmarks
@@ -711,10 +759,12 @@ test "All 6 built-in design presets have distinct identities and valid WCAG cont
     try std.testing.expect(contrastRatio(aaa.text_muted, aaa.surface) >= 7.0);
     try std.testing.expect(contrastRatio(aaa.accent, aaa.surface) >= 7.0);
     try std.testing.expect(contrastRatio(aaa.accent2, aaa.surface) >= 7.0);
+    try std.testing.expect(contrastRatio(aaa.success, aaa.surface) >= 7.0);
+    try std.testing.expect(contrastRatio(aaa.warning, aaa.surface) >= 7.0);
     try std.testing.expect(contrastRatio(aaa.danger, aaa.surface) >= 7.0);
 }
 
-test "Oklab styleLerp smoothly morphs tokens and guards NaN" {
+test "OKLCH styleLerp smoothly morphs tokens, preserves vivid chroma, and guards NaN" {
     safetyReset();
     const glass = stylePreset(@intFromEnum(StylePresetId.liquid_glass));
     const brutal = stylePreset(@intFromEnum(StylePresetId.neobrutalist));
@@ -725,9 +775,92 @@ test "Oklab styleLerp smoothly morphs tokens and guards NaN" {
     try std.testing.expect(math.isFinite(mid.bg.r) and math.isFinite(mid.accent.r));
     try std.testing.expect(mid.contrast_ratio >= 1.0);
 
+    // OKLCH accent transition between blue (#4DA6FF) and vermilion (#FF4520) stays vivid (no muddy gray!)
+    const mid_accent_lch = oklch.srgbToOklch(mid.accent);
+    try std.testing.expect(mid_accent_lch.c > 0.10);
+
     const nan_mix = styleLerp(&glass, &brutal, math.nan(f32));
     try std.testing.expectApproxEqAbs(glass.border_width, nan_mix.border_width, 1e-4);
     try std.testing.expect(safetyGetStats().nan_guard_hits >= 1);
+}
+
+test "styleFromOklchSeed re-skins every base structure with harmonious WCAG-verified OKLCH palettes" {
+    safetyReset();
+    const hues = [_]f32{ 15.0, 140.0, 220.0, 305.0 };
+    for (0..PRESET_COUNT) |pid| {
+        const base = stylePreset(@intCast(pid));
+        for (hues) |h| {
+            for ([_]bool{ true, false }) |dark| {
+                const seeded = styleFromOklchSeed(h, 0.20, dark, @intCast(pid));
+                // Structural aesthetic DNA strictly preserved
+                try std.testing.expectEqual(base.preset_id, seeded.preset_id);
+                try std.testing.expectEqual(base.material_style, seeded.material_style);
+                try std.testing.expectEqual(base.hard_shadow, seeded.hard_shadow);
+                try std.testing.expectApproxEqAbs(base.border_width, seeded.border_width, 1e-5);
+                try std.testing.expectApproxEqAbs(base.radius_md, seeded.radius_md, 1e-5);
+                try std.testing.expectApproxEqAbs(base.backdrop_blur, seeded.backdrop_blur, 1e-5);
+
+                // Guaranteed WCAG contrast
+                try std.testing.expect(seeded.contrast_ratio >= 7.0 - 1e-3);
+                try std.testing.expect(contrastRatio(seeded.text_secondary, seeded.surface) >= 7.0 - 1e-3);
+                try std.testing.expect(contrastRatio(seeded.text_muted, seeded.surface) >= 4.5 - 1e-3);
+                try std.testing.expect(contrastRatio(seeded.accent, seeded.surface) >= 4.5 - 1e-3);
+
+                if (pid == @intFromEnum(StylePresetId.high_contrast_aaa)) {
+                    try std.testing.expect(contrastRatio(seeded.text_muted, seeded.surface) >= 7.0 - 1e-3);
+                    try std.testing.expect(contrastRatio(seeded.accent, seeded.surface) >= 7.0 - 1e-3);
+                    try std.testing.expect(contrastRatio(seeded.accent2, seeded.surface) >= 7.0 - 1e-3);
+                    try std.testing.expect(contrastRatio(seeded.danger, seeded.surface) >= 7.0 - 1e-3);
+                }
+            }
+        }
+    }
+
+    // NaN / out-of-range guards fire faults cleanly
+    const bad = styleFromOklchSeed(math.nan(f32), math.inf(f32), true, 999);
+    try std.testing.expectEqual(@intFromEnum(StylePresetId.liquid_glass), bad.preset_id);
+    try std.testing.expect(math.isFinite(bad.accent.r));
+    const st = safetyGetStats();
+    try std.testing.expect(st.nan_guard_hits >= 1);
+    try std.testing.expect(st.bounds_guard_hits >= 1);
+}
+
+test "Atomic fault callback hook fires on MF_FAULT_* events and detaches cleanly" {
+    const HookCtx = struct {
+        count: u32 = 0,
+        last_kind: u32 = 999,
+        reentrant_attempted: bool = false,
+    };
+    const hookFn = struct {
+        fn cb(kind: u32, ud: ?*anyopaque) callconv(.c) void {
+            const ctx: *HookCtx = @ptrCast(@alignCast(ud orelse return));
+            ctx.count += 1;
+            ctx.last_kind = kind;
+            // Verify re-entrancy guard prevents infinite recursion if callback triggers a fault
+            if (!ctx.reentrant_attempted) {
+                ctx.reentrant_attempted = true;
+                safetyRecordFault(@intFromEnum(SafetyFaultKind.bounds_guard));
+            }
+        }
+    }.cb;
+
+    safetyReset();
+    var ctx = HookCtx{};
+    safetySetFaultCallback(hookFn, &ctx);
+    defer safetySetFaultCallback(null, null);
+
+    safetyRecordFault(@intFromEnum(SafetyFaultKind.nan_guard));
+    try std.testing.expectEqual(@as(u32, 1), ctx.count);
+    try std.testing.expectEqual(@intFromEnum(SafetyFaultKind.nan_guard), ctx.last_kind);
+
+    safetyRecordFault(@intFromEnum(SafetyFaultKind.stale_handle));
+    try std.testing.expectEqual(@as(u32, 2), ctx.count);
+    try std.testing.expectEqual(@intFromEnum(SafetyFaultKind.stale_handle), ctx.last_kind);
+
+    // Unregistering stops notifications
+    safetySetFaultCallback(null, null);
+    safetyRecordFault(@intFromEnum(SafetyFaultKind.null_guard));
+    try std.testing.expectEqual(@as(u32, 2), ctx.count);
 }
 
 test "Scoped StyleStack tracks overflow/underflow safely and global SafetyStats catches leaks" {

@@ -9,6 +9,18 @@
 
 static int g_pass = 0;
 
+typedef struct {
+    uint32_t count;
+    uint32_t last_kind;
+} StyleFaultSpy;
+
+static void style_fault_spy_cb(uint32_t fault_kind, void *user_data) {
+    StyleFaultSpy *spy = (StyleFaultSpy *)user_data;
+    if (!spy) return;
+    spy->count++;
+    spy->last_kind = fault_kind;
+}
+
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
         fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
@@ -228,7 +240,18 @@ int main(void) {
           "High-Contrast AAA >= 7:1");
 
     MfThemeSpec morphed = mf_style_lerp(&glass, &brutal, 0.5f);
-    CHECK(fabsf(morphed.border_width - 1.75f) < 1e-4f && isfinite(morphed.bg.r), "Oklab style lerp smooth");
+    CHECK(fabsf(morphed.border_width - 1.75f) < 1e-4f && isfinite(morphed.bg.r), "OKLCH style lerp smooth");
+    CHECK(mf_srgb_to_oklch(morphed.accent).c > 0.10f, "OKLCH style lerp stays vivid");
+
+    MfThemeSpec seeded = mf_style_from_oklch_seed(285.0f, 0.20f, true, MF_STYLE_NEOBRUTALIST);
+    CHECK(seeded.hard_shadow && fabsf(seeded.border_width - 2.5f) < 1e-4f && seeded.contrast_ratio >= 7.0f,
+          "mf_style_from_oklch_seed re-skins Neobrutalist with AAA contrast");
+
+    StyleFaultSpy spy = { 0, 999 };
+    mf_safety_set_fault_callback(style_fault_spy_cb, &spy);
+    mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
+    CHECK(spy.count == 1 && spy.last_kind == MF_FAULT_BOUNDS_GUARD, "mf_safety_set_fault_callback fires");
+    mf_safety_set_fault_callback(NULL, NULL);
 
     MfStyleStack stack;
     mf_style_stack_init(&stack, &glass);

@@ -1,7 +1,7 @@
 #ifndef MF_STYLE_H
 #define MF_STYLE_H
 
-#include "mf_simd.h"
+#include "mf_oklch.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -11,8 +11,9 @@ extern "C" {
 #endif
 
 /* =========================================================================
- * MetalForge v4.0 Universal Any-Style Design Token Engine & Live Crash-Proof
- * Safety Auditor (src/style.zig). Zero heap allocations, lock-free atomics.
+ * MetalForge v5.0 Universal Any-Style OKLCH Design Token Engine & Live
+ * Crash-Proof Safety Auditor (src/style.zig). Zero heap allocations,
+ * lock-free atomics, perceptual OKLCH theme morphing & fault telemetry hook.
  * ========================================================================= */
 
 #define MF_STYLE_STACK_MAX_DEPTH 16
@@ -107,10 +108,18 @@ typedef struct {
     uint64_t total_faults;
 } MfSafetyStats;
 
+/* Optional telemetry/logging callback invoked on every MF_FAULT_* event.
+ * Stored atomically (lock-free, thread-safe). Pass NULL to unregister. */
+typedef void (*MfFaultCallback)(uint32_t fault_kind, void *user_data);
+
 /* Built-in aesthetic presets (returns Liquid Glass fallback for out-of-range id). */
 MfThemeSpec mf_style_preset(uint32_t preset_id);
 
-/* Perceptual Oklab color & smooth scalar interpolation between any two themes. */
+/* Re-skins any structural aesthetic preset with a harmonious, WCAG-verified
+ * OKLCH palette generated from any seed hue (degrees) & chroma. */
+MfThemeSpec mf_style_from_oklch_seed(float hue_deg, float chroma, bool dark, MfStylePresetId base_structure);
+
+/* Perceptual OKLCH color & smooth scalar interpolation between any two themes. */
 MfThemeSpec mf_style_lerp(const MfThemeSpec *a, const MfThemeSpec *b, float t);
 
 /* WCAG 2.1 relative luminance contrast ratio [1.0, 21.0] between two sRGB colors. */
@@ -128,6 +137,7 @@ void          mf_safety_record_fault(uint32_t fault_kind);
 void          mf_safety_track_resource(int64_t delta);
 MfSafetyStats mf_safety_get_stats(void);
 void          mf_safety_reset(void);
+void          mf_safety_set_fault_callback(MfFaultCallback callback, void *user_data);
 
 #ifdef __cplusplus
 }
