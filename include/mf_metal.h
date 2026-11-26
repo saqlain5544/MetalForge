@@ -27,7 +27,11 @@ typedef enum {
     MF_MAT_SPECTRUM_RING = 11,/* Concentric radial visualizer / sonar ring (extra: energy, phase, thickness, harmonics) */
     MF_SDF_SPECTRUM_RING = 11,
     MF_MAT_BLUEPRINT_GRID = 12,/* Analytic pixel-crisp CAD blueprint dot/crosshair/grid (extra: spacing, scrollX, scrollY, style) */
-    MF_SDF_BLUEPRINT_GRID = 12
+    MF_SDF_BLUEPRINT_GRID = 12,
+    MF_MAT_BACKDROP_BLUR = 13, /* Real-time half-res Dual-Kawase GPU backdrop blur (extra.x = blurStrength, extra.y = satBoost) */
+    MF_SDF_BACKDROP_BLUR = 13,
+    MF_MAT_SQUIGGLE = 14,      /* Analytical sine-wave diagnostic underline (extra: wavelength, amplitude, thickness, phase) */
+    MF_SDF_SQUIGGLE = 14
 } MfMaterialMode;
 
 #define MF_MAX_CLIP_STACK 16
@@ -49,6 +53,12 @@ typedef struct {
     uint32_t textCacheCap;       /* Maximum CoreText cache capacity */
     size_t   frameArenaUsed;     /* Current frame arena bytes used */
     size_t   frameArenaPeak;     /* Peak frame arena bytes observed */
+    uint32_t atlasGlyphCount;    /* Unique rasterized glyphs currently packed in 2048x2048 R8 atlas */
+    float    atlasOccupancy;     /* Glyph atlas area occupancy ratio (0.0 .. 1.0) */
+    uint64_t atlasHits;          /* O(1) Glyph Atlas cache hits */
+    uint64_t atlasMisses;        /* O(1) Glyph Atlas cache misses (lazy rasterizations) */
+    uint32_t atlasGlyphInstances;/* Instanced glyphs submitted in last render pass (base + overlay) */
+    uint32_t atlasDrawCalls;     /* Instanced Glyph Atlas drawPrimitives calls in last render pass */
 } MFMetalStats;
 
 typedef enum {
@@ -123,10 +133,13 @@ static inline simd_float4 mf_no_clip(void) {
 - (instancetype)initWithView:(MFMetalView *)view;
 - (void)wake;
 
-/* Hardware Metal Scissor Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */
+/* Hardware Metal Scissor & Rounded-Corner SDF Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */
 - (void)pushClipRect:(simd_float4)rect;
 - (void)popClipRect;
+- (void)pushRoundedClipRect:(simd_float4)rect radius:(float)radius;
+- (void)popRoundedClipRect;
 - (simd_float4)currentClipRect;
+- (float)currentClipRadius;
 
 /* GPU Primitive Drawing (Overlay=YES renders on top of base layer for Drawers, Modals & Tooltips) */
 - (void)drawRect:(simd_float4)rect style:(MfRectStyle)style clip:(simd_float4)clip overlay:(BOOL)overlay;
@@ -136,6 +149,8 @@ static inline simd_float4 mf_no_clip(void) {
                   radius:(float)rad elevation:(float)elev dark:(BOOL)dark clip:(simd_float4)clip overlay:(BOOL)overlay;
 - (void)drawRadialRing:(simd_float4)rect progress:(float)progress01 ringWidth:(float)rw
             trackColor:(simd_float4)track fillColor:(simd_float4)fill clip:(simd_float4)clip overlay:(BOOL)overlay;
+- (void)drawBackdropBlurRect:(simd_float4)rect radius:(float)radius
+                        tint:(simd_float4)tint blurStrength:(float)blurStrength;
 
 /* Antialiased Lines, Bezier Curves & GPU Particles */
 - (void)drawLineFrom:(simd_float2)p0 to:(simd_float2)p1 color:(simd_float4)color
