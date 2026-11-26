@@ -81,6 +81,7 @@ typedef struct {
 } MfVecClipUniforms;
 
 _Static_assert(sizeof(MfVecVertex) == 32, "MfVecVertex must be 32 bytes for C/MSL ABI");
+_Static_assert(sizeof(MfPointerSample) == 16, "MfPointerSample must be 16 bytes");
 
 typedef struct {
     MfQuadUniforms q;
@@ -384,6 +385,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
 }
 
 - (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
 
 - (void)updateTrackingAreas {
     [super updateTrackingAreas];
@@ -535,6 +537,9 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     float  _smoothedFps;
     NSPoint _mousePos;
     BOOL    _mouseDown;
+    float   _lastPointerPressure;
+    MfPointerSample _pointerSamples[MF_MAX_POINTER_SAMPLES];
+    uint32_t        _pointerSampleCount;
     BOOL    _needsDraw;
 }
 
@@ -546,6 +551,23 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
 - (float)smoothedFps    { return _smoothedFps; }
 - (NSPoint)mousePos     { return _mousePos; }
 - (BOOL)mouseDown       { return _mouseDown; }
+- (float)lastPointerPressure { return _lastPointerPressure; }
+
+- (uint32_t)pointerSamples:(const MfPointerSample **)outSamples {
+    if (outSamples) *outSamples = (_pointerSampleCount > 0u) ? _pointerSamples : NULL;
+    return _pointerSampleCount;
+}
+
+- (void)_recordPointerSampleX:(float)x y:(float)y pressure:(float)pressure kind:(uint8_t)kind {
+    MfPointerSample s = { x, y, pressure, kind, { 0, 0, 0 } };
+    if (_pointerSampleCount < MF_MAX_POINTER_SAMPLES) {
+        _pointerSamples[_pointerSampleCount++] = s;
+    } else {
+        memmove(&_pointerSamples[0], &_pointerSamples[1],
+                (MF_MAX_POINTER_SAMPLES - 1u) * sizeof(MfPointerSample));
+        _pointerSamples[MF_MAX_POINTER_SAMPLES - 1u] = s;
+    }
+}
 
 - (MFMetalStats)stats {
     MFMetalStats st = _lastStats;
@@ -946,21 +968,36 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
 - (void)_handleMouseDown:(NSEvent *)e {
     _mousePos = [self toTopLeft:e];
     _mouseDown = YES;
-    if ([_delegate respondsToSelector:@selector(metalContext:mouseDownAt:)])
+    float p = (e.pressure > 0.0f) ? e.pressure : 1.0f;
+    _lastPointerPressure = p;
+    [self _recordPointerSampleX:(float)_mousePos.x y:(float)_mousePos.y pressure:p kind:1];
+    if ([_delegate respondsToSelector:@selector(metalContext:mouseDownAt:pressure:)]) {
+        [_delegate metalContext:self mouseDownAt:_mousePos pressure:p];
+    } else if ([_delegate respondsToSelector:@selector(metalContext:mouseDownAt:)]) {
         [_delegate metalContext:self mouseDownAt:_mousePos];
+    }
     [self wake];
 }
 
 - (void)_handleMouseDragged:(NSEvent *)e {
     _mousePos = [self toTopLeft:e];
-    if ([_delegate respondsToSelector:@selector(metalContext:mouseDraggedAt:)])
+    float p = (e.pressure > 0.0f) ? e.pressure : 1.0f;
+    _lastPointerPressure = p;
+    [self _recordPointerSampleX:(float)_mousePos.x y:(float)_mousePos.y pressure:p kind:2];
+    if ([_delegate respondsToSelector:@selector(metalContext:mouseDraggedAt:pressure:)]) {
+        [_delegate metalContext:self mouseDraggedAt:_mousePos pressure:p];
+    } else if ([_delegate respondsToSelector:@selector(metalContext:mouseDraggedAt:)]) {
         [_delegate metalContext:self mouseDraggedAt:_mousePos];
+    }
     [self wake];
 }
 
 - (void)_handleMouseUp:(NSEvent *)e {
     _mousePos = [self toTopLeft:e];
     _mouseDown = NO;
+    float p = (e.pressure > 0.0f) ? e.pressure : 0.0f;
+    _lastPointerPressure = p;
+    [self _recordPointerSampleX:(float)_mousePos.x y:(float)_mousePos.y pressure:p kind:3];
     if ([_delegate respondsToSelector:@selector(metalContext:mouseUpAt:)])
         [_delegate metalContext:self mouseUpAt:_mousePos];
     [self wake];
@@ -968,6 +1005,9 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
 
 - (void)_handleMouseMoved:(NSEvent *)e {
     _mousePos = [self toTopLeft:e];
+    float p = (e.pressure > 0.0f) ? e.pressure : 0.0f;
+    _lastPointerPressure = p;
+    [self _recordPointerSampleX:(float)_mousePos.x y:(float)_mousePos.y pressure:p kind:0];
     if ([_delegate respondsToSelector:@selector(metalContext:mouseMovedAt:)])
         [_delegate metalContext:self mouseMovedAt:_mousePos];
     [self wake];
@@ -3040,6 +3080,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (_delegate) {
         keepGoing = [_delegate metalContext:self updateAndDrawWithDt:dt time:now];
     }
+    _pointerSampleCount = 0;
     [self _unwindUnbalancedClipStack];
 
     MTLRenderPassDescriptor *rpd = view.currentRenderPassDescriptor;
@@ -3127,6 +3168,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
     [self resetFrameQueues];
     if (_delegate) [_delegate metalContext:self updateAndDrawWithDt:dt time:nowSec];
+    _pointerSampleCount = 0;
     [self _unwindUnbalancedClipStack];
 
     uint32_t drawCalls = 0;

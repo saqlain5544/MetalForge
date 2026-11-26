@@ -276,12 +276,17 @@ typedef struct {
 
 /* Input routing */
 - (void)onMouseDownAt:(NSPoint)pt;
+- (void)onMouseDownAt:(NSPoint)pt pressure:(float)pressure;
 - (void)onMouseDraggedAt:(NSPoint)pt;
+- (void)onMouseDraggedAt:(NSPoint)pt pressure:(float)pressure;
 - (void)onMouseUpAt:(NSPoint)pt;
 - (void)onMouseMovedAt:(NSPoint)pt;
 - (void)onScrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt;
 - (void)onScrollDeltaX:(CGFloat)deltaX deltaY:(CGFloat)deltaY at:(NSPoint)pt;
 - (void)onKeyDown:(NSEvent *)event;
+
+/* Per-frame coalesced sub-frame pointer samples (cleared at endFrame) */
+- (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;
 
 /* Widgets — return YES when triggered / value changed */
 - (BOOL)button:(const char *)label rect:(simd_float4)rect variant:(MfButtonVariant)variant;

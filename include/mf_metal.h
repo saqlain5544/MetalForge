@@ -35,6 +35,13 @@ typedef enum {
 } MfMaterialMode;
 
 #define MF_MAX_CLIP_STACK 16
+#define MF_MAX_POINTER_SAMPLES 64
+
+typedef struct {
+    float x, y, pressure;
+    uint8_t kind; /* 0=move, 1=down, 2=drag, 3=up */
+    uint8_t _pad[3];
+} MfPointerSample;
 
 typedef struct {
     float    lastGpuMs;          /* Measured GPU execution time from MTLCommandBuffer GPUEndTime - GPUStartTime */
@@ -123,7 +130,9 @@ static inline simd_float4 mf_no_clip(void) {
 - (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec;
 @optional
 - (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt;
+- (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt pressure:(float)pressure;
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt;
+- (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt pressure:(float)pressure;
 - (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt;
 - (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt;
 - (void)metalContext:(MFMetalContext *)ctx scrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt;
@@ -149,10 +158,12 @@ static inline simd_float4 mf_no_clip(void) {
 @property (nonatomic, assign) simd_float4 clearColor;
 @property (nonatomic, readonly) NSPoint mousePos; /* Top-left origin logical points */
 @property (nonatomic, readonly) BOOL mouseDown;
+@property (nonatomic, readonly) float lastPointerPressure;
 @property (nonatomic, readonly) MFMetalStats stats;
 
 - (instancetype)initWithView:(MFMetalView *)view;
 - (void)wake;
+- (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;
 
 /* Hardware Metal Scissor & Rounded-Corner SDF Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */
 - (void)pushClipRect:(simd_float4)rect;
