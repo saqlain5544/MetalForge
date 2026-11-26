@@ -1,6 +1,8 @@
 ZIG        ?= $(shell which zig || echo $(HOME)/.local/zig/zig)
 CC          = clang
 CFLAGS      = -O3 -arch arm64 -Wall -Wextra -Iinclude
+TEST_CFLAGS = -O2 -arch arm64 -Wall -Wextra -Werror -Iinclude
+BENCH_FLAGS = -O3 -arch arm64 -Wall -Wextra -Werror -Iinclude
 OBJC        = -fobjc-arc
 FRAMEWORKS  = -framework Cocoa -framework Metal -framework MetalKit -framework QuartzCore \
               -framework CoreText -framework CoreGraphics -framework AudioToolbox
@@ -8,19 +10,27 @@ FRAMEWORKS  = -framework Cocoa -framework Metal -framework MetalKit -framework Q
 BUILD_DIR   = build
 OBJC_OBJS   = $(BUILD_DIR)/mf_shaders_inc.o $(BUILD_DIR)/mf_audio_mac.o \
               $(BUILD_DIR)/mf_platform.o $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_ui.o
+ZIG_SRCS    = src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig \
+              src/concurrent.zig src/comptime_kit.zig src/a11y.zig src/layout.zig \
+              src/audio.zig src/simd.zig src/telemetry.zig
 ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
 SHOWCASE    = zig-out/bin/MetalForgeShowcase
 COMPANION   = zig-out/bin/MetalForgeStudio
 
-.PHONY: all lib showcase companion test clean
+TEST_C_BINS = $(BUILD_DIR)/test_math $(BUILD_DIR)/test_anim $(BUILD_DIR)/test_audio \
+              $(BUILD_DIR)/test_memory_concurrent $(BUILD_DIR)/test_a11y_layout \
+              $(BUILD_DIR)/test_simd_telemetry
+BENCH_BIN   = $(BUILD_DIR)/bench_core
+
+.PHONY: all lib showcase companion test test-c bench clean
 
 all: lib showcase companion
 
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(ZIG_LIB): src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig src/concurrent.zig src/comptime_kit.zig src/a11y.zig src/layout.zig src/audio.zig build.zig
+$(ZIG_LIB): $(ZIG_SRCS) include/mf_simd.h include/mf_telemetry.h build.zig
 	$(ZIG) build -Doptimize=ReleaseFast
 
 $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUILD_DIR)
@@ -32,7 +42,7 @@ $(BUILD_DIR)/mf_audio_mac.o: src/mf_audio_mac.c include/mf_audio.h | $(BUILD_DIR
 $(BUILD_DIR)/mf_platform.o: src/mf_platform.m include/mf_a11y.h include/mf_platform.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
-$(BUILD_DIR)/mf_metal.o: src/mf_metal.m include/mf_metal.h include/mf_anim.h include/mf_math.h include/mf_utf8.h | $(BUILD_DIR)
+$(BUILD_DIR)/mf_metal.o: src/mf_metal.m include/mf_metal.h include/mf_anim.h include/mf_math.h include/mf_utf8.h include/mf_memory.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
 $(BUILD_DIR)/mf_ui.o: src/mf_ui.m include/mf_ui.h include/mf_metal.h include/mf_utf8.h include/mf_audio.h | $(BUILD_DIR)
@@ -51,6 +61,35 @@ companion: $(ZIG_LIB)
 
 test:
 	$(ZIG) build verify -Doptimize=ReleaseFast
+
+$(BUILD_DIR)/test_math: tests/test_math.c include/mf_math.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_anim: tests/test_anim.c include/mf_anim.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_audio: tests/test_audio.c include/mf_audio.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_memory_concurrent: tests/test_memory_concurrent.c include/mf_memory.h include/mf_concurrent.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -lpthread -o $@
+
+$(BUILD_DIR)/test_a11y_layout: tests/test_a11y_layout.c include/mf_a11y.h include/mf_layout.h include/mf_platform.h $(BUILD_DIR)/mf_platform.o $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(BUILD_DIR)/mf_platform.o $(ZIG_LIB) -framework Cocoa -framework QuartzCore -framework AppKit -lm -o $@
+
+$(BUILD_DIR)/test_simd_telemetry: tests/test_simd_telemetry.c include/mf_simd.h include/mf_telemetry.h include/mf_utf8.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+test-c: $(TEST_C_BINS)
+	@for bin in $(TEST_C_BINS); do \
+		./$$bin || exit 1; \
+	done
+
+$(BENCH_BIN): tests/bench_core.c include/mf_simd.h include/mf_telemetry.h include/mf_memory.h include/mf_concurrent.h include/mf_utf8.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(BENCH_FLAGS) $< $(ZIG_LIB) -lm -lpthread -o $@
+
+bench: $(BENCH_BIN)
+	./$(BENCH_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR) zig-out .zig-cache
