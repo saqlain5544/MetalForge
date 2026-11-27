@@ -273,8 +273,9 @@ const PoolExtent = struct {
     len: u32 = 0,
 };
 
-var g_sample_pool_l: [SAMPLE_POOL_FRAMES]f32 = @splat(0.0);
-var g_sample_pool_r: [SAMPLE_POOL_FRAMES]f32 = @splat(0.0);
+// Lazily allocated on first control-thread sample load (zero static __bss bloat, 100% RT lock-free!).
+var g_sample_pool_l_ptr: ?[*]f32 = null;
+var g_sample_pool_r_ptr: ?[*]f32 = null;
 var g_sample_lock: u32 align(64) = 0;
 var g_sample_slots: [MAX_SAMPLES]SampleSlot = @splat(.{});
 var g_sample_live_gen: [MAX_SAMPLES]u32 align(64) = @splat(0);
@@ -283,12 +284,29 @@ var g_free_extents: [MAX_SAMPLES + 2]PoolExtent = @splat(.{});
 var g_free_extent_count: usize = 0;
 var g_pool_initialized: bool = false;
 
+fn ensureSamplePoolStorageLocked() bool {
+    if (@atomicLoad(?[*]f32, &g_sample_pool_l_ptr, .monotonic) != null and
+        @atomicLoad(?[*]f32, &g_sample_pool_r_ptr, .monotonic) != null)
+    {
+        return true;
+    }
+    const l = std.heap.page_allocator.alloc(f32, SAMPLE_POOL_FRAMES) catch return false;
+    const r = std.heap.page_allocator.alloc(f32, SAMPLE_POOL_FRAMES) catch {
+        std.heap.page_allocator.free(l);
+        return false;
+    };
+    @atomicStore(?[*]f32, &g_sample_pool_l_ptr, l.ptr, .release);
+    @atomicStore(?[*]f32, &g_sample_pool_r_ptr, r.ptr, .release);
+    return true;
+}
+
 // =========================================================================
 // Lock-Free Streaming Stereo PCM Ring (32768 stereo frames ~682ms @ 48kHz)
 // Dekker RT reader guard eliminates clear-vs-read data races with zero RT locks.
+// Lazily allocated on first control-thread streamPush (zero static __bss bloat!).
 // =========================================================================
-var g_stream_l: [STREAM_RING_FRAMES]f32 = @splat(0.0);
-var g_stream_r: [STREAM_RING_FRAMES]f32 = @splat(0.0);
+var g_stream_l_ptr: ?[*]f32 = null;
+var g_stream_r_ptr: ?[*]f32 = null;
 var g_stream_prod_lock: u32 align(64) = 0;
 var g_stream_write: usize align(64) = 0;
 var g_stream_discard_to: usize = 0;
@@ -299,6 +317,22 @@ var g_stream_rt_reading: u32 = 0;
 var g_stream_last_l: f32 = 0.0;
 var g_stream_last_r: f32 = 0.0;
 var g_stream_fade_rem: u32 = 0;
+
+fn ensureStreamStorageLocked() bool {
+    if (@atomicLoad(?[*]f32, &g_stream_l_ptr, .monotonic) != null and
+        @atomicLoad(?[*]f32, &g_stream_r_ptr, .monotonic) != null)
+    {
+        return true;
+    }
+    const l = std.heap.page_allocator.alloc(f32, STREAM_RING_FRAMES) catch return false;
+    const r = std.heap.page_allocator.alloc(f32, STREAM_RING_FRAMES) catch {
+        std.heap.page_allocator.free(l);
+        return false;
+    };
+    @atomicStore(?[*]f32, &g_stream_l_ptr, l.ptr, .release);
+    @atomicStore(?[*]f32, &g_stream_r_ptr, r.ptr, .release);
+    return true;
+}
 
 // =========================================================================
 // Studio Real-Time Effects Rack State (Zero-Alloc, Denormal-Safe, Cache-Line Grouped)
@@ -427,7 +461,38 @@ inline fn fastTanh1(x_in: f32) f32 {
     return c * (27.0 + c2) / (27.0 + 9.0 * c2);
 }
 
+const Vec2 = @Vector(2, f32);
 const Vec4 = @Vector(4, f32);
+
+/// Fast finite clamp without branchy isFinite for RT DSP inner loops.
+inline fn fastClamp4(x: f32) f32 {
+    if (x == x) return @min(@as(f32, 4.0), @max(@as(f32, -4.0), x));
+    return 0.0;
+}
+
+/// Fast IEEE-754 log2(x) for positive finite x (max error < 0.0005, ~0.003 dB).
+inline fn fastLog2Pos(x: f32) f32 {
+    const bits: u32 = @bitCast(x);
+    const exp_i: i32 = @as(i32, @intCast((bits >> 23) & 0xFF)) - 127;
+    const m_bits: u32 = (bits & 0x007FFFFF) | 0x3F800000;
+    const m: f32 = @bitCast(m_bits);
+    const f = m - 1.0;
+    // Minimax cubic on [0, 1] for log2(1 + f)
+    const poly = f * (1.44254494 + f * (-0.71814526 + f * (0.45754920 + f * -0.18194888)));
+    return @as(f32, @floatFromInt(exp_i)) + poly;
+}
+
+/// Fast IEEE-754 exp2(x) clamped to [-120, 120] (max rel error < 0.0002, ~0.002 dB).
+inline fn fastExp2(x_in: f32) f32 {
+    const x = @min(@as(f32, 120.0), @max(@as(f32, -120.0), x_in));
+    const fl = @floor(x);
+    const i: i32 = @intFromFloat(fl);
+    const f = x - fl;
+    const p = 1.0 + f * (0.69314718 + f * (0.24022651 + f * (0.05550411 + f * 0.00961813)));
+    const scale_bits: u32 = @as(u32, @intCast(i + 127)) << 23;
+    const scale: f32 = @bitCast(scale_bits);
+    return p * scale;
+}
 
 /// 4-wide SIMD rational soft-clipper + NaN/denormal guard.
 inline fn fastTanh4(v_in: Vec4) Vec4 {
@@ -734,11 +799,12 @@ pub fn sampleLoadWav(wav_bytes: []const u8) SampleHandle {
     defer unlockSampleBank();
 
     reclaimPendingLocked();
+    if (!ensureSamplePoolStorageLocked()) return INVALID_SAMPLE;
     const slot_idx = findFreeSlotLocked() orelse return INVALID_SAMPLE;
     const pool_off = allocExtentLocked(out_frames) orelse return INVALID_SAMPLE;
 
-    const dst_l = g_sample_pool_l[pool_off .. pool_off + out_frames];
-    const dst_r = g_sample_pool_r[pool_off .. pool_off + out_frames];
+    const dst_l = g_sample_pool_l_ptr.?[pool_off .. pool_off + out_frames];
+    const dst_r = g_sample_pool_r_ptr.?[pool_off .. pool_off + out_frames];
     const dec = codec.decodeWavInfoToPlanar48k(wav_bytes, info, dst_l, dst_r) catch {
         freeExtentLocked(pool_off, out_frames);
         return INVALID_SAMPLE;
@@ -780,11 +846,12 @@ pub fn sampleLoadPcm(interleaved: []const f32, frames: u32, channels: u32, sampl
     defer unlockSampleBank();
 
     reclaimPendingLocked();
+    if (!ensureSamplePoolStorageLocked()) return INVALID_SAMPLE;
     const slot_idx = findFreeSlotLocked() orelse return INVALID_SAMPLE;
     const pool_off = allocExtentLocked(out_frames) orelse return INVALID_SAMPLE;
 
-    const dst_l = g_sample_pool_l[pool_off .. pool_off + out_frames];
-    const dst_r = g_sample_pool_r[pool_off .. pool_off + out_frames];
+    const dst_l = g_sample_pool_l_ptr.?[pool_off .. pool_off + out_frames];
+    const dst_r = g_sample_pool_r_ptr.?[pool_off .. pool_off + out_frames];
     const actual_frames = codec.resampleInterleavedToPlanar48k(
         interleaved,
         frames,
@@ -940,6 +1007,10 @@ pub fn streamPush(interleaved_stereo: []const f32, frames: u32) u32 {
     lockStreamProducer();
     defer unlockStreamProducer();
 
+    if (!ensureStreamStorageLocked()) return 0;
+    const st_l = g_stream_l_ptr.?;
+    const st_r = g_stream_r_ptr.?;
+
     const w = @atomicLoad(usize, &g_stream_write, .monotonic);
     const r = @atomicLoad(usize, &g_stream_read, .acquire);
     const diff: isize = @bitCast(w -% r);
@@ -950,8 +1021,8 @@ pub fn streamPush(interleaved_stereo: []const f32, frames: u32) u32 {
     const to_push: usize = @min(@as(usize, avail_in_frames), free_space);
     for (0..to_push) |i| {
         const idx = (w +% i) & (STREAM_RING_FRAMES - 1);
-        g_stream_l[idx] = clampFinite(interleaved_stereo[i * 2], -4.0, 4.0);
-        g_stream_r[idx] = clampFinite(interleaved_stereo[i * 2 + 1], -4.0, 4.0);
+        st_l[idx] = clampFinite(interleaved_stereo[i * 2], -4.0, 4.0);
+        st_r[idx] = clampFinite(interleaved_stereo[i * 2 + 1], -4.0, 4.0);
     }
     @atomicStore(usize, &g_stream_write, w +% to_push, .release);
     return @intCast(to_push);
@@ -1420,6 +1491,184 @@ inline fn synthPadStereoSample(v: *Voice) struct { l: f32, r: f32 } {
     return .{ .l = flushDenormal(out_l), .r = flushDenormal(out_r) };
 }
 
+fn renderFmVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
+    const d = &v.u.fm;
+    const n = dst_l.len;
+    var k: usize = 0;
+    if (v.delay_samples > 0) {
+        const skip: usize = @min(n, @as(usize, @intCast(v.delay_samples)));
+        v.delay_samples -= @intCast(skip);
+        k = skip;
+        if (k >= n) return;
+    }
+    var p = v.pos;
+    if (p >= v.total_samples) {
+        v.active = 0;
+        return;
+    }
+    const max_steps: usize = @min(n - k, @as(usize, @intCast(v.total_samples - p)));
+    const end_k = k + max_steps;
+
+    const two_pi: f32 = 2.0 * math.pi;
+    const pf0: f32 = @floatFromInt(p);
+    var car_env: f32 = @exp(-pf0 * d.decay_inv);
+    var mod_env: f32 = @exp(-pf0 * d.mod_decay_inv);
+    const car_mul: f32 = @exp(-d.decay_inv);
+    const mod_mul: f32 = @exp(-d.mod_decay_inv);
+
+    var cp = d.phase;
+    var mp = d.phase2;
+    const dt_car = d.dt_car;
+    const dt_mod = d.dt_mod;
+    const mod_idx = d.mod_index;
+    const gl = v.gain_l * v.body_gain;
+    const gr = v.gain_r * v.body_gain;
+
+    const p_end = p + @as(i32, @intCast(max_steps));
+    if (p >= 144 and p_end <= v.total_samples - 256) {
+        while (k < end_k) : (k += 1) {
+            const mod_sig = @sin(mp * two_pi) * mod_idx * mod_env;
+            const sig = @sin(cp * two_pi + mod_sig) * car_env;
+            dst_l[k] += sig * gl;
+            dst_r[k] += sig * gr;
+
+            cp += dt_car;
+            if (cp >= 1.0) cp -= 1.0;
+            mp += dt_mod;
+            if (mp >= 1.0) mp -= @floor(mp);
+            car_env *= car_mul;
+            mod_env *= mod_mul;
+        }
+        p = p_end;
+    } else {
+        const inv_144: f32 = 1.0 / 144.0;
+        const inv_256: f32 = 1.0 / 256.0;
+        while (k < end_k) : (k += 1) {
+            const atk: f32 = if (p < 144) @as(f32, @floatFromInt(p + 1)) * inv_144 else 1.0;
+            const rem = v.total_samples - p;
+            const tail: f32 = if (rem < 256) @as(f32, @floatFromInt(rem)) * inv_256 else 1.0;
+            const mod_sig = @sin(mp * two_pi) * mod_idx * mod_env;
+            const sig = @sin(cp * two_pi + mod_sig) * (car_env * atk * tail);
+            dst_l[k] += sig * gl;
+            dst_r[k] += sig * gr;
+
+            cp += dt_car;
+            if (cp >= 1.0) cp -= 1.0;
+            mp += dt_mod;
+            if (mp >= 1.0) mp -= @floor(mp);
+            car_env *= car_mul;
+            mod_env *= mod_mul;
+            p += 1;
+        }
+    }
+
+    d.phase = cp;
+    d.phase2 = mp;
+    v.pos = p;
+    if (p >= v.total_samples) v.active = 0;
+}
+
+fn renderPadVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
+    const d = &v.u.pad;
+    const n = dst_l.len;
+    var k: usize = 0;
+    if (v.delay_samples > 0) {
+        const skip: usize = @min(n, @as(usize, @intCast(v.delay_samples)));
+        v.delay_samples -= @intCast(skip);
+        k = skip;
+        if (k >= n) return;
+    }
+    var p = v.pos;
+    if (p >= v.total_samples) {
+        v.active = 0;
+        return;
+    }
+    const max_steps: usize = @min(n - k, @as(usize, @intCast(v.total_samples - p)));
+    const end_k = k + max_steps;
+
+    var ph = d.phase;
+    var ph2 = d.phase2;
+    var ph3 = d.phase3;
+    const dt_c = d.dt_c;
+    const dt_lo = d.dt_lo;
+    const dt_hi = d.dt_hi;
+    const atk_samples = d.atk_samples;
+    const gate_samples = d.gate_samples;
+    const inv_atk: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(i32, 1), atk_samples)));
+    const inv_rel: f32 = 1.0 / @as(f32, @floatFromInt(@max(@as(i32, 1), v.total_samples - gate_samples)));
+    var env_rel_start = d.env_rel_start;
+    const bg = v.body_gain;
+    const gl = v.gain_l;
+    const gr = v.gain_r;
+    const use_svf = (v.wave != 0);
+
+    var y1_v: Vec2 = .{ d.y1, d.y1_r };
+    var y2_v: Vec2 = .{ d.y2, d.y2_r };
+    const a1_v: Vec2 = @splat(d.a1);
+    const a2_v: Vec2 = @splat(d.a2);
+    const a3_v: Vec2 = @splat(d.a3);
+    const two_v: Vec2 = @splat(2.0);
+
+    while (k < end_k) : (k += 1) {
+        const saw_c = (2.0 * ph - 1.0) - polyBlep(ph, dt_c);
+        const saw_lo = (2.0 * ph2 - 1.0) - polyBlep(ph2, dt_lo);
+        const saw_hi = (2.0 * ph3 - 1.0) - polyBlep(ph3, dt_hi);
+
+        ph += dt_c;
+        if (ph >= 1.0) ph -= 1.0;
+        ph2 += dt_lo;
+        if (ph2 >= 1.0) ph2 -= 1.0;
+        ph3 += dt_hi;
+        if (ph3 >= 1.0) ph3 -= 1.0;
+
+        var env: f32 = 0.0;
+        if (p < gate_samples) {
+            if (p < atk_samples) {
+                const u = @as(f32, @floatFromInt(p + 1)) * inv_atk;
+                env = u * u * (3.0 - 2.0 * u);
+            } else {
+                env = 1.0;
+            }
+            env_rel_start = env;
+        } else {
+            const rt = @min(@as(f32, 1.0), @as(f32, @floatFromInt(p - gate_samples)) * inv_rel);
+            const inv = 1.0 - rt;
+            env = env_rel_start * inv * inv;
+        }
+
+        const scale = env * bg;
+        const raw: Vec2 = .{
+            (saw_c * 0.40 + saw_lo * 0.45 + saw_hi * 0.15) * scale,
+            (saw_c * 0.40 + saw_lo * 0.15 + saw_hi * 0.45) * scale,
+        };
+        var out_v = raw;
+        if (use_svf) {
+            const v3 = raw - y2_v;
+            const v1 = a1_v * y1_v + a2_v * v3;
+            const v2 = y2_v + a2_v * y1_v + a3_v * v3;
+            y1_v = two_v * v1 - y1_v;
+            y2_v = two_v * v2 - y2_v;
+            out_v = v2;
+        }
+        dst_l[k] += out_v[0] * gl;
+        dst_r[k] += out_v[1] * gr;
+        p += 1;
+    }
+
+    d.phase = ph;
+    d.phase2 = ph2;
+    d.phase3 = ph3;
+    d.env_rel_start = env_rel_start;
+    if (use_svf) {
+        d.y1 = flushDenormal(y1_v[0]);
+        d.y2 = flushDenormal(y2_v[0]);
+        d.y1_r = flushDenormal(y1_v[1]);
+        d.y2_r = flushDenormal(y2_v[1]);
+    }
+    v.pos = p;
+    if (p >= v.total_samples) v.active = 0;
+}
+
 fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
     const sp = &v.u.sample;
     const idx: usize = sp.index;
@@ -1437,32 +1686,43 @@ fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
         return;
     }
 
+    const pool_l = @atomicLoad(?[*]f32, &g_sample_pool_l_ptr, .acquire) orelse {
+        v.active = 0;
+        return;
+    };
+    const pool_r = @atomicLoad(?[*]f32, &g_sample_pool_r_ptr, .acquire) orelse {
+        v.active = 0;
+        return;
+    };
+
     const n_frames: usize = sp.frames;
     const off: usize = sp.pool_offset;
     if (n_frames == 0 or off >= SAMPLE_POOL_FRAMES or n_frames > SAMPLE_POOL_FRAMES - off) {
         v.active = 0;
         return;
     }
-    const src_l = g_sample_pool_l[off .. off + n_frames];
-    const src_r = g_sample_pool_r[off .. off + n_frames];
+    const src_l = pool_l[off .. off + n_frames];
+    const src_r = pool_r[off .. off + n_frames];
     const n_frames_f: f64 = @floatFromInt(n_frames);
     const gl = v.gain_l * v.body_gain;
     const gr = v.gain_r * v.body_gain;
     const is_stereo = sp.channels >= 2;
+    const rate_inc = sp.rate_inc;
+    var pos = sp.pos;
 
     for (0..dst_l.len) |k| {
-        if (sp.pos >= n_frames_f) {
+        if (pos >= n_frames_f) {
             if (sp.loop) {
-                sp.pos = @mod(sp.pos, n_frames_f);
+                pos = @mod(pos, n_frames_f);
             } else {
                 v.active = 0;
                 break;
             }
         }
 
-        const base_f = @floor(sp.pos);
+        const base_f = @floor(pos);
         const idx0: usize = @min(n_frames - 1, @as(usize, @intFromFloat(base_f)));
-        const frac: f32 = @floatCast(sp.pos - base_f);
+        const frac: f32 = @floatCast(pos - base_f);
 
         var idx_m1: usize = undefined;
         var idx1: usize = undefined;
@@ -1470,16 +1730,16 @@ fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
         if (sp.loop) {
             idx_m1 = if (idx0 == 0) n_frames - 1 else idx0 - 1;
             idx1 = if (idx0 + 1 < n_frames) idx0 + 1 else 0;
-            idx2 = (idx0 + 2) % n_frames;
+            idx2 = if (idx1 + 1 < n_frames) idx1 + 1 else 0;
         } else {
             idx_m1 = if (idx0 > 0) idx0 - 1 else 0;
             idx1 = @min(n_frames - 1, idx0 + 1);
             idx2 = @min(n_frames - 1, idx0 + 2);
         }
 
-        const sl = flushDenormal(codec.hermite4(src_l[idx_m1], src_l[idx0], src_l[idx1], src_l[idx2], frac));
+        const sl = codec.hermite4(src_l[idx_m1], src_l[idx0], src_l[idx1], src_l[idx2], frac);
         if (is_stereo) {
-            const sr = flushDenormal(codec.hermite4(src_r[idx_m1], src_r[idx0], src_r[idx1], src_r[idx2], frac));
+            const sr = codec.hermite4(src_r[idx_m1], src_r[idx0], src_r[idx1], src_r[idx2], frac);
             dst_l[k] += sl * gl;
             dst_r[k] += sr * gr;
         } else {
@@ -1487,8 +1747,9 @@ fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
             dst_r[k] += sl * gr;
         }
 
-        sp.pos += sp.rate_inc;
+        pos += rate_inc;
     }
+    sp.pos = pos;
 }
 
 fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
@@ -1497,40 +1758,57 @@ fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
         pv.active = 0;
         return;
     }
-    const w0 = pv.bright_w;
-    const w1 = 1.0 - w0;
+    const w0 = pv.bright_w * pv.decay_factor;
+    const w1 = (1.0 - pv.bright_w) * pv.decay_factor;
+    const ap_c = pv.ap_c;
+    const gl = pv.gain_l;
+    const gr = pv.gain_r;
+    const max_s = pv.max_samples;
+    var idx: usize = pv.idx;
+    var pos = pv.pos;
+    var ap_x1 = pv.ap_x1;
+    var ap_y1 = pv.ap_y1;
+    var energy = pv.energy_env;
+    const buf = &pv.buf;
+
     for (0..dst_l.len) |k| {
-        if (pv.pos >= pv.max_samples) {
+        if (pos >= max_s) {
             pv.active = 0;
             break;
         }
-        const idx0: usize = pv.idx;
-        const idx1: usize = if (idx0 + 1 < n) idx0 + 1 else 0;
-        const cur = pv.buf[idx0];
-        const nxt = pv.buf[idx1];
+        const idx1: usize = if (idx + 1 < n) idx + 1 else 0;
+        const cur = buf[idx];
+        const nxt = buf[idx1];
 
-        const avg = (cur * w0 + nxt * w1) * pv.decay_factor;
+        const avg = cur * w0 + nxt * w1;
         // 1st-order allpass fractional delay tuning filter
-        const tuned = flushDenormal(pv.ap_c * (avg - pv.ap_y1) + pv.ap_x1);
-        pv.ap_x1 = avg;
-        pv.ap_y1 = tuned;
-        pv.buf[idx0] = clampFinite(tuned, -4.0, 4.0);
+        const tuned = fastClamp4(ap_c * (avg - ap_y1) + ap_x1);
+        ap_x1 = avg;
+        ap_y1 = tuned;
+        buf[idx] = tuned;
 
-        pv.idx = @intCast(idx1);
-        pv.pos += 1;
+        idx = idx1;
+        pos += 1;
 
-        dst_l[k] += cur * pv.gain_l;
-        dst_r[k] += cur * pv.gain_r;
+        dst_l[k] += cur * gl;
+        dst_r[k] += cur * gr;
 
-        pv.energy_env = pv.energy_env * 0.999 + @abs(cur) * 0.001;
-        if (pv.pos > 2400 and pv.energy_env < 1.0e-5) {
+        energy = energy * 0.999 + @abs(cur) * 0.001;
+        if (pos > 2400 and energy < 1.0e-5) {
             pv.active = 0;
             break;
         }
     }
+    pv.idx = @intCast(idx);
+    pv.pos = pos;
+    pv.ap_x1 = flushDenormal(ap_x1);
+    pv.ap_y1 = flushDenormal(ap_y1);
+    pv.energy_env = flushDenormal(energy);
 }
 
-fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
+fn renderStreamChunk(dst_l: []f32, dst_r: []f32) bool {
+    const st_l = @atomicLoad(?[*]f32, &g_stream_l_ptr, .acquire) orelse return false;
+    const st_r = @atomicLoad(?[*]f32, &g_stream_r_ptr, .acquire) orelse return false;
     const n = dst_l.len;
 
     // Dekker RT reader guard: prevents streamClear() from freeing slots while we read!
@@ -1555,17 +1833,19 @@ fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
     }
 
     const take = @min(n, @min(avail, STREAM_RING_FRAMES));
+    var wrote = false;
 
     // Direct single-pass mix into target bus (zero intermediate stack buffer!)
     if (take > 0) {
+        wrote = true;
         for (0..take) |k| {
             const idx = (r +% k) & (STREAM_RING_FRAMES - 1);
-            dst_l[k] += g_stream_l[idx];
-            dst_r[k] += g_stream_r[idx];
+            dst_l[k] += st_l[idx];
+            dst_r[k] += st_r[idx];
         }
         const last_idx = (r +% (take - 1)) & (STREAM_RING_FRAMES - 1);
-        g_stream_last_l = g_stream_l[last_idx];
-        g_stream_last_r = g_stream_r[last_idx];
+        g_stream_last_l = st_l[last_idx];
+        g_stream_last_r = st_r[last_idx];
         @atomicStore(usize, &g_stream_read, r +% take, .release);
         g_stream_fade_rem = if (take < n and (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6)) 32 else 0;
     } else {
@@ -1579,13 +1859,14 @@ fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
 
     // Smooth 32-sample anti-click fade on underrun or concurrent streamClear()
     if (take < n and g_stream_fade_rem > 0) {
+        wrote = true;
         for (take..n) |k| {
             if (g_stream_fade_rem == 0) {
                 g_stream_last_l = 0.0;
                 g_stream_last_r = 0.0;
                 break;
             }
-            const t = @as(f32, @floatFromInt(g_stream_fade_rem)) / 32.0;
+            const t = @as(f32, @floatFromInt(g_stream_fade_rem)) * (1.0 / 32.0);
             dst_l[k] += g_stream_last_l * t;
             dst_r[k] += g_stream_last_r * t;
             g_stream_fade_rem -= 1;
@@ -1595,6 +1876,7 @@ fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
             }
         }
     }
+    return wrote;
 }
 
 fn pushScopeTap(out_l: []const f32, out_r: ?[]const f32, frames: usize, peak_l: f32, peak_r: f32) void {
@@ -1671,6 +1953,10 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
     const comp_atk_c: f32 = if (comp_enabled) @exp(-1.0 / (comp_atk_ms * 0.001 * SAMPLE_RATE)) else 0.0;
     const comp_rel_c: f32 = if (comp_enabled) @exp(-1.0 / (comp_rel_ms * 0.001 * SAMPLE_RATE)) else 0.0;
     const comp_slope: f32 = (1.0 / comp_ratio) - 1.0;
+    const comp_makeup_lin: f32 = if (comp_enabled) math.pow(f32, 10.0, comp_makeup / 20.0) else 1.0;
+    const comp_knee_w: f32 = 6.0;
+    const comp_half_w: f32 = 3.0;
+    const comp_thresh_lin_below: f32 = if (comp_enabled) math.pow(f32, 10.0, (comp_thresh - comp_half_w) / 20.0) else 0.0;
 
     // Load 4-bus gain/pan/mute controls once per render callback
     var bus_gl: [BUS_COUNT]f32 = undefined;
@@ -1708,39 +1994,35 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
     var bus_r: [BUS_COUNT][CHUNK]f32 = undefined;
     var mono_blk: [CHUNK]f32 = undefined;
 
+    const m_gl = if (bus_muted[0]) @as(f32, 0.0) else bus_gl[0] * master_gain;
+    const m_gr = if (bus_muted[0]) @as(f32, 0.0) else bus_gr[0] * master_gain;
+
     var offset: usize = 0;
     while (offset < frames) {
         const blk_n = @min(CHUNK, frames - offset);
+        var bus_active_mask: u8 = 0;
 
-        for (0..BUS_COUNT) |b| {
-            @memset(bus_l[b][0..blk_n], 0.0);
-            @memset(bus_r[b][0..blk_n], 0.0);
-        }
-
-        // 1. Render polyphonic voices into their target bus
+        // 1. Render polyphonic voices into their target bus (lazily clearing touched buses!)
         for (&g_voices) |*v| {
             if (v.active == 0) continue;
             const b_idx: usize = @min(BUS_COUNT - 1, @as(usize, v.bus));
+            const b_bit: u8 = @as(u8, 1) << @intCast(b_idx);
+            if ((bus_active_mask & b_bit) == 0) {
+                @memset(bus_l[b_idx][0..blk_n], 0.0);
+                @memset(bus_r[b_idx][0..blk_n], 0.0);
+                bus_active_mask |= b_bit;
+            }
 
             if (v.mode == 7) {
                 renderSampleVoiceChunk(v, bus_l[b_idx][0..blk_n], bus_r[b_idx][0..blk_n]);
                 continue;
             }
             if (v.mode == 6) {
-                for (0..blk_n) |k| {
-                    if (v.delay_samples > 0) {
-                        v.delay_samples -= 1;
-                        continue;
-                    }
-                    if (v.pos >= v.total_samples) {
-                        v.active = 0;
-                        break;
-                    }
-                    const st = synthPadStereoSample(v);
-                    bus_l[b_idx][k] += st.l * v.gain_l;
-                    bus_r[b_idx][k] += st.r * v.gain_r;
-                    v.pos += 1;
-                }
+                renderPadVoiceChunk(v, bus_l[b_idx][0..blk_n], bus_r[b_idx][0..blk_n]);
+                continue;
+            }
+            if (v.mode == 5) {
+                renderFmVoiceChunk(v, bus_l[b_idx][0..blk_n], bus_r[b_idx][0..blk_n]);
                 continue;
             }
 
@@ -1783,52 +2065,117 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
         // 2. Render Karplus-Strong physical plucked string pool into MUSIC bus
         for (&g_plucks) |*pv| {
             if (pv.active == 0) continue;
-            renderPluckVoiceChunk(
-                pv,
-                bus_l[@intFromEnum(AudioBus.music)][0..blk_n],
-                bus_r[@intFromEnum(AudioBus.music)][0..blk_n],
-            );
+            const mb_idx: usize = @intFromEnum(AudioBus.music);
+            const mb_bit: u8 = @as(u8, 1) << @intCast(mb_idx);
+            if ((bus_active_mask & mb_bit) == 0) {
+                @memset(bus_l[mb_idx][0..blk_n], 0.0);
+                @memset(bus_r[mb_idx][0..blk_n], 0.0);
+                bus_active_mask |= mb_bit;
+            }
+            renderPluckVoiceChunk(pv, bus_l[mb_idx][0..blk_n], bus_r[mb_idx][0..blk_n]);
         }
 
         // 3. Render Lock-Free Streaming PCM Ring into MUSIC or VOICE bus
-        renderStreamChunk(bus_l[stream_bus][0..blk_n], bus_r[stream_bus][0..blk_n]);
-
-        // 4. Mix sub-buses (MUSIC, SFX, VOICE) into MASTER + per-bus peak & RMS metering
-        for (1..BUS_COUNT) |b| {
-            if (bus_muted[b]) continue;
-            const gl = bus_gl[b];
-            const gr = bus_gr[b];
-            for (0..blk_n) |k| {
-                const sl = bus_l[b][k] * gl;
-                const sr = bus_r[b][k] * gr;
-                b_peak_l[b] = @max(b_peak_l[b], @abs(sl));
-                b_peak_r[b] = @max(b_peak_r[b], @abs(sr));
-                b_sum2_l[b] += sl * sl;
-                b_sum2_r[b] += sr * sr;
-                bus_l[0][k] += sl;
-                bus_r[0][k] += sr;
+        if (@atomicLoad(?[*]f32, &g_stream_l_ptr, .acquire) != null) {
+            const sb_bit: u8 = @as(u8, 1) << @intCast(stream_bus);
+            if ((bus_active_mask & sb_bit) == 0) {
+                @memset(bus_l[stream_bus][0..blk_n], 0.0);
+                @memset(bus_r[stream_bus][0..blk_n], 0.0);
+                if (renderStreamChunk(bus_l[stream_bus][0..blk_n], bus_r[stream_bus][0..blk_n])) {
+                    bus_active_mask |= sb_bit;
+                }
+            } else {
+                _ = renderStreamChunk(bus_l[stream_bus][0..blk_n], bus_r[stream_bus][0..blk_n]);
             }
         }
 
-        // Apply MASTER bus gain/pan/mute * global master_gain
-        const m_gl = if (bus_muted[0]) @as(f32, 0.0) else bus_gl[0] * master_gain;
-        const m_gr = if (bus_muted[0]) @as(f32, 0.0) else bus_gr[0] * master_gain;
-        for (0..blk_n) |k| {
-            bus_l[0][k] *= m_gl;
-            bus_r[0][k] *= m_gr;
+        // Ensure MASTER bus is initialized before mixing sub-buses
+        if ((bus_active_mask & 1) == 0) {
+            @memset(bus_l[0][0..blk_n], 0.0);
+            @memset(bus_r[0][0..blk_n], 0.0);
         }
 
-        // 5. Studio FX Stage A: 3-Band RBJ Stereo EQ (zero cost when bypassed)
+        // 4. Mix active sub-buses (MUSIC, SFX, VOICE) into MASTER + 4-wide SIMD peak & RMS metering
+        for (1..BUS_COUNT) |b| {
+            if (bus_muted[b]) continue;
+            if ((bus_active_mask & (@as(u8, 1) << @intCast(b))) == 0) continue;
+            const gl = bus_gl[b];
+            const gr = bus_gr[b];
+            const gl_v: Vec4 = @splat(gl);
+            const gr_v: Vec4 = @splat(gr);
+            var pk_l_v: Vec4 = @splat(b_peak_l[b]);
+            var pk_r_v: Vec4 = @splat(b_peak_r[b]);
+            var s2_l_v: Vec4 = @splat(0.0);
+            var s2_r_v: Vec4 = @splat(0.0);
+            var k: usize = 0;
+            while (k + 4 <= blk_n) : (k += 4) {
+                const sl: Vec4 = bus_l[b][k..][0..4].* * gl_v;
+                const sr: Vec4 = bus_r[b][k..][0..4].* * gr_v;
+                pk_l_v = @max(pk_l_v, @abs(sl));
+                pk_r_v = @max(pk_r_v, @abs(sr));
+                s2_l_v += sl * sl;
+                s2_r_v += sr * sr;
+                bus_l[0][k..][0..4].* = bus_l[0][k..][0..4].* + sl;
+                bus_r[0][k..][0..4].* = bus_r[0][k..][0..4].* + sr;
+            }
+            var pk_l = @reduce(.Max, pk_l_v);
+            var pk_r = @reduce(.Max, pk_r_v);
+            var s2_l = b_sum2_l[b] + @reduce(.Add, s2_l_v);
+            var s2_r = b_sum2_r[b] + @reduce(.Add, s2_r_v);
+            while (k < blk_n) : (k += 1) {
+                const sl = bus_l[b][k] * gl;
+                const sr = bus_r[b][k] * gr;
+                pk_l = @max(pk_l, @abs(sl));
+                pk_r = @max(pk_r, @abs(sr));
+                s2_l += sl * sl;
+                s2_r += sr * sr;
+                bus_l[0][k] += sl;
+                bus_r[0][k] += sr;
+            }
+            b_peak_l[b] = pk_l;
+            b_peak_r[b] = pk_r;
+            b_sum2_l[b] = s2_l;
+            b_sum2_r[b] = s2_r;
+        }
+
+        // Apply MASTER bus gain/pan/mute * global master_gain (4-wide SIMD)
+        {
+            const mgl_v: Vec4 = @splat(m_gl);
+            const mgr_v: Vec4 = @splat(m_gr);
+            var k: usize = 0;
+            while (k + 4 <= blk_n) : (k += 4) {
+                bus_l[0][k..][0..4].* = bus_l[0][k..][0..4].* * mgl_v;
+                bus_r[0][k..][0..4].* = bus_r[0][k..][0..4].* * mgr_v;
+            }
+            while (k < blk_n) : (k += 1) {
+                bus_l[0][k] *= m_gl;
+                bus_r[0][k] *= m_gr;
+            }
+        }
+
+        // 5. Studio FX Stage A: 3-Band RBJ Stereo EQ (Vec2 L+R band-by-band in registers)
         if (g_eq_active) {
-            for (0..blk_n) |k| {
-                var sl = bus_l[0][k];
-                var sr = bus_r[0][k];
-                inline for (0..3) |band| {
-                    sl = runBiquad(g_eq_coeffs[band], &g_eq_state_l[band], sl);
-                    sr = runBiquad(g_eq_coeffs[band], &g_eq_state_r[band], sr);
+            inline for (0..3) |band| {
+                const c = g_eq_coeffs[band];
+                const b0_v: Vec2 = @splat(c.b0);
+                const b1_v: Vec2 = @splat(c.b1);
+                const b2_v: Vec2 = @splat(c.b2);
+                const a1_v: Vec2 = @splat(c.a1);
+                const a2_v: Vec2 = @splat(c.a2);
+                var z1_v: Vec2 = .{ g_eq_state_l[band].z1, g_eq_state_r[band].z1 };
+                var z2_v: Vec2 = .{ g_eq_state_l[band].z2, g_eq_state_r[band].z2 };
+                for (0..blk_n) |k| {
+                    const x_v: Vec2 = .{ bus_l[0][k], bus_r[0][k] };
+                    const y_v = b0_v * x_v + z1_v;
+                    z1_v = b1_v * x_v - a1_v * y_v + z2_v;
+                    z2_v = b2_v * x_v - a2_v * y_v;
+                    bus_l[0][k] = y_v[0];
+                    bus_r[0][k] = y_v[1];
                 }
-                bus_l[0][k] = sl;
-                bus_r[0][k] = sr;
+                g_eq_state_l[band].z1 = flushDenormal(z1_v[0]);
+                g_eq_state_r[band].z1 = flushDenormal(z1_v[1]);
+                g_eq_state_l[band].z2 = flushDenormal(z2_v[0]);
+                g_eq_state_r[band].z2 = flushDenormal(z2_v[1]);
             }
         }
 
@@ -1837,121 +2184,162 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
             g_delay_was_active = true;
             const dry = 1.0 - delay_wet;
             var pos = g_delay_pos;
+            var read_idx = if (pos >= delay_samp) pos - delay_samp else pos + DELAY_MAX_FRAMES - delay_samp;
             if (out_r != null) {
                 for (0..blk_n) |k| {
-                    const read_idx = if (pos >= delay_samp) pos - delay_samp else pos + DELAY_MAX_FRAMES - delay_samp;
-                    const tap_l = flushDenormal(g_delay_l[read_idx]);
-                    const tap_r = flushDenormal(g_delay_r[read_idx]);
-                    const in_l = flushDenormal(bus_l[0][k]);
-                    const in_r = flushDenormal(bus_r[0][k]);
+                    const tap_l = g_delay_l[read_idx];
+                    const tap_r = g_delay_r[read_idx];
+                    const in_l = bus_l[0][k];
+                    const in_r = bus_r[0][k];
 
-                    g_delay_l[pos] = clampFinite(in_r + tap_r * delay_fb, -4.0, 4.0);
-                    g_delay_r[pos] = clampFinite(in_l + tap_l * delay_fb, -4.0, 4.0);
+                    g_delay_l[pos] = fastClamp4(in_r + tap_r * delay_fb);
+                    g_delay_r[pos] = fastClamp4(in_l + tap_l * delay_fb);
 
                     bus_l[0][k] = in_l * dry + tap_l * delay_wet;
                     bus_r[0][k] = in_r * dry + tap_r * delay_wet;
 
                     pos += 1;
                     if (pos >= DELAY_MAX_FRAMES) pos = 0;
+                    read_idx += 1;
+                    if (read_idx >= DELAY_MAX_FRAMES) read_idx = 0;
                 }
             } else {
                 for (0..blk_n) |k| {
-                    const read_idx = if (pos >= delay_samp) pos - delay_samp else pos + DELAY_MAX_FRAMES - delay_samp;
-                    const tap_l = flushDenormal(g_delay_l[read_idx]);
-                    const tap_r = flushDenormal(g_delay_r[read_idx]);
-                    const in_m = flushDenormal(0.5 * (bus_l[0][k] + bus_r[0][k]));
+                    const tap_l = g_delay_l[read_idx];
+                    const tap_r = g_delay_r[read_idx];
+                    const in_m = 0.5 * (bus_l[0][k] + bus_r[0][k]);
 
-                    g_delay_l[pos] = clampFinite(in_m + tap_r * delay_fb, -4.0, 4.0);
-                    g_delay_r[pos] = clampFinite(in_m + tap_l * delay_fb, -4.0, 4.0);
+                    g_delay_l[pos] = fastClamp4(in_m + tap_r * delay_fb);
+                    g_delay_r[pos] = fastClamp4(in_m + tap_l * delay_fb);
 
-                    bus_l[0][k] = in_m * dry + 0.5 * (tap_l + tap_r) * delay_wet;
-                    bus_r[0][k] = bus_l[0][k];
+                    const out_m = in_m * dry + 0.5 * (tap_l + tap_r) * delay_wet;
+                    bus_l[0][k] = out_m;
+                    bus_r[0][k] = out_m;
 
                     pos += 1;
                     if (pos >= DELAY_MAX_FRAMES) pos = 0;
+                    read_idx += 1;
+                    if (read_idx >= DELAY_MAX_FRAMES) read_idx = 0;
                 }
             }
             g_delay_pos = pos;
         }
 
-        // 7. Studio FX Stage C: Freeverb/Schroeder Stereo Reverb (zero cost when wet <= 0.0001)
+        // 7. Studio FX Stage C: Freeverb/Schroeder Stereo Reverb (4-wide SIMD parallel combs!)
         if (rev_wet > 0.0001) {
             g_rev_was_active = true;
             const dry = 1.0 - rev_wet;
+            const damp1_v: Vec4 = @splat(rev_damp1);
+            const damp2_v: Vec4 = @splat(rev_damp2);
+            const fb_v: Vec4 = @splat(rev_fb);
+            const lo4: Vec4 = @splat(-4.0);
+            const hi4: Vec4 = @splat(4.0);
+
+            var store_l: Vec4 = g_rev_comb_store_l;
+            var store_r: Vec4 = g_rev_comb_store_r;
+            var il = [4]usize{ g_rev_comb_idx_l[0], g_rev_comb_idx_l[1], g_rev_comb_idx_l[2], g_rev_comb_idx_l[3] };
+            var ir = [4]usize{ g_rev_comb_idx_r[0], g_rev_comb_idx_r[1], g_rev_comb_idx_r[2], g_rev_comb_idx_r[3] };
+            var ial = [2]usize{ g_rev_ap_idx_l[0], g_rev_ap_idx_l[1] };
+            var iar = [2]usize{ g_rev_ap_idx_r[0], g_rev_ap_idx_r[1] };
+
             for (0..blk_n) |k| {
-                const in_l = flushDenormal(bus_l[0][k]);
-                const in_r = flushDenormal(bus_r[0][k]);
-                const tank_l = (in_l * 0.85 + in_r * 0.15) * 0.25;
-                const tank_r = (in_r * 0.85 + in_l * 0.15) * 0.25;
+                const in_l = bus_l[0][k];
+                const in_r = bus_r[0][k];
+                const tank_l_v: Vec4 = @splat((in_l * 0.85 + in_r * 0.15) * 0.25);
+                const tank_r_v: Vec4 = @splat((in_r * 0.85 + in_l * 0.15) * 0.25);
 
-                var acc_l: f32 = 0.0;
-                var acc_r: f32 = 0.0;
+                const ol_v: Vec4 = .{
+                    g_rev_comb_buf[COMB_L_OFF[0] + il[0]],
+                    g_rev_comb_buf[COMB_L_OFF[1] + il[1]],
+                    g_rev_comb_buf[COMB_L_OFF[2] + il[2]],
+                    g_rev_comb_buf[COMB_L_OFF[3] + il[3]],
+                };
+                store_l = ol_v * damp2_v + store_l * damp1_v;
+                const wr_l = @min(hi4, @max(lo4, tank_l_v + store_l * fb_v));
                 inline for (0..4) |c| {
-                    const il: usize = g_rev_comb_idx_l[c];
-                    const ol = flushDenormal(g_rev_comb_buf[COMB_L_OFF[c] + il]);
-                    g_rev_comb_store_l[c] = flushDenormal(ol * rev_damp2 + g_rev_comb_store_l[c] * rev_damp1);
-                    g_rev_comb_buf[COMB_L_OFF[c] + il] = clampFinite(tank_l + g_rev_comb_store_l[c] * rev_fb, -4.0, 4.0);
-                    g_rev_comb_idx_l[c] = @intCast(if (il + 1 < COMB_L_LEN[c]) il + 1 else 0);
-                    acc_l += ol;
-
-                    const ir: usize = g_rev_comb_idx_r[c];
-                    const or_s = flushDenormal(g_rev_comb_buf[COMB_R_OFF[c] + ir]);
-                    g_rev_comb_store_r[c] = flushDenormal(or_s * rev_damp2 + g_rev_comb_store_r[c] * rev_damp1);
-                    g_rev_comb_buf[COMB_R_OFF[c] + ir] = clampFinite(tank_r + g_rev_comb_store_r[c] * rev_fb, -4.0, 4.0);
-                    g_rev_comb_idx_r[c] = @intCast(if (ir + 1 < COMB_R_LEN[c]) ir + 1 else 0);
-                    acc_r += or_s;
+                    g_rev_comb_buf[COMB_L_OFF[c] + il[c]] = wr_l[c];
+                    il[c] += 1;
+                    if (il[c] >= COMB_L_LEN[c]) il[c] = 0;
                 }
+                var acc_l: f32 = @reduce(.Add, ol_v);
+
+                const or_v: Vec4 = .{
+                    g_rev_comb_buf[COMB_R_OFF[0] + ir[0]],
+                    g_rev_comb_buf[COMB_R_OFF[1] + ir[1]],
+                    g_rev_comb_buf[COMB_R_OFF[2] + ir[2]],
+                    g_rev_comb_buf[COMB_R_OFF[3] + ir[3]],
+                };
+                store_r = or_v * damp2_v + store_r * damp1_v;
+                const wr_r = @min(hi4, @max(lo4, tank_r_v + store_r * fb_v));
+                inline for (0..4) |c| {
+                    g_rev_comb_buf[COMB_R_OFF[c] + ir[c]] = wr_r[c];
+                    ir[c] += 1;
+                    if (ir[c] >= COMB_R_LEN[c]) ir[c] = 0;
+                }
+                var acc_r: f32 = @reduce(.Add, or_v);
 
                 // 2 series Schroeder allpass diffusers per channel
                 inline for (0..2) |a| {
-                    const ial: usize = g_rev_ap_idx_l[a];
-                    const bufl = flushDenormal(g_rev_ap_buf[AP_L_OFF[a] + ial]);
-                    g_rev_ap_buf[AP_L_OFF[a] + ial] = clampFinite(acc_l + bufl * 0.5, -4.0, 4.0);
+                    const bufl = g_rev_ap_buf[AP_L_OFF[a] + ial[a]];
+                    g_rev_ap_buf[AP_L_OFF[a] + ial[a]] = fastClamp4(acc_l + bufl * 0.5);
                     acc_l = bufl - acc_l;
-                    g_rev_ap_idx_l[a] = @intCast(if (ial + 1 < ALLPASS_L_LEN[a]) ial + 1 else 0);
+                    ial[a] += 1;
+                    if (ial[a] >= ALLPASS_L_LEN[a]) ial[a] = 0;
 
-                    const iar: usize = g_rev_ap_idx_r[a];
-                    const bufr = flushDenormal(g_rev_ap_buf[AP_R_OFF[a] + iar]);
-                    g_rev_ap_buf[AP_R_OFF[a] + iar] = clampFinite(acc_r + bufr * 0.5, -4.0, 4.0);
+                    const bufr = g_rev_ap_buf[AP_R_OFF[a] + iar[a]];
+                    g_rev_ap_buf[AP_R_OFF[a] + iar[a]] = fastClamp4(acc_r + bufr * 0.5);
                     acc_r = bufr - acc_r;
-                    g_rev_ap_idx_r[a] = @intCast(if (iar + 1 < ALLPASS_R_LEN[a]) iar + 1 else 0);
+                    iar[a] += 1;
+                    if (iar[a] >= ALLPASS_R_LEN[a]) iar[a] = 0;
                 }
 
                 bus_l[0][k] = in_l * dry + acc_l * rev_wet;
                 bus_r[0][k] = in_r * dry + acc_r * rev_wet;
             }
+            inline for (0..4) |c| {
+                g_rev_comb_store_l[c] = flushDenormal(store_l[c]);
+                g_rev_comb_store_r[c] = flushDenormal(store_r[c]);
+                g_rev_comb_idx_l[c] = @intCast(il[c]);
+                g_rev_comb_idx_r[c] = @intCast(ir[c]);
+            }
+            inline for (0..2) |a| {
+                g_rev_ap_idx_l[a] = @intCast(ial[a]);
+                g_rev_ap_idx_r[a] = @intCast(iar[a]);
+            }
         }
 
-        // 8. Studio FX Stage D: Soft-Knee Dynamics Compressor / Limiter (zero cost when bypassed)
+        // 8. Studio FX Stage D: Soft-Knee Dynamics Compressor / Limiter (fast log2/exp2 + below-knee bypass)
         if (comp_enabled) {
-            const knee_w: f32 = 6.0;
-            const half_w: f32 = 3.0;
+            const log2_to_db: f32 = 20.0 / math.log2(10.0);
+            const db_to_log2: f32 = math.log2(10.0) / 20.0;
+            const inv_2knee: f32 = 1.0 / (2.0 * comp_knee_w);
             var env = g_comp_env;
             for (0..blk_n) |k| {
-                const sl = flushDenormal(bus_l[0][k]);
-                const sr = flushDenormal(bus_r[0][k]);
+                const sl = bus_l[0][k];
+                const sr = bus_r[0][k];
                 const det = @max(@abs(sl), @abs(sr));
                 const coeff = if (det > env) comp_atk_c else comp_rel_c;
-                env = flushDenormal(det + coeff * (env - det));
+                env = det + coeff * (env - det);
 
-                const env_db: f32 = if (env > 1.0e-6) 20.0 * @log10(env) else -120.0;
-                const over = env_db - comp_thresh;
-                var gr_db: f32 = 0.0;
-                if (2.0 * over < -knee_w) {
-                    gr_db = 0.0;
-                } else if (2.0 * @abs(over) <= knee_w) {
-                    const t = over + half_w;
-                    gr_db = comp_slope * (t * t) / (2.0 * knee_w);
-                } else {
-                    gr_db = comp_slope * over;
+                var gain_lin: f32 = comp_makeup_lin;
+                if (env > comp_thresh_lin_below and env > 1.0e-6) {
+                    const env_db = log2_to_db * fastLog2Pos(env);
+                    const over = env_db - comp_thresh;
+                    var gr_db: f32 = 0.0;
+                    if (2.0 * @abs(over) <= comp_knee_w) {
+                        const t = over + comp_half_w;
+                        gr_db = comp_slope * (t * t) * inv_2knee;
+                    } else if (over > 0.0) {
+                        gr_db = comp_slope * over;
+                    }
+                    gain_lin = fastExp2((gr_db + comp_makeup) * db_to_log2);
                 }
-
-                const gain_lin = math.pow(f32, 10.0, (gr_db + comp_makeup) / 20.0);
-                // Zero-overshoot safety before fastTanh4 soft ceiling
-                bus_l[0][k] = clampFinite(sl * gain_lin, -2.5, 2.5);
-                bus_r[0][k] = clampFinite(sr * gain_lin, -2.5, 2.5);
+                const cl = sl * gain_lin;
+                const cr = sr * gain_lin;
+                bus_l[0][k] = if (cl == cl) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cl)) else 0.0;
+                bus_r[0][k] = if (cr == cr) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cr)) else 0.0;
             }
-            g_comp_env = env;
+            g_comp_env = flushDenormal(env);
         }
 
         // 9. SIMD-assisted output soft-clipping, denormal flush, and Master metering

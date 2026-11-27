@@ -541,6 +541,77 @@ pub fn WorkStealingDeque(comptime T: type, comptime cap_pow2: usize) type {
     };
 }
 
+fn radixScatterPairsNoalias(
+    comptime CountT: type,
+    comptime shift: u5,
+    comptime mask: u32,
+    noalias src_k: [*]const u32,
+    noalias dst_k: [*]u32,
+    noalias src_p: [*]const u32,
+    noalias dst_p: [*]u32,
+    noalias offsets: [*]CountT,
+    n: usize,
+) void {
+    var i: usize = 0;
+    while (i + 2 <= n) : (i += 2) {
+        const k0 = src_k[i];
+        const k1 = src_k[i + 1];
+        const p0 = src_p[i];
+        const p1 = src_p[i + 1];
+        const b0: usize = @intCast((k0 >> shift) & mask);
+        const pos0: usize = offsets[b0];
+        offsets[b0] = @intCast(pos0 + 1);
+        dst_k[pos0] = k0;
+        dst_p[pos0] = p0;
+
+        const b1: usize = @intCast((k1 >> shift) & mask);
+        const pos1: usize = offsets[b1];
+        offsets[b1] = @intCast(pos1 + 1);
+        dst_k[pos1] = k1;
+        dst_p[pos1] = p1;
+    }
+    if (i < n) {
+        const k = src_k[i];
+        const b: usize = @intCast((k >> shift) & mask);
+        const pos: usize = offsets[b];
+        offsets[b] = @intCast(pos + 1);
+        dst_k[pos] = k;
+        dst_p[pos] = src_p[i];
+    }
+}
+
+fn radixScatterKeysNoalias(
+    comptime CountT: type,
+    comptime shift: u5,
+    comptime mask: u32,
+    noalias src_k: [*]const u32,
+    noalias dst_k: [*]u32,
+    noalias offsets: [*]CountT,
+    n: usize,
+) void {
+    var i: usize = 0;
+    while (i + 2 <= n) : (i += 2) {
+        const k0 = src_k[i];
+        const k1 = src_k[i + 1];
+        const b0: usize = @intCast((k0 >> shift) & mask);
+        const pos0: usize = offsets[b0];
+        offsets[b0] = @intCast(pos0 + 1);
+        dst_k[pos0] = k0;
+
+        const b1: usize = @intCast((k1 >> shift) & mask);
+        const pos1: usize = offsets[b1];
+        offsets[b1] = @intCast(pos1 + 1);
+        dst_k[pos1] = k1;
+    }
+    if (i < n) {
+        const k = src_k[i];
+        const b: usize = @intCast((k >> shift) & mask);
+        const pos: usize = offsets[b];
+        offsets[b] = @intCast(pos + 1);
+        dst_k[pos] = k;
+    }
+}
+
 fn radixSortImpl(
     comptime CountT: type,
     keys: []u32,
@@ -552,14 +623,43 @@ fn radixSortImpl(
     const has_payloads = payloads_opt != null and scratch_payloads_opt != null and
         payloads_opt.?.len >= n and scratch_payloads_opt.?.len >= n;
 
-    // 1. Single linear pass computes all 4 byte histograms simultaneously
-    var hist: [4][256]CountT = @splat(@splat(0));
-    for (keys[0..n]) |k| {
-        hist[0][k & 0xFF] += 1;
-        hist[1][(k >> 8) & 0xFF] += 1;
-        hist[2][(k >> 16) & 0xFF] += 1;
-        hist[3][(k >> 24) & 0xFF] += 1;
+    // 1. Single 4x-unrolled linear pass computes all 4 byte histograms simultaneously (4 KB L1D)
+    var hist0: [256]CountT = @splat(0);
+    var hist1: [256]CountT = @splat(0);
+    var hist2: [256]CountT = @splat(0);
+    var hist3: [256]CountT = @splat(0);
+    const kp: [*]const u32 = keys.ptr;
+    var hi: usize = 0;
+    while (hi + 4 <= n) : (hi += 4) {
+        const k0 = kp[hi];
+        const k1 = kp[hi + 1];
+        const k2 = kp[hi + 2];
+        const k3 = kp[hi + 3];
+        hist0[k0 & 0xFF] += 1;
+        hist1[(k0 >> 8) & 0xFF] += 1;
+        hist2[(k0 >> 16) & 0xFF] += 1;
+        hist3[k0 >> 24] += 1;
+        hist0[k1 & 0xFF] += 1;
+        hist1[(k1 >> 8) & 0xFF] += 1;
+        hist2[(k1 >> 16) & 0xFF] += 1;
+        hist3[k1 >> 24] += 1;
+        hist0[k2 & 0xFF] += 1;
+        hist1[(k2 >> 8) & 0xFF] += 1;
+        hist2[(k2 >> 16) & 0xFF] += 1;
+        hist3[k2 >> 24] += 1;
+        hist0[k3 & 0xFF] += 1;
+        hist1[(k3 >> 8) & 0xFF] += 1;
+        hist2[(k3 >> 16) & 0xFF] += 1;
+        hist3[k3 >> 24] += 1;
     }
+    while (hi < n) : (hi += 1) {
+        const k = kp[hi];
+        hist0[k & 0xFF] += 1;
+        hist1[(k >> 8) & 0xFF] += 1;
+        hist2[(k >> 16) & 0xFF] += 1;
+        hist3[k >> 24] += 1;
+    }
+    const hists = [4]*[256]CountT{ &hist0, &hist1, &hist2, &hist3 };
 
     const first_key = keys[0];
     var src_k: [*]u32 = keys.ptr;
@@ -568,36 +668,23 @@ fn radixSortImpl(
     var dst_p: [*]u32 = if (has_payloads) scratch_payloads_opt.?.ptr else undefined;
     var in_scratch: bool = false;
 
-    // 2. Up to 4 LSD radix passes (skipping any constant byte in O(1))
+    // 2. Up to 4 LSD radix passes with noalias scatter kernels (skipping any constant byte in O(1))
     inline for (0..4) |pass| {
         const shift: u5 = @intCast(pass * 8);
+        const h = hists[pass];
         const first_byte: usize = @intCast((first_key >> shift) & 0xFF);
-        if (@as(usize, hist[pass][first_byte]) != n) {
-            // Convert bucket counts to exclusive prefix offsets in-place
+        if (@as(usize, h[first_byte]) != n) {
             var sum: CountT = 0;
-            for (&hist[pass]) |*bucket| {
+            for (h) |*bucket| {
                 const c = bucket.*;
                 bucket.* = sum;
                 sum += c;
             }
 
             if (has_payloads) {
-                for (0..n) |i| {
-                    const k = src_k[i];
-                    const b: usize = @intCast((k >> shift) & 0xFF);
-                    const pos: usize = hist[pass][b];
-                    hist[pass][b] = @intCast(pos + 1);
-                    dst_k[pos] = k;
-                    dst_p[pos] = src_p[i];
-                }
+                radixScatterPairsNoalias(CountT, shift, 0xFF, src_k, dst_k, src_p, dst_p, h, n);
             } else {
-                for (0..n) |i| {
-                    const k = src_k[i];
-                    const b: usize = @intCast((k >> shift) & 0xFF);
-                    const pos: usize = hist[pass][b];
-                    hist[pass][b] = @intCast(pos + 1);
-                    dst_k[pos] = k;
-                }
+                radixScatterKeysNoalias(CountT, shift, 0xFF, src_k, dst_k, h, n);
             }
 
             const tmp_k = src_k;
