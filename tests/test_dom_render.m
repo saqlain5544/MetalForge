@@ -418,7 +418,7 @@ int main(void) {
              "  <mf-perf-hud id='hud' style='width: 240px; height: 44px;' />\n"
              "  <mf-safety-badge id='sb' style='width: 256px; height: 26px;' />\n"
              "  <span id='sig-lbl'>Init</span>\n"
-             "  <mf-modal id='mod' open style='left: 40px; top: 40px; width: 220px; height: 90px;'>Modal</mf-modal>\n"
+             "  <mf-modal id='mod' open style='left: 440px; bottom: 20px; width: 220px; height: 56px; min-height: 48px;'>Modal</mf-modal>\n"
              "  <mf-drawer id='drw' style='right: 0px; top: 0px; width: 220px; height: 180px;'>Drawer</mf-drawer>\n"
              "  <mf-toast id='tst' open style='left: 40px; bottom: 20px;'>Toast</mf-toast>\n"
              "  <mf-palette id='pal' style='left: 300px; top: 60px; width: 280px; height: 120px;'>Palette</mf-palette>\n"
@@ -488,9 +488,23 @@ int main(void) {
         CHECK(edA11y >= 0 && a11yTree.nodes[edA11y].role == MF_A11Y_TEXT_FIELD);
         CHECK(modA11y >= 0 && a11yTree.nodes[modA11y].role == MF_A11Y_DIALOG);
 
+        /* Verify overlay close -> re-open -> close lifecycle restores visibility & opacity cleanly */
+        mf_dom_remove_attr(host.dom, modId, "open");
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.62];
+        MfCssLayoutResult modClosedLr = mf_dom_get_layout(host.dom, modId);
+        CHECK(modClosedLr.visible == false);
+        CHECK(modClosedLr.resolved_opacity <= 0.01f);
+
+        mf_dom_set_attr(host.dom, modId, "open", "true");
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.64];
+        MfCssLayoutResult modReopenLr = mf_dom_get_layout(host.dom, modId);
+        CHECK(modReopenLr.visible == true);
+        CHECK(modReopenLr.resolved_opacity >= 0.99f);
+
         /* Close modal before pointer interaction tests so hit-tests target underlying tools */
         mf_dom_remove_attr(host.dom, modId, "open");
         [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.65];
+        CHECK(mf_dom_get_layout(host.dom, modId).visible == false);
 
         /* 1. Color wheel drag updates hue (`value_f32` + `hue` attr) */
         MfRect cwR = mf_dom_get_layout(host.dom, cwId).content_box;

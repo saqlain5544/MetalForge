@@ -1182,10 +1182,10 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
                    tag == MF_TAG_MF_TOAST || tag == MF_TAG_MF_PALETTE) {
             BOOL isOpen = mf_dom_attr_is_open(_dom, cur);
             const MfCssStyle *inl = mf_dom_get_inline_style(_dom, cur);
-            BOOL currentlyNone = (inl != NULL && inl->display == MF_CSS_DISPLAY_NONE);
-            if (!isOpen && !currentlyNone) {
+            BOOL currentlyHidden = (inl != NULL && inl->visibility == MF_CSS_VIS_HIDDEN);
+            if (!isOpen && !currentlyHidden) {
                 mf_dom_set_visibility(_dom, cur, false, 0.0f);
-            } else if (isOpen && currentlyNone) {
+            } else if (isOpen && currentlyHidden) {
                 mf_dom_set_visibility(_dom, cur, true, 1.0f);
             }
         }
