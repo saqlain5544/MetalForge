@@ -5,7 +5,7 @@ MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per
 ```mermaid
 flowchart TD
     App["macOS App / MetalForge Studio (ObjC / C / Zig · pkg-config)"] --> UI["mf_ui.m (Any-Style OKLCH UI Kit, drawingCanvas:, SVG, Charts/FFT/NodeGraph, CodeEditor, Fast-Tap & Phase Scroll)"]
-    App --> DomHost["mf_dom_metal.m (MFDomHost: Standalone or Embedded Sub-Rect HTML+CSS Web UI Host)"]
+    App --> DomHost["mf_dom_metal.m (MFDomHost: Standalone/Embedded HTML+CSS Host + 18 Native mf-* GPU Tools)"]
     DomHost --> CssMetal["mf_css_metal.m (MFCssRenderer: Squircles, Gaussian erf() Shadows, Oklab Gradients, 3D Transforms, CoreText Wrap)"]
     DomHost --> ZigCore["Zig 0.17 Core (src/root.zig · ABI 60000)"]
     CssMetal --> Metal["mf_metal.m (MTKView, 64-Sample Pointer Ring, 9 Pipelines incl. CSS Box/Image/Blur, Image Cache, Dual-Kawase)"]
@@ -13,9 +13,11 @@ flowchart TD
     UI --> Platform["mf_platform.m (VoiceOver, Clipboard, Haptics, Cursors, Dialogs)"]
     UI --> ZigCore
 
-    ZigCore --> DOM["dom.zig (Compact 584 KB Tiered-Slab DOM, 152 B DomNode, Lazy Animator, W3C Events, Sub-Rect Layout)"]
+    ZigCore --> DOM["dom.zig (589 KB Tiered-Slab DOM, 152 B DomNode, 18 mf-* Tags, 32-Slot Attachments, 64-Slot Signal Bindings, Layout/Anim/OKLCH/A11y)"]
+    ZigCore --> DOMTools["dom_tools.zig + mf_dom_tools.h (Unified 287 mf_dom_* Facade: 9 Budget-Tracked Tool Factories, BVH/XPBD/Audio/Canvas/SVG/Charts/Editor)"]
     ZigCore --> CSS["css.zig + css_types/grid/text/anim/parser.zig (77 KB Bytecode Sheet, 232 KB Pooled Animator, 347 KB COW CssTree, Grid L2, 3D SLERP)"]
     DOM --> CSS
+    DOMTools -. "Zero-Duplication C-ABI Bridge (23 Comptime Parity Locks)" .-> DOM
     ZigCore --> OKLCH["oklch.zig (Bjorn Ottosson OKLCH, Halley Gamut Clip, APCA-W3/WCAG 2.1, 11-Step Ramps, Seed Palettes)"]
     ZigCore --> Geom["geom_physics.zig (Shewchuk orient2d, Convex Hull, Iterative RDP, Flat 2D BVH, One-Euro Filter, XPBD Solver)"]
     ZigCore --> SIMD["simd.zig (ARM64 NEON Color, Cull, Signal, 16B ASCII, SoA Cull & Spring Refs)"]
@@ -180,8 +182,8 @@ Every subsystem enforces strict crash-free and production-packaging guarantees:
    - `mf_safety_set_fault_callback(MfFaultCallback cb, void *user_data)` uses a **seqlock** to pair `(callback, user_data)` atomically without torn reads across threads (`NULL` unregisters).
 5. **Production Packaging & Apple Silicon CI**:
    - `make lib` merges `zig-out/lib/libmetalforge_zig.a` (including `arm64_asm.o`) and all compiled Objective-C/Metal objects (`mf_shaders_inc.o`, `mf_audio_mac.o`, `mf_platform.o`, `mf_metal.o`, `mf_css_metal.o`, `mf_dom_metal.o`, `mf_ui.o`) via `libtool -static` into `build/libmetalforge.a`.
-   - `make install` installs `libmetalforge.a`, all 28 headers (`include/*.h`), and a prefix-expanded `metalforge.pc` (`pkg-config`).
-   - `.github/workflows/ci.yml` continuously validates `Debug`, `ReleaseSafe`, and `ReleaseFast` Zig unit tests, all 17 `-Wall -Wextra -Werror` C/ObjC suites, ReleaseFast microbenchmarks `[1]`–`[22]`, headless Showcase & 15 Studio Retina GPU snapshots, and an end-to-end `make install` + `pkg-config` consumer compile/run smoke test on `macos-15` Apple Silicon.
+   - `make install` installs `libmetalforge.a`, all 29 headers (`include/*.h`, including `mf_dom_tools.h`), and a prefix-expanded `metalforge.pc` (`pkg-config`).
+   - `.github/workflows/ci.yml` continuously validates `Debug`, `ReleaseSafe`, and `ReleaseFast` Zig unit tests, all 18 `-Wall -Wextra -Werror` C/ObjC suites (including `test_dom_tools`), ReleaseFast microbenchmarks `[1]`–`[22]`, headless Showcase & 16 Studio Retina GPU snapshots, and an end-to-end `make install` + `pkg-config` consumer compile/run smoke test on `macos-15` Apple Silicon.
 
 ---
 
@@ -325,10 +327,17 @@ flowchart LR
 
 ---
 
-## 12. Compact Tiered-Slab Zero-GC DOM & Embedded `MFDomHost` (`src/dom.zig`, `src/mf_dom_metal.m`)
+## 12. Compact Tiered-Slab Zero-GC DOM, Unified DOM Facade & Native `<mf-*>` Host (`src/dom.zig`, `src/dom_tools.zig`, `src/mf_dom_metal.m`)
 
-- **Compact Tiered-Slab `MfDom` (`15.44 MB → 584,112 B`, `-96.4%` / `27.7×` smaller)**:
-  - Stores up to `MF_DOM_MAX_NODES` (`512`) nodes using a compact **152 B `DomNode`** (`5,520 B → 152 B`, **`36.3×` smaller**) backed by reusable tiered **64 B / 512 B NUL-terminated slabs** for text, IDs, placeholders, linked attributes, and inline styles, plus a **lazy `animator: ?*CssAnimator`** allocated only when transitions or `@keyframes` are present (a 201-node live DOM uses just `592,304 B / 0.56 MB` with `unique_styles = 4`).
-  - `updateAndLayoutInRect()` snapshots `prev_boxes` before `css_tree.reset()` for animated transforms, checks env (`scroll_x/y`, `font_size`, viewport, dark mode) and dirty flags to short-circuit clean frames in **~3–5 ns**, and filters `:hover` rules/listeners before waking the renderer.
-- **Pure Zig/C W3C Event Runtime & Cycle/Re-Entrancy Guards**: Ancestor-cycle guards in `appendChild`/`insertBefore`, re-entrancy guards across JS-free C callbacks (`MF_EVT_CLICK`, `INPUT`, `CHANGE`, `FOCUS`, `BLUR`, `KEYDOWN`, `SCROLL`), scroll chaining, macOS PUA function-key filtering, compound + comma-separated `querySelectorAll`, and `<!DOCTYPE>` + HTML entity decoding.
-- **Standalone or Embedded `MFDomHost` (`src/mf_dom_metal.m`)**: Bridges `MfDom` to `MFCssRenderer` and `MFMetalContext` with owned-image cleanup (`unregisterImageForName:` / `dealloc`), `purgeCaches`, phase/momentum-aware trackpad scroll latching (`handleScrollDeltaX:deltaY:precise:phase:momentumPhase:at:`), UTF-8-safe `Cmd+C/X/V` clipboard paste clamping, 4-corner projected `mf_dom_box_screen_aabb` ancestor overflow clipping for interactive widgets, hardware scissor clipping, and live Dark/Light `@media` syncing (demonstrated live across 3 views in MetalForge Studio Tab 9, `examples/companion/studio_webui.h`).
+- **Compact Tiered-Slab `MfDom` (`15.44 MB → 589,488 B / 575.7 KiB`, `-96.3%` / `26.8×` smaller)**:
+  - Stores up to `MF_DOM_MAX_NODES` (`512`) nodes using a compile-time-locked **152 B `DomNode`** (`5,520 B → 152 B`, **`36.3×` smaller**, `<= 160 B` comptime guard) backed by reusable tiered **64 B / 512 B NUL-terminated slabs** for text, IDs, placeholders, linked attributes, and inline styles, plus a **lazy `animator: ?*CssAnimator`** allocated only when transitions or `@keyframes` are present (`base sizeof(Dom) <= 620 KB` comptime guard).
+  - **18 Native `<mf-*>` Custom Elements (`MF_TAG_MF_SVG` `43`..`MF_TAG_MF_PALETTE` `60`)**: First-class HTML/CSS citizens with dedicated UA default styles, focusability rules, VoiceOver roles, and HTML void-tag handling (`<mf-svg>`, `<mf-chart>`, `<mf-spectrum>`, `<mf-oscilloscope>`, `<mf-color-wheel>`).
+  - **Zero-Bloat 32-Slot Node Attachment Registry (`MF_DOM_MAX_ATTACHMENTS = 32`)**: Keeps `DomNode` strictly at `152 B` by storing heavy tool pointers (`MfCanvas`, `MfNodeGraph`, `MfTextBuffer`, `MfSvgDoc`, `MfXpbdWorld`, `MfParticlePool`, `MfRipplePool`, `MfSignalStore`, `MfBvh2D`) in a compact side table on `MfDom` tagged by `MfDomToolKind` with re-entrancy-safe `MfDomNodeDataDtorFn` cleanup on overwrite, detach (`NULL`), recursive `remove_node`, `clear`, and `destroy`.
+  - **64-Slot Dirty-Only Reactive Signal Bindings (`MF_DOM_MAX_SIGNAL_BINDINGS = 64`)**: `mf_dom_bind_signal_{text,value,checked}` + `mf_dom_sync_signals` track per-signal versions and mark the DOM dirty **only** when a bound value changes, preserving ~4 ns clean-frame short-circuiting.
+  - **Programmatic Builders, OKLCH Themes & VoiceOver A11y**: Exports 27 unified core DOM APIs covering layout builders (`mf_dom_set_{grid_layout,stack_layout,grid_item,position,size,spacing,visibility}`), animations (`mf_dom_{set_transition,spring_transition,register_keyframes,play_animation,stop_animation,set_transform,set_reduced_motion}`), `:root` vars & themes (`mf_dom_{set_var,apply_theme_spec,apply_theme_preset,apply_oklch_seed}` injecting `--mf-*` + `--mf-tone-50..950`), and `mf_dom_sync_a11y`.
+- **Unified DOM Subsystems Facade (`src/dom_tools.zig`, `include/mf_dom_tools.h`)**:
+  - Exposes **287 unique `mf_dom_*` APIs** (76 Zig C-ABI exports + 211 zero-overhead C `static inline` facades, **394** combined `mf_dom_*` APIs with `mf_dom.h` and **0** symbol collisions).
+  - **Zero-Duplication C-ABI Bridge**: In library builds, `dom_tools.zig` invokes sibling C-ABI symbols without re-emitting duplicate exports (`177` combined Zig `mf_dom_*` exports in `libmetalforge_zig.a`, `0` duplicates), while `zig test` locks all 23 mirrored `extern struct` layouts via compile-time `@sizeOf` / `@offsetOf` assertions.
+  - All 9 heap-managed factories (`bvh`, `xpbd`, `particles`, `ripples`, `canvas`, `graph`, `editor`, `svg_doc`, `signal_store`) track allocations symmetrically in `mf_mem_budget` (rolling back on budget exhaustion) and expose ISO-C UB-free `mf_dom_*_dtor` destructors. AppKit (`mf_dom_platform_*`) and CoreAudio (`mf_dom_audio_{init,shutdown}`) wrappers remain `static inline` for zero-link pure-C binaries.
+- **Pure Zig/C W3C Event Runtime & Cycle/Re-Entrancy Guards**: Ancestor-cycle guards in `appendChild`/`insertBefore`, re-entrancy guards across JS-free C callbacks (`MF_EVT_CLICK`, `INPUT`, `CHANGE`, `FOCUS`, `BLUR`, `KEY_DOWN`, `SCROLL`), scroll chaining, macOS PUA function-key filtering, compound + comma-separated `querySelectorAll`, and `<!DOCTYPE>` + HTML entity decoding.
+- **Standalone or Embedded `MFDomHost` (`include/mf_dom_metal.h`, `src/mf_dom_metal.m`)**: Bridges `MfDom`, `mf_dom_tools.h`, `MFCssRenderer`, and `MFMetalContext` — rendering all 18 `<mf-*>` native GPU/DSP/tool elements (with lazy DOM-owned auto-creation OR non-owning `attach*` borrows), charts (`setChart*`), O(1) `MFDomVirtualListRowBlock` rows, particles/ripples, toasts, Force Touch pressure (`handleMouseDownAt:pressure:` / `handleMouseDraggedAt:pressure:`), owned-image cleanup (`unregisterImageForName:` / `dealloc`), `purgeCaches`, phase/momentum-aware trackpad scroll latching, UTF-8-safe clipboard paste clamping, 4-corner projected `mf_dom_box_screen_aabb` ancestor overflow clipping, hardware scissor clipping, and live Dark/Light `@media` syncing (demonstrated across 4 views in MetalForge Studio Tab 9, `examples/companion/studio_webui.h`, incl. View 4 `"4. Native <mf-*> Tools"` and snapshot `16_v6_webui_tools_dark.png`).

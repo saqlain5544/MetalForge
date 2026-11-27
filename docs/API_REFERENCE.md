@@ -1,6 +1,6 @@
 # MetalForge v6.0.0 API Reference
 
-Include the umbrella header `#include <metalforge.h>` (or `#import <metalforge.h>` in Objective-C to also include `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h`), or import the native Zig module `const mf = @import("metalforge");`. Every public symbol below has 100% parity with `include/*.h` and `src/*.zig`.
+Include the umbrella header `#include <metalforge.h>` (which includes all 24 C headers — including the Unified DOM API in `mf_dom.h` + `mf_dom_tools.h` — or `#import <metalforge.h>` in Objective-C to also include `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h`), or import the native Zig module `const mf = @import("metalforge");`. Every public symbol below has 100% parity with `include/*.h` and `src/*.zig`. For practical tutorials and cookbooks built purely with `mf_dom_*`, `<mf-*>`, and `MFDomHost`, see [DOM API Developer Guide](DOM_API_GUIDE.md).
 
 ---
 
@@ -435,23 +435,69 @@ Zero-GC, strictly bounded CSS engine covering Colors (OKLCH/Oklab/RGBA/Hex), Typ
 
 ## 17. Zero-GC HTML/CSS DOM & W3C Event Runtime (`include/mf_dom.h` / `src/dom.zig`, `src/css_parser.zig`)
 
-Declarative HTML5-style DOM tree backed by a compact pooled SoA Zig arena (`MF_DOM_MAX_NODES = 512`; `584,112` B base `Dom`, 152 B `DomNode`, lazy `CssAnimator`, tiered 64 B / 512 B NUL-terminated text/ID/placeholder/attr/inline-style slabs) with pure Zig/C event callbacks, built-in UA stylesheet, automatic container reflow on text/inline-block overflow, and interactive controls. Compile-time `MF_CSS_STATIC_ASSERT(sizeof(MfDomEvent) == 44)` locks event ABI parity.
+Declarative HTML5-style DOM tree backed by a compact pooled SoA Zig arena (`MF_DOM_MAX_NODES = 512`, `MF_DOM_MAX_ATTACHMENTS = 32`, `MF_DOM_MAX_SIGNAL_BINDINGS = 64`; `589,488` B / `575.7 KiB` base `Dom`, `152` B `DomNode`, lazy `CssAnimator`, tiered 64 B / 512 B NUL-terminated slabs) exposing **107 `mf_dom_*` functions** and **61 element tags** (43 standard HTML tags `0..42` + 18 `<mf-*>` native tool & overlay tags `43..60`). Compile-time `MF_CSS_STATIC_ASSERT(sizeof(MfDomEvent) == 44)` locks event ABI parity.
 
-### Tags, Events & Keys
-- `MfDomTag`: `MF_TAG_DOCUMENT`, `DIV`, `SECTION`, `HEADER`, `FOOTER`, `NAV`, `MAIN`, `ASIDE`, `ARTICLE`, `H1`..`H6`, `P`, `SPAN`, `STRONG`, `EM`, `CODE`, `PRE`, `BLOCKQUOTE`, `LABEL`, `SMALL`, `BADGE`, `HR`, `IMG`, `BUTTON`, `INPUT`, `TEXTAREA`, `CHECKBOX`, `SWITCH`, `SLIDER`, `PROGRESS`, `SCROLL`, `TEXT`.
-- `MfDomEventType`: `MF_EVT_CLICK`, `MOUSE_DOWN`, `MOUSE_UP`, `MOUSE_ENTER`, `MOUSE_LEAVE`, `INPUT`, `CHANGE`, `FOCUS`, `BLUR`, `KEYDOWN`, `SCROLL`, `SUBMIT`.
-- `MfDomKey`: `MF_DOM_KEY_BACKSPACE`, `DELETE`, `ENTER`, `TAB`, `ESCAPE`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME`, `END`, `SPACE`.
+### Constants, Tags, Events & Keys
+- **Constants**: `MF_DOM_INVALID` (`0xFFFFFFFFu`), `MF_DOM_MAX_NODES` (`512`), `MF_DOM_MAX_ATTACHMENTS` (`32`), `MF_DOM_MAX_SIGNAL_BINDINGS` (`64`).
+- **`MfDomTag` (`0..42` HTML Elements)**:
+  - Structure & Layout (`0..9`): `MF_TAG_DIV`, `SECTION`, `HEADER`, `FOOTER`, `MAIN`, `NAV`, `ASIDE`, `ARTICLE`, `SPAN`, `SCROLL`.
+  - Typography (`10..24`): `MF_TAG_H1`..`H6`, `P`, `LABEL`, `STRONG`, `EM`, `CODE`, `PRE`, `BLOCKQUOTE`, `SMALL`, `HR`.
+  - Interactive Controls (`25..33`): `MF_TAG_BUTTON`, `A`, `INPUT`, `TEXTAREA`, `CHECKBOX`, `SWITCH`, `SLIDER`, `PROGRESS`, `BADGE`.
+  - Lists, Tables & Media (`34..42`): `MF_TAG_UL`, `OL`, `LI`, `TABLE`, `TR`, `TH`, `TD`, `IMG`, `CANVAS`.
+- **`MfDomTag` (`43..60` MetalForge `<mf-*>` Native Tool & Overlay Elements — 18 Tags)**:
+  - `MF_TAG_MF_SVG` (`43`, `<mf-svg>`), `MF_TAG_MF_CANVAS` (`44`, `<mf-canvas>`), `MF_TAG_MF_CHART` (`45`, `<mf-chart>`), `MF_TAG_MF_SPECTRUM` (`46`, `<mf-spectrum>`), `MF_TAG_MF_OSCILLOSCOPE` (`47`, `<mf-oscilloscope>`), `MF_TAG_MF_NODE_GRAPH` (`48`, `<mf-node-graph>`), `MF_TAG_MF_CODE_EDITOR` (`49`, `<mf-code-editor>`), `MF_TAG_MF_COLOR_WHEEL` (`50`, `<mf-color-wheel>`), `MF_TAG_MF_XPBD` (`51`, `<mf-xpbd>`), `MF_TAG_MF_PARTICLES` (`52`, `<mf-particles>`), `MF_TAG_MF_SPLIT_PANE` (`53`, `<mf-split-pane>`), `MF_TAG_MF_VIRTUAL_LIST` (`54`, `<mf-virtual-list>`), `MF_TAG_MF_PERF_HUD` (`55`, `<mf-perf-hud>`), `MF_TAG_MF_SAFETY_BADGE` (`56`, `<mf-safety-badge>`), `MF_TAG_MF_MODAL` (`57`, `<mf-modal>`), `MF_TAG_MF_DRAWER` (`58`, `<mf-drawer>`), `MF_TAG_MF_TOAST` (`59`, `<mf-toast>`), `MF_TAG_MF_PALETTE` (`60`, `<mf-palette>`).
+- **`MfDomEventKind` (`0..11`)**: `MF_EVT_CLICK`, `MF_EVT_MOUSE_DOWN`, `MF_EVT_MOUSE_UP`, `MF_EVT_MOUSE_ENTER`, `MF_EVT_MOUSE_LEAVE`, `MF_EVT_HOVER`, `MF_EVT_FOCUS`, `MF_EVT_BLUR`, `MF_EVT_INPUT`, `MF_EVT_CHANGE`, `MF_EVT_KEY_DOWN`, `MF_EVT_SCROLL`.
+- **`MfDomKeyCode`**: `MF_DOM_KEY_NONE` (`0`), `MF_DOM_KEY_BACKSPACE` (`8`), `MF_DOM_KEY_TAB` (`9`), `MF_DOM_KEY_ENTER` (`13`), `MF_DOM_KEY_ESCAPE` (`27`), `MF_DOM_KEY_SPACE` (`32`), `MF_DOM_KEY_LEFT` (`123`), `MF_DOM_KEY_RIGHT` (`124`), `MF_DOM_KEY_DOWN` (`125`), `MF_DOM_KEY_UP` (`126`).
+- **Types & Callbacks**: `MfDom` (opaque), `MfDomEvent` (`44` B), `MfDomEventFn`, `MfDomImageResolverFn`, `MfDomMeasureHookFn`, `MfDomNodeDataDtorFn` (`void (*)(void *ptr)`).
 
-### Functions
-| C-ABI Signature Group | Purpose |
-|---|---|
-| `mf_dom_create`, `mf_dom_destroy`, `mf_dom_clear`, `mf_dom_node_count`, `mf_dom_live_node_count`, `mf_dom_memory_bytes` | Lifecycle, pooled SoA arena reset, high-water vs. active node count, and total resident memory bytes (`NULL` returns base `sizeof(Dom)`) |
-| `mf_dom_load_css`, `mf_dom_load_css_cstr`, `mf_dom_mount_html`, `mf_dom_mount_html_cstr` | Parse CSS stylesheets (with `@media`/`@keyframes`) and mount declarative HTML subtrees (with `<!DOCTYPE>` & HTML entity decoding) |
-| `mf_dom_create_element`, `mf_dom_create_text`, `mf_dom_append_child`, `mf_dom_insert_before`, `mf_dom_remove_node`, `mf_dom_set_id`, `mf_dom_add_class`, `mf_dom_remove_class`, `mf_dom_toggle_class`, `mf_dom_has_class`, `mf_dom_set_text`, `mf_dom_set_text_cstr`, `mf_dom_set_inline_css`, `mf_dom_set_inline_css_cstr`, `mf_dom_set_style`, `mf_dom_get_inline_style`, `mf_dom_get_computed_style`, `mf_dom_set_attr`, `mf_dom_get_attr`, `mf_dom_remove_attr` | Zero-GC dynamic DOM mutation, style inspection, and cycle-guarded tree editing from pure C/Zig |
-| `mf_dom_get_by_id`, `mf_dom_query_selector`, `mf_dom_query_selector_all`, `mf_dom_parent`, `mf_dom_first_child`, `mf_dom_next_sibling`, `mf_dom_get_tag` | O(1) ID lookup, compound & comma-separated CSS selector queries, and tree traversal |
-| `mf_dom_set_checked`, `mf_dom_is_checked`, `mf_dom_set_value_f32`, `mf_dom_get_value_f32`, `mf_dom_set_value_str`, `mf_dom_set_value_cstr`, `mf_dom_get_value_str`, `mf_dom_set_placeholder`, `mf_dom_get_placeholder`, `mf_dom_set_scroll`, `mf_dom_get_scroll`, `mf_dom_set_disabled`, `mf_dom_focus`, `mf_dom_focused_node`, `mf_dom_hovered_node` | Interactive widget state (`<checkbox>`, `<switch>`, `<slider>`, `<progress>`, `<input>`, `<textarea>`, `<scroll>`) |
-| `mf_dom_on`, `mf_dom_off`, `mf_dom_dispatch_mouse_move/down/up`, `mf_dom_dispatch_scroll`, `mf_dom_dispatch_key`, `mf_dom_dispatch_key_cstr` | W3C capture/target/bubble event routing into C/Zig callbacks (`MfDomEventFn`), scroll chaining, and macOS function-key filtering |
-| `mf_dom_set_env`, `mf_dom_update_and_layout`, `mf_dom_update_and_layout_in_rect`, `mf_dom_get_layout`, `mf_dom_hit_test`, `mf_dom_set_measure_hook`, `mf_dom_set_image_resolver` | Full cascade + lazy animation + Grid solve (viewport or embedded sub-rect) & hit-testing |
+### Core & Unified DOM Functions (`107` Total)
+| Group | C-ABI Functions | Purpose |
+|---|---|---|
+| **1. Lifecycle, CSS & HTML (`9`)** | `mf_dom_create`, `mf_dom_destroy`, `mf_dom_clear`, `mf_dom_load_css`, `mf_dom_load_css_cstr`, `mf_dom_set_image_resolver`, `mf_dom_set_measure_hook`, `mf_dom_mount_html`, `mf_dom_mount_html_cstr` | Pooled SoA arena lifecycle, stylesheet loading (`@media`/`@keyframes`), hooks, and declarative HTML mounting (incl. `<style>`, `<!DOCTYPE>`, entities, `<mf-*>`) |
+| **2. Tree, Styles, Controls & Queries (`50`)** | `mf_dom_create_element`, `append_child`, `insert_before`, `remove_node`, `root`, `node_count`, `live_node_count`, `memory_bytes`, `get_tag`, `parent`, `first_child`, `next_sibling`, `set_id`, `get_id`, `add_class`, `remove_class`, `toggle_class`, `has_class`, `set_attr`, `get_attr`, `remove_attr`, `set_text`, `set_text_cstr`, `get_text`, `set_inline_css`, `set_inline_css_cstr`, `set_style`, `get_inline_style`, `get_computed_style`, `set_image`, `add_grid_area`, `set_value_str`, `set_value_cstr`, `get_value_str`, `set_placeholder`, `get_placeholder`, `set_value_f32`, `get_value_f32`, `set_range`, `get_range`, `set_checked`, `is_checked`, `set_disabled`, `is_disabled`, `set_scroll`, `get_scroll`, `get_state_flags`, `get_by_id`, `query_selector`, `query_selector_all` | Zero-GC dynamic DOM mutation, style inspection, interactive control state (`<input>`, `<textarea>`, `<checkbox>`, `<switch>`, `<slider>`, `<progress>`, `<scroll>`), O(1) ID lookup, and compound/comma CSS selector queries |
+| **3. W3C Events, Focus & Dispatch (`11`)** | `mf_dom_on`, `mf_dom_off`, `mf_dom_focus`, `mf_dom_focused_node`, `mf_dom_hovered_node`, `mf_dom_dispatch_mouse_move`, `mf_dom_dispatch_mouse_down`, `mf_dom_dispatch_mouse_up`, `mf_dom_dispatch_scroll`, `mf_dom_dispatch_key`, `mf_dom_dispatch_key_cstr` | W3C bubbling callbacks (`MfDomEventFn`), keyboard focus management, scroll chaining, and macOS PUA key filtering |
+| **4. Layout & Subsystems (`10`)** | `mf_dom_set_env`, `mf_dom_update_and_layout`, `mf_dom_update_and_layout_in_rect`, `mf_dom_get_layout`, `mf_dom_hit_test`, `mf_dom_get_css_tree`, `mf_dom_get_animator`, `mf_dom_get_stylesheet`, `mf_dom_css_node_for_dom`, `mf_dom_dom_node_for_css` | Full cascade + lazy animation + CSS Grid L2 solve (viewport or embedded sub-rect), projective hit-testing, and CSS engine accessors |
+| **5. Node Attachments (`3`, NEW)** | `mf_dom_set_node_data`, `mf_dom_get_node_data`, `mf_dom_get_node_data_kind` | Compact 32-slot zero-leak attachment registry (`MF_DOM_MAX_ATTACHMENTS = 32`); invokes `dtor(ptr)` automatically on overwrite, detach (`NULL`), `remove_node`, `clear`, and `destroy` |
+| **6. Layout Builders (`7`, NEW)** | `mf_dom_set_grid_layout`, `mf_dom_set_stack_layout`, `mf_dom_set_grid_item`, `mf_dom_set_position`, `mf_dom_set_size`, `mf_dom_set_spacing`, `mf_dom_set_visibility` | Programmatic CSS Grid, vertical/horizontal stack, grid line placement, `NAN`-auto positioning/spacing, CSS size strings, and visibility/opacity builders |
+| **7. Animation, Springs & Keyframes (`7`, NEW)** | `mf_dom_set_transition`, `mf_dom_spring_transition`, `mf_dom_register_keyframes`, `mf_dom_play_animation`, `mf_dom_stop_animation`, `mf_dom_set_transform`, `mf_dom_set_reduced_motion` | Property-filtered CSS transitions, C1 analytical springs, named `@keyframes` registration & playback, 3D transforms, and reduced-motion toggle |
+| **8. CSS Vars & OKLCH Themes (`4`, NEW)** | `mf_dom_set_var`, `mf_dom_apply_theme_spec`, `mf_dom_apply_theme_preset`, `mf_dom_apply_oklch_seed` | `:root` custom properties, Any-Style preset/spec injection (`--mf-{bg,surface,surface-alt,accent,text,text-muted,border,success,warning,danger,radius-sm,radius-md,radius-lg,border-width}`), and OKLCH seed + 11-step `--mf-tone-50..950` ramp |
+| **9. Reactive Signals & A11y (`6`, NEW)** | `mf_dom_bind_signal_text`, `mf_dom_bind_signal_value`, `mf_dom_bind_signal_checked`, `mf_dom_unbind_signals`, `mf_dom_sync_signals`, `mf_dom_sync_a11y` | 64-slot dirty-only reactive signal-to-DOM bindings (`text` with prefix/suffix, `value_f32`, `checked`) and full visible-tree macOS VoiceOver `MfA11yTree` sync (`id = dom_node_id + 1`) |
+
+---
+
+## 17a. Unified DOM Subsystems & Native Tools (`include/mf_dom_tools.h` / `src/dom_tools.zig`)
+
+Exposes **287 unique `mf_dom_*` APIs** (**76** Zig C-ABI exports + **211** zero-overhead C `static inline` facades, **0** symbol collisions with `mf_dom.h` = **394** total `mf_dom_*` APIs) so complete native apps can be authored purely under the `mf_dom_*` namespace. All 9 heap-backed tool factories track allocations in `mf_mem_budget`; `mf_dom_platform_*` and `mf_dom_audio_{init,shutdown}` are `static inline` so pure-C binaries link cleanly against `libmetalforge_zig.a` without Cocoa/AudioToolbox unless called.
+
+### Tool Attachment Kinds & Type-Safe Destructors
+- **`MfDomToolKind` (`0..9`)**: `MF_DOM_TOOL_KIND_NONE` (`0`), `CANVAS` (`1`), `GRAPH` (`2`), `EDITOR` (`3`), `SVG` (`4`), `XPBD` (`5`), `PARTICLES` (`6`), `RIPPLES` (`7`), `SIGNALS` (`8`), `BVH` (`9`).
+- **UB-Free `MfDomNodeDataDtorFn` Destructors (`9`)**: `mf_dom_bvh_dtor`, `mf_dom_xpbd_dtor`, `mf_dom_particles_dtor`, `mf_dom_ripples_dtor`, `mf_dom_canvas_dtor`, `mf_dom_graph_dtor`, `mf_dom_editor_dtor`, `mf_dom_svg_doc_dtor`, `mf_dom_signal_store_dtor`.
+
+### Complete Unified Tool API Catalog (`287` Unique `mf_dom_*` Functions)
+| Domain | Count | Functions (`mf_dom_*`) |
+|---|---:|---|
+| **0. Attachment Destructors** | 9 | `bvh_dtor`, `xpbd_dtor`, `particles_dtor`, `ripples_dtor`, `canvas_dtor`, `graph_dtor`, `editor_dtor`, `svg_doc_dtor`, `signal_store_dtor` |
+| **1. Spatial 2D BVH** | 8 | `bvh_create`, `bvh_destroy`, `bvh_build_from_dom` (border_box, skips hidden/display:none), `bvh_build_from_dom_visual` (transformed visual_aabb), `bvh_build`, `bvh_query_rect`, `bvh_raycast`, `bvh_item_count` |
+| **2. Physics & Motion Effects** | 24 | **XPBD (`10`)**: `xpbd_{create,destroy,reset_chain,impulse,step,sync_nodes,add_particle,add_constraint,set_bounds,pin}` (`sync_nodes` applies non-clobbering inline `transform: translate`) · **Particles (`6`)**: `particles_{create,destroy,burst,confetti,step,active_count}` · **Ripples (`5`)**: `ripples_{create,destroy,spawn,step,active_count}` · **Shake (`3`)**: `shake_{trigger,step,apply_node}` |
+| **3a. GPU Drawing Canvas** | 18 | `canvas_{create,destroy,set_tool,set_color,set_brush_size,stroke_begin,stroke_point,stroke_end,undo,redo,export_svg,clear,seed_demo,stroke_count,zoom_at,pan_by,reset_view,tessellate_visible}` |
+| **3b. DAG Node-Graph** | 11 | `graph_{create,destroy,add_node,add_port,add_edge,remove_edge,remove_node,topo_sort,sample_wire,hit_node,hit_port}` |
+| **3c. Gap-Buffer Code Editor** | 17 | `editor_{create,destroy,set_text,set_text_cstr,get_text,insert,insert_cstr,delete_range,undo,redo,tokenize_line,find,len,line_count,set_cursor,navigate,state}` |
+| **3d. Vector SVG** | 10 | `svg_doc_create`, `svg_doc_destroy`, `svg_parse_doc`, `svg_parse_doc_cstr`, `svg_parse_path`, `svg_icon_id` (case-insensitive `-`/`_` normalized lookup for all 32 icons), `svg_tessellate`, `svg_builtin_icon`, `svg_triangulate`, `svg_shape_flatten` |
+| **3e. Charts, LTTB & FFT** | 6 | `chart_lttb`, `chart_fft`, `chart_nice_ticks`, `chart_hit_series`, `chart_donut_slices`, `chart_ohlc_bounds` |
+| **3f. Reactive Signal Store** | 21 | `signal_store_create`, `signal_store_destroy`, `signal_create_f32`, `signal_set_f32`, `signal_get_f32`, `signal_flush`, `signal_store_create_f32`, `signal_store_set_f32`, `signal_store_get_f32`, `signal_store_flush`, `signal_create_i64`, `signal_set_i64`, `signal_get_i64`, `signal_create_bool`, `signal_set_bool`, `signal_get_bool`, `signal_create_computed`, `signal_add_dep`, `signal_subscribe`, `signal_unsubscribe`, `signal_destroy` |
+| **4. Pro Audio DSP & Spectrum** | 27 | `audio_get_spectrum` (live scope → Hann Radix-2 FFT), `audio_init`, `audio_shutdown`, `audio_play_tone`, `audio_play_pluck`, `audio_play_fm`, `audio_play_pad`, `audio_play_sfx`, `audio_play_note`, `audio_set_eq`, `audio_set_reverb`, `audio_set_delay`, `audio_set_compressor`, `audio_set_bus_gain`, `audio_bus_meter`, `audio_set_master_gain`, `audio_set_muted`, `audio_is_muted`, `audio_load_wav`, `audio_play_sample`, `audio_stop_sample`, `audio_sample_is_valid`, `audio_get_scope`, `audio_sample_pool_free_frames`, `audio_generate_demo_wav`, `audio_render_offline`, `audio_reset_voices` |
+| **5. OKLCH & Style Specs** | 15 | `oklch_to_srgb`, `oklch_to_linear_srgb`, `oklch_from_srgb`, `oklch_gamut_clip`, `oklch_mix`, `oklch_lerp`, `oklch_contrast_apca`, `oklch_contrast_wcag`, `oklch_ensure_contrast`, `oklch_tonal_ramp`, `oklch_palette_from_seed`, `style_preset_spec`, `style_from_oklch_seed`, `style_lerp`, `style_contrast_ratio` |
+| **6. Chord Keymaps** | 9 | `keymap_init`, `keymap_bind_single`, `keymap_bind_chord`, `keymap_dispatch`, `keymap_set_timeout`, `keymap_unbind`, `keymap_cancel_pending`, `keymap_is_pending`, `keymap_format_chord` |
+| **7. Virtual List & Split-Pane** | 3 | `vlist_visible_range`, `vlist_row_rect` (overflow-safe `f64` math), `layout_split_pane` |
+| **8. Profiler & Safety** | 16 | `time_now_ns`, `profiler_init`, `profiler_reset`, `profiler_begin_frame`, `profiler_end_frame`, `profiler_record_frame_ms`, `profiler_begin_span`, `profiler_end_span`, `profiler_stats`, `profiler_last_span_count`, `profiler_last_span`, `safety_stats`, `safety_reset`, `safety_set_fault_callback`, `safety_record_fault`, `safety_track_resource` |
+| **9. 128B Memory Engine** | 29 | `mem_budget_{init,track_alloc,track_free,stats,has_leaks}`, `mem_frame_arena_{init,destroy,alloc,flip,used}`, `mem_slab_pool_{create,destroy,alloc,get,free,verify,stats}`, `mem_sballoc_{init,create,destroy,alloc,free,verify,stats}`, `mem_intern_{create,destroy,cstr,get,count}` |
+| **10. Lock-Free Concurrency** | 20 | `conc_radix_sort_u32_pairs`, `conc_scan_exclusive_{f32,u32}`, `conc_job_pool_{create,destroy,submit,wait_idle,parallel_for}`, `conc_mpsc_{create,destroy,push,pop,len}`, `conc_wsdeque_{init,create,destroy,push,pop,steal,len}` |
+| **11. ARM64 NEON SIMD** | 7 | `simd_is_ascii`, `simd_dot_f32`, `simd_minmax_f32`, `simd_cull_rects`, `simd_color_lerp`, `simd_alpha_blend_batch`, `simd_hit_test_first` |
+| **12. Geometry & One-Euro** | 9 | `geom_orient2d`, `geom_point_in_poly`, `geom_convex_hull`, `geom_simplify_rdp`, `geom_sdf_rounded_box`, `geom_sdf_segment`, `geom_sdf_smin`, `geom_one_euro_init`, `geom_one_euro_filter` |
+| **13. Statistical Math** | 10 | `math_kalman_{init,update,stddev}`, `math_wls_fit`, `math_fnv1a`, `math_ring_{init,push,pop,mean,stddev}` (`ring_pop` compacts wrap-around live elements) |
+| **14. UTF-8 BiDi & Clusters** | 7 | `utf8_analyze`, `utf8_codepoint_count`, `utf8_next_cluster`, `utf8_prev_cluster`, `utf8_is_ascii`, `utf8_truncate_clusters`, `utf8_bidi_isolate` |
+| **15. macOS Platform (Inline)** | 8 | `platform_clipboard_{get,set}`, `platform_haptic`, `platform_cursor`, `platform_os_is_dark_mode`, `platform_file_write_atomic`, `platform_dialog_{open_file,save_file}` |
+| **16. Version & ABI** | 3 | `version_string`, `abi_version`, `abi_is_compatible` |
 
 ---
 
@@ -460,8 +506,36 @@ Declarative HTML5-style DOM tree backed by a compact pooled SoA Zig arena (`MF_D
 - **`MFCssRenderer`** (`include/mf_css_metal.h` / `src/mf_css_metal.m`):
   - Properties: `metalContext` (weak), `textCacheBytes` (readonly live VRAM bytes), `textCacheCount` (readonly cached entries), `textCacheMaxBytes` (assign, LRU VRAM cap, default 16 MB).
   - Methods: `initWithMetalContext:`, `setText:forNode:inTree:`, `attachMeasureFnToNode:inTree:`, `setImage:forNode:inTree:`, `measureText:length:typography:`, `renderTree:root:origin:size:animator:dt:`, `drawSolvedTree:`, `hitTestTree:at:`, `purgeTextCache`.
-- **`MFDomHost <MFMetalSceneDelegate>`** (`include/mf_dom_metal.h` / `src/mf_dom_metal.m`):
-  - Properties: `metalContext`, `cssRenderer`, `dom`, `darkMode`, `lastRenderRect`, `lastLayoutUs`.
-  - Document, Assets & Cache Control: `initWithMetalContext:`, `registerImageId:forName:`, `unregisterImageForName:`, `resetDocument`, `purgeCaches`, `loadCSS:`, `mountHTML:`.
-  - Standalone & Embedded Render: `updateAndRenderWithDt:time:`, `updateAndRenderInRect:dark:dt:time:` (auto hardware scissor clip + live Dark/Light `@media` sync).
-  - Bounded Input Forwarders: `handleMouseMovedAt:`, `handleMouseDownAt:`, `handleMouseDraggedAt:`, `handleMouseUpAt:`, `handleScrollEvent:at:`, `handleScrollDeltaX:deltaY:precise:phase:momentumPhase:at:`, `handleKeyDownEvent:`, `hasFocusedTextInput`.
+- **`MFDomHost <MFMetalSceneDelegate>`** (`include/mf_dom_metal.h` / `src/mf_dom_metal.m` — includes `mf_dom_tools.h` and renders all 18 `<mf-*>` native elements natively on Metal):
+  - **Types**:
+    - `typedef struct { const char *name; const float *values; uint32_t count; simd_float4 color; bool fill_area; } MfDomChartSeries;`
+    - `typedef struct { const char *label; float value; simd_float4 color; } MfDomDonutItem;`
+    - `typedef void (^MFDomVirtualListRowBlock)(MFMetalContext *ctx, uint32_t rowIndex, simd_float4 rowRect, BOOL hovered, BOOL selected);`
+  - **Properties**: `metalContext`, `cssRenderer`, `dom`, `darkMode`, `lastRenderRect`, `lastLayoutUs`.
+  - **Document, Assets & Cache Control**: `initWithMetalContext:`, `registerImageId:forName:`, `unregisterImageForName:`, `resetDocument`, `purgeCaches`, `loadCSS:`, `mountHTML:`.
+  - **Standalone & Embedded Render**: `updateAndRenderWithDt:time:`, `updateAndRenderInRect:dark:dt:time:` (auto hardware scissor clip + live Dark/Light `@media` sync).
+  - **Themes, Signals, Accessibility & Toasts**:
+    - `- (BOOL)applyThemePreset:(MfStylePresetId)preset;`
+    - `- (BOOL)applyOklchSeedHue:(float)hueDeg chroma:(float)chroma dark:(BOOL)dark basePreset:(MfStylePresetId)basePreset;`
+    - `- (uint32_t)syncSignals;`
+    - `- (uint32_t)syncAccessibilityToTree:(MfA11yTree *)tree;`
+    - `- (void)pushToast:(NSString *)message accentHex:(uint32_t)accentHex duration:(float)durationSec;`
+  - **Native `<mf-*>` Tool Attachment (Non-Owning Borrows — pass `NULL` to detach)**:
+    - `- (BOOL)attachCanvas:(MfCanvas *)canvas forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)attachCodeEditor:(MfTextBuffer *)buffer lang:(MfSyntaxLang)lang forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)attachNodeGraph:(MfNodeGraph *)graph forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)attachXpbd:(MfXpbdWorld *)world forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)attachParticles:(MfParticlePool *)particles ripples:(MfRipplePool *)ripples forNodeId:(uint32_t)nodeId;`
+  - **Charts, Virtual List & Particle/Ripple Helpers (DOM-Owned via `mf_dom_set_node_data` + dtors)**:
+    - `- (BOOL)setChartLineSeries:(const MfDomChartSeries *)series count:(uint32_t)count forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)setChartDonut:(const MfDomDonutItem *)items count:(uint32_t)count innerRatio:(float)innerRatio forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)setChartSparkline:(const float *)values count:(uint32_t)count color:(simd_float4)color fillArea:(BOOL)fillArea forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)setChartCandles:(const MfOhlcBar *)candles count:(uint32_t)count forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)setChartBars:(const float *)values labels:(const char *const *)labels count:(uint32_t)count color:(simd_float4)color forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)setVirtualListRenderer:(MFDomVirtualListRowBlock)renderer forNodeId:(uint32_t)nodeId;`
+    - `- (BOOL)spawnParticlesAt:(simd_float2)pos forNodeId:(uint32_t)nodeId confetti:(BOOL)confetti;`
+    - `- (BOOL)spawnRippleAt:(simd_float2)pos forNodeId:(uint32_t)nodeId;`
+  - **Bounded Input & Force Touch Forwarders**:
+    - `handleMouseMovedAt:`, `handleMouseDownAt:`, `handleMouseDraggedAt:`, `handleMouseUpAt:`, `handleScrollEvent:at:`, `handleScrollDeltaX:deltaY:precise:phase:momentumPhase:at:`, `handleKeyDownEvent:`, `hasFocusedTextInput`.
+    - `- (BOOL)handleMouseDownAt:(NSPoint)pt pressure:(float)pressure;`
+    - `- (BOOL)handleMouseDraggedAt:(NSPoint)pt pressure:(float)pressure;`

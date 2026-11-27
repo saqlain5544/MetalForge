@@ -8,11 +8,12 @@ Build almost any desktop application — web-grade SaaS dashboards, DAWs, vector
 
 ## MetalForge v6.0.0 Production Highlights
 
-- **Zero-GC Declarative HTML + CSS DOM & Auto-Wrapping Engine (`src/dom.zig` + `src/css_parser.zig` + `include/mf_dom.h` + `src/mf_dom_metal.m`)** — Full web-style UI authoring compiled natively in Zig/C with zero GC, zero JavaScript, and **6.8×–36.3× smaller memory footprint**:
-  - **Compact Pooled Memory Architecture**: Tiered 64 B / 512 B slab `MfDom` (**`15.44 MB → 584 KB`**, `27.7×` smaller; `DomNode` `5,520 B → 152 B`, `36.3×` smaller; lazy `CssAnimator`), refcounted COW style-interned `MfCssTree` (**`8.26 MB → 347 KB`**, `25.0×` smaller), sparse 103-op `SubProp` bytecode `MfCssStyleSheet` (**`527 KB → 77 KB`**, `6.8×` smaller), and pooled `MfCssAnimator` (**`3.97 MB → 232 KB`**, `18.0×` smaller) with compile-time `MF_CSS_STATIC_ASSERT` C/Zig ABI locks across 25 structs.
-  - **Single-Pass HTML & CSS Parsers**: Parse `<style>` sheets (3-part compound selectors `.nav-tab.active`, `:hover`/`:active`/`:focus`, `:root` `var(--token)` custom properties, `calc()`/`min()`/`max()`/`clamp()`, nested `@media`, `@keyframes`, fine-grained `SubProp` cascade masks) and declarative HTML (`<!DOCTYPE>`, entities, `<div>`, `<section>`, `<h1>`–`<h6>`, `<p>`, `<span>`, `<blockquote>`, `<pre>`, `<badge>`, `<img>`, `<button>`, `<input>`, `<textarea>`, `<checkbox>`, `<switch>`, `<slider>`, `<progress>`, `<scroll>`) directly into the compact pooled Zig arena.
+- **Unified Zero-GC DOM API (`394` `mf_dom_*` APIs + `18` `<mf-*>` Native Elements — `src/dom.zig` + `src/dom_tools.zig` + `include/mf_dom.h` + `include/mf_dom_tools.h` + `src/mf_dom_metal.m`)** — Author entire native Metal applications — layouts, springs/keyframes, OKLCH themes, reactive signals, spatial BVH, XPBD physics, particles/ripples, GPU canvas, SVG, charts/FFT, DAG node-graphs, code editor, 48kHz audio DSP, and VoiceOver — purely through one cohesive `mf_dom_*` & `<mf-*>` surface with zero GC, zero JavaScript, and **6.8×–36.3× smaller memory footprint**:
+  - **Compact Pooled Memory Architecture**: Tiered 64 B / 512 B slab `MfDom` (**`15.44 MB → 589 KB` (`575.7 KiB`)**, `26.8×` smaller; `DomNode` `5,520 B → 152 B`, `36.3×` smaller; lazy `CssAnimator`; 32-slot zero-leak tool attachment registry; 64-slot dirty-only reactive signal bindings), refcounted COW style-interned `MfCssTree` (**`8.26 MB → 347 KB`**, `25.0×` smaller), sparse 103-op `SubProp` bytecode `MfCssStyleSheet` (**`527 KB → 77 KB`**, `6.8×` smaller), and pooled `MfCssAnimator` (**`3.97 MB → 232 KB`**, `18.0×` smaller) with compile-time `MF_CSS_STATIC_ASSERT` C/Zig ABI locks.
+  - **18 Declarative `<mf-*>` Native GPU/DSP Elements (`43..60`)**: Drop `<mf-svg>`, `<mf-canvas>`, `<mf-chart>`, `<mf-spectrum>`, `<mf-oscilloscope>`, `<mf-node-graph>`, `<mf-code-editor>`, `<mf-color-wheel>`, `<mf-xpbd>`, `<mf-particles>`, `<mf-split-pane>`, `<mf-virtual-list>`, `<mf-perf-hud>`, `<mf-safety-badge>`, `<mf-modal>`, `<mf-drawer>`, `<mf-toast>`, and `<mf-palette>` straight into HTML + CSS Grid with lazy DOM-owned zero-leak auto-creation or external C tool attachment (`mf_dom_set_node_data` + `mf_dom_*_dtor`).
+  - **Single-Pass HTML & CSS Parsers + Programmatic Builders**: Parse `<style>` sheets (`var(--token)`, `calc()`/`min()`/`max()`/`clamp()`, nested `@media`, `@keyframes`, `:hover`/`:active`/`:focus`) and declarative HTML, OR construct layouts, C1 spring transitions, `@keyframes`, OKLCH seed themes (`--mf-*` + `--mf-tone-50..950`), signal bindings, and VoiceOver trees directly in C/Zig via `mf_dom_set_grid_layout`, `mf_dom_spring_transition`, `mf_dom_apply_oklch_seed`, `mf_dom_bind_signal_*`, and `mf_dom_sync_a11y`.
   - **Automatic Overflow Wrapping & Container Reflow**: Knuth-Plass dynamic-programming optimal line breaking (`pre`/`pre-wrap`/`pre-line` + automatic word and UTF-8 grapheme-cluster mid-word breaking), inline-block flow wrapping, justified spacing, `-webkit-line-clamp` + ellipsis, and analytical wavy/dashed/dotted/double `text-decoration` via CoreText + VRAM-capped 16 MB LRU Retina texture cache with tight-fit LTR textures.
-  - **W3C Event Runtime & Embedded `MFDomHost`**: Capture/target/bubble pointer, scroll-chaining, focus, and keyboard dispatch directly into pure Zig/C callbacks (`mf_dom_on`), plus compound/comma `querySelectorAll`. `MFDomHost` works standalone or embedded inside any sub-rectangle (`updateAndRenderInRect:dark:dt:time:` with hardware scissor clipping, live Dark/Light `@media` sync, `purgeCaches`, `unregisterImageForName:`, and phase/momentum-aware trackpad scroll latching).
+  - **W3C Event Runtime & Embedded `MFDomHost`**: Capture/target/bubble pointer, Force Touch pressure, scroll-chaining, focus, and keyboard dispatch directly into pure Zig/C callbacks (`mf_dom_on`), plus compound/comma `querySelectorAll`. `MFDomHost` works standalone or embedded inside any sub-rectangle (`updateAndRenderInRect:dark:dt:time:` with hardware scissor clipping, live Dark/Light `@media` sync, `purgeCaches`, `unregisterImageForName:`, and phase/momentum-aware trackpad scroll latching). See the **[Unified DOM Developer Guide & Cookbook](docs/DOM_API_GUIDE.md)**.
 - **General CSS Styling, Grid Level 2 & Lazy Instanced Metal GPU Pipeline (`src/css*.zig` + `include/mf_css.h` + `src/mf_css_metal.m` + `src/mf_shaders.metal`)**:
   - **CSS Grid Level 2 & Positioning**: `minmax()`, `repeat()`, W3C §7.2.3.2 `auto-fit`/`auto-fill`, iterative `fr` water-filling (§11.7.1), `span`, explicit/dense placement, `aspect-ratio`, Retina pixel snapping (**512-node Grid solve in ~146 µs/frame**), plus `static`/`relative`/`absolute`/`fixed`/`sticky` stacking contexts.
   - **Lazy Grow-on-Demand Metal Pools & Instanced CSS Batching (`src/mf_metal.m`, `src/mf_css_metal.m`, `src/mf_shaders.metal`)**: Triple-buffered MTLBuffers start at **0 B** (`12.2 MB → 0 B` at init; `64.0 KB` in full CSS showcase, `-99.5%`), lazy Glyph Atlas (`-6.33 MB`), lazy 2D vector queues (`-6.27 MB`), grow-on-demand CSS queues (`-3.4 MB`), lazy Dual-Kawase blur targets (`~21.5 MB` @ 2560×1600 auto-released after 120 idle frames / `releaseUnusedTargets`), lazy `MFUICtx` scratch buffers (`~1.52 MB → 0 B` upfront), and shared `_cssBuf[slot]` instanced CSS batching (**25 CSS boxes in 2 draw calls**, `test_css_render` `31 → 23` draw calls, `0.38 ms` CPU encode).
@@ -55,7 +56,7 @@ Build almost any desktop application — web-grade SaaS dashboards, DAWs, vector
 | Capability | MetalForge v6.0.0 | GPUI (Zed) | Tauri v2 (WebView) |
 |---|---|---|---|
 | **Core Stack** | Zig 0.17 + ARM64 NEON ASM + ObjC + Metal (zero deps) | Rust + Metal / Vulkan / DX12 | Rust backend + WKWebView (HTML/CSS/JS) |
-| **Declarative Web UI & Layout** | **Zero-GC HTML + CSS DOM** (`584 KB` arena, `152 B` node), **CSS Grid L2** (**~146 µs / 512 nodes**), **Knuth-Plass auto-wrapping**, **3D projective transforms**, **instanced CSS batching**, **pure Zig/C events (0 B GC)** | Imperative Rust `div()` builder (Flexbox/Taffy) | Full browser engine (high RAM + JS GC pauses) |
+| **Declarative Web UI & Layout** | **Unified Zero-GC DOM (`394` `mf_dom_*` APIs + `18` `<mf-*>` native elements)** (`589 KB` arena, `152 B` node), **CSS Grid L2** (**~146 µs / 512 nodes**), **Knuth-Plass auto-wrapping**, **3D projective transforms**, **instanced CSS batching**, **pure Zig/C events (0 B GC)** | Imperative Rust `div()` builder (Flexbox/Taffy) | Full browser engine (high RAM + JS GC pauses) |
 | **Perceptual Color & Shaders** | **Björn Ottosson OKLCH + Halley gamut clip** (**11.98 M ops/s**), **APCA-W3 & WCAG 2.1**, **GPU Oklab gradients + Mode 15 OKLCH Wheel** | sRGB/HSLA tokens | CSS `oklch()` (browser layout/repaint cost) |
 | **ARM64 Hardware Acceleration** | **5 hand-tuned Mach-O ARM64 NEON ASM kernels** (**up to 132.4 GB/s**), **coalesced single-mmap 128B L2 allocators/deques**, **O(N) LSD Radix Sort** (**314.1 M pairs/s**) | Rust LLVM auto-vectorization | JS/WASM VM overhead |
 | **Geometry, Spatial & Physics** | Built-in **2D BVH** (**22.2 µs build / 72 ns query / 115 ns raycast**), **Shewchuk `orient2d`**, **Convex Hull**, **RDP**, **One-Euro Filter**, **XPBD** (**1.41 µs/step**) | External crates | JS physics/geometry libs (GC pauses) |
@@ -96,7 +97,7 @@ Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all
 | `[21]` | **Flat 2D BVH (1,000 items)** | 1,000 builds, 50,000 rect queries, 50,000 slab raycasts | **22.17 µs build** · **72 ns query** · **115 ns raycast** | 0.072 µs / 0.115 µs |
 | `[22]` | **XPBD 2D Elastic Physics** | 16-link pinned chain × 8 substeps × 20,000 steps | **710,604 steps/s** | **1.41 µs / step** |
 | `[CSS]` | **CSS Grid Level 2 + 3D Mat4 SLERP** | 512-node COW-interned Grid (`347 KB` tree) + Thomas 3D SLERP | **6,863 solves/s** · **9.0 M SLERP/s** | **145.7 µs / solve** · **0.11 µs / op** |
-| `[DOM]` | **Retained HTML/CSS DOM + CoreText Wrap** | `MFDomHost` app (`584 KB` base, `592 KB` @ 201 nodes, 54 draws, `0.39 ms` encode) | **7,369 dirty solves/s** · **250 M clean/s** | **135.7 µs dirty** · **0.004 µs clean** |
+| `[DOM]` | **Retained HTML/CSS DOM + CoreText Wrap** | `MFDomHost` app (`589 KB` base, ~598 KB @ 201 nodes, 54 draws, `0.39 ms` encode) | **7,369 dirty solves/s** · **250 M clean/s** | **135.7 µs dirty** · **0.004 µs clean** |
 
 ---
 
@@ -108,19 +109,19 @@ Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all
 
 ### Build, Verify, Benchmark & Launch Studio
 ```bash
-# Run everything: Zig unit tests + all 17 C/ObjC suites (-Werror) + Showcase & 15 Studio Retina GPU snapshots
+# Run everything: Zig unit tests + all 18 C/ObjC suites (-Werror) + Showcase & 16 Studio Retina GPU snapshots
 zig build verify-all -Doptimize=ReleaseFast
 
-# Build and launch MetalForge Studio (9-tab interactive native macOS companion app, incl. Tab 9 HTML+CSS Web UI)
+# Build and launch MetalForge Studio (9-tab interactive native macOS companion app, incl. Tab 9 HTML+CSS & <mf-*> Tools)
 zig build companion -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeStudio
 
-# Headless offscreen Retina GPU snapshot verification for MetalForge Studio (15 Retina PNGs)
+# Headless offscreen Retina GPU snapshot verification for MetalForge Studio (16 Retina PNGs)
 zig build verify-companion -Doptimize=ReleaseFast
 
 # Build and launch the interactive Showcase app
 zig build showcase -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeShowcase
 
-# Run all 17 C/ObjC integration test suites (clang -O2 -Wall -Wextra -Werror)
+# Run all 18 C/ObjC integration test suites (clang -O2 -Wall -Wextra -Werror)
 zig build test-c
 
 # Run all ReleaseFast core microbenchmarks
@@ -132,7 +133,7 @@ make lib
 
 ### Installing & Consuming via `make install` + `pkg-config`
 
-MetalForge v6.0.0 installs its unified static archive (`libmetalforge.a`), all 28 headers (`include/metalforge/*.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
+MetalForge v6.0.0 installs its unified static archive (`libmetalforge.a`), all 29 headers (`include/metalforge/*.h`, including `mf_dom_tools.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
 
 ```bash
 # Install to /usr/local (override PREFIX or DESTDIR as needed)
@@ -203,49 +204,52 @@ mf.audio.setReverb(0.75, 0.35, 0.28);
 mf.audio.playPluck(60.0, 0.25, 0.72, -0.2, 0.55);
 ```
 
-### Using in an Objective-C / Metal Project
-Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 23 C headers — including `mf_version.h`, `mf_css.h`, `mf_dom.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h` under `__OBJC__`):
+### Using in an Objective-C / Metal Project (Unified DOM & `<mf-*>` Native Elements)
+Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 24 C headers — including `mf_version.h`, `mf_css.h`, `mf_dom.h`, `mf_dom_tools.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h` under `__OBJC__`):
 ```objc
 // Runtime ABI check + optional lock-free safety fault hook
-NSCAssert(mf_abi_is_compatible(), @"MetalForge ABI mismatch");
-mf_safety_set_fault_callback(my_fault_logger, NULL);
+NSCAssert(mf_dom_abi_is_compatible(), @"MetalForge ABI mismatch");
+mf_dom_safety_set_fault_callback(my_fault_logger, NULL);
 
-// Zero-GC Declarative HTML + CSS Grid Web UI (standalone OR embedded in any sub-rect)
+// Unified Zero-GC Declarative HTML + CSS Grid + <mf-*> Native Elements (standalone OR sub-rect)
 MFDomHost *webHost = [[MFDomHost alloc] initWithMetalContext:ctx];
+[webHost applyOklchSeedHue:255.0f chroma:0.22f dark:YES basePreset:MF_STYLE_LIQUID_GLASS];
 [webHost mountHTML:
     @"<style>"
      "  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; padding: 16px; }"
-     "  .card { background: oklch(0.22 0.02 258deg); border-radius: 14px; corner-squircle: 4.0; padding: 14px; }"
+     "  .card { background: var(--mf-surface); border: 1px solid var(--mf-border);"
+     "          border-radius: var(--mf-radius-md); corner-squircle: 4.0; padding: 14px; }"
      "</style>"
-     "<div class='grid'>"
-     "  <section class='card'><h3>Zero-GC DOM</h3><p>Auto-wrapping Knuth-Plass text!</p></section>"
-     "  <button id='cta'>Trigger Pure-C Callback</button>"
+     "<div id='root' class='grid'>"
+     "  <section class='card'>"
+     "    <h3><mf-svg icon='sparkles' /> Zero-GC DOM</h3>"
+     "    <mf-color-wheel id='wheel' lightness='0.70' chroma='0.22' hue='255' />"
+     "    <mf-safety-badge />"
+     "  </section>"
+     "  <section class='card'>"
+     "    <mf-chart type='sparkline' data='12,28,22,45,39,68,84' fill='true' />"
+     "    <mf-xpbd links='8' />"
+     "  </section>"
+     "  <section class='card'>"
+     "    <mf-code-editor lang='zig'>const mf = @import(\"metalforge\");</mf-code-editor>"
+     "    <button id='cta'>Trigger Pure-C Callback</button>"
+     "  </section>"
      "</div>"];
-mf_dom_on(webHost.dom, mf_dom_get_by_id(webHost.dom, "cta"), MF_EVT_CLICK, on_click_c, user_ctx);
+
+uint32_t cta = mf_dom_get_by_id(webHost.dom, "cta");
+mf_dom_spring_transition(webHost.dom, cta, "transform", 28.0f, 0.84f);
+mf_dom_on(webHost.dom, cta, MF_EVT_CLICK, on_click_c, user_ctx);
+[webHost syncSignals];
 [webHost updateAndRenderInRect:contentRect dark:YES dt:dt time:nowSec];
-
-// Re-skin Liquid Glass from any OKLCH seed hue & chroma
-MfThemeSpec seeded = mf_style_from_oklch_seed(255.0f, 0.22f, true, MF_STYLE_LIQUID_GLASS);
-[ui applyThemeSpec:seeded];
-
-// Single-quad GPU Mode 15 Analytical OKLCH Perceptual Color Wheel
-[ctx drawOklchWheel:wheelRect lightness:0.72f maxChroma:0.24f
-        selectedHue:255.0f style:0.0f clip:mf_no_clip() overlay:NO];
-
-// Infinite-zoom Native GPU Drawing Canvas (coalesced Force Touch input -> 1-draw-call mesh)
-MfCanvasWidgetResult cr = [ui drawingCanvas:"studio_canvas" rect:canvasRect
-                                     canvas:canvas brush:&brush showGrid:YES];
-
-// Live crash-free leak & fault badge (0 leaks · 0 faults · 0 unbalanced)
-[ui safetyBadge:badgeRect];
 ```
 
 ---
 
 ## Documentation & Governance
 
-- [Architecture & GPU/ASM/CSS/DOM/DSP Pipeline Guide](docs/ARCHITECTURE.md)
+- [Unified DOM Developer Guide & Cookbook (`mf_dom_*` & `<mf-*>`)](docs/DOM_API_GUIDE.md)
 - [Complete v6.0.0 API Reference](docs/API_REFERENCE.md)
+- [Architecture & GPU/ASM/CSS/DOM/DSP Pipeline Guide](docs/ARCHITECTURE.md)
 - [Changelog](CHANGELOG.md)
 - [Security & Memory Safety Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)
