@@ -16,6 +16,494 @@ static int g_pass = 0;
     g_pass++; \
 } while (0)
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+/* =========================================================================
+ * Independent Pure-C Scalar Reference Implementations (zero ASM dependency)
+ * ========================================================================= */
+static float ref_clamp01(float v) {
+    if (!isfinite(v)) return 0.0f;
+    if (v < 0.0f) return 0.0f;
+    if (v > 1.0f) return 1.0f;
+    return v;
+}
+
+static bool ref_minmax_f32(const float *data, size_t n, float *out_min, float *out_max) {
+    if (!data || n == 0) return false;
+    bool found = false;
+    float mn = 0.0f, mx = 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        float v = data[i];
+        if (!isfinite(v)) continue;
+        if (!found) {
+            mn = mx = v;
+            found = true;
+        } else {
+            if (v < mn) mn = v;
+            if (v > mx) mx = v;
+        }
+    }
+    if (!found) return false;
+    if (out_min) *out_min = mn;
+    if (out_max) *out_max = mx;
+    return true;
+}
+
+static float ref_dot_f32(const float *a, const float *b, size_t n) {
+    if (!a || !b || n == 0) return 0.0f;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; i++) sum += (double)a[i] * (double)b[i];
+    return (float)sum;
+}
+
+static bool ref_is_ascii(const uint8_t *p, size_t n) {
+    if (!p || n == 0) return true;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] >= 0x80u) return false;
+    }
+    return true;
+}
+
+static size_t ref_cull_rects_aabb(const float *xs, const float *ys,
+                                  const float *ws, const float *hs,
+                                  size_t n, float cx, float cy,
+                                  float cw, float ch, uint8_t *out_vis) {
+    if (n == 0) return 0;
+    if (!xs || !ys || !ws || !hs ||
+        !isfinite(cx) || !isfinite(cy) || !isfinite(cw) || !isfinite(ch) ||
+        cw <= 0.0f || ch <= 0.0f) {
+        if (out_vis) memset(out_vis, 0, n);
+        return 0;
+    }
+    float cx2 = cx + cw, cy2 = cy + ch;
+    size_t vis = 0;
+    for (size_t i = 0; i < n; i++) {
+        bool ok = ws[i] > 0.0f && hs[i] > 0.0f &&
+                  (xs[i] + ws[i]) > cx && xs[i] < cx2 &&
+                  (ys[i] + hs[i]) > cy && ys[i] < cy2;
+        if (out_vis) out_vis[i] = ok ? 1u : 0u;
+        if (ok) vis++;
+    }
+    return vis;
+}
+
+static void ref_lerp_f32(const float *a, const float *b, float *out, size_t n, float t) {
+    if (!a || !b || !out || n == 0) return;
+    float tt = isfinite(t) ? t : 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        out[i] = a[i] + (b[i] - a[i]) * tt;
+    }
+}
+
+static void ref_premultiply_rgba_f32(float *rgba, size_t count) {
+    if (!rgba || count == 0) return;
+    for (size_t i = 0; i < count; i++) {
+        float r = ref_clamp01(rgba[i * 4 + 0]);
+        float g = ref_clamp01(rgba[i * 4 + 1]);
+        float b = ref_clamp01(rgba[i * 4 + 2]);
+        float a = ref_clamp01(rgba[i * 4 + 3]);
+        rgba[i * 4 + 0] = r * a;
+        rgba[i * 4 + 1] = g * a;
+        rgba[i * 4 + 2] = b * a;
+        rgba[i * 4 + 3] = a;
+    }
+}
+
+static void ref_alpha_blend_rgba_f32(const float *src, float *dst, size_t count, bool premul) {
+    if (!src || !dst || count == 0) return;
+    for (size_t i = 0; i < count; i++) {
+        float sr = ref_clamp01(src[i * 4 + 0]);
+        float sg = ref_clamp01(src[i * 4 + 1]);
+        float sb = ref_clamp01(src[i * 4 + 2]);
+        float sa = ref_clamp01(src[i * 4 + 3]);
+        float dr = ref_clamp01(dst[i * 4 + 0]);
+        float dg = ref_clamp01(dst[i * 4 + 1]);
+        float db = ref_clamp01(dst[i * 4 + 2]);
+        float da = ref_clamp01(dst[i * 4 + 3]);
+        if (premul) { sr *= sa; sg *= sa; sb *= sa; }
+        float inv = 1.0f - sa;
+        dst[i * 4 + 0] = ref_clamp01(sr + dr * inv);
+        dst[i * 4 + 1] = ref_clamp01(sg + dg * inv);
+        dst[i * 4 + 2] = ref_clamp01(sb + db * inv);
+        dst[i * 4 + 3] = ref_clamp01(sa + da * inv);
+    }
+}
+
+static void ref_mat4_mul(const float a[16], const float b[16], float out[16]) {
+    float tmp[16];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            tmp[c * 4 + r] = a[0 * 4 + r] * b[c * 4 + 0] +
+                             a[1 * 4 + r] * b[c * 4 + 1] +
+                             a[2 * 4 + r] * b[c * 4 + 2] +
+                             a[3 * 4 + r] * b[c * 4 + 3];
+        }
+    }
+    memcpy(out, tmp, sizeof(tmp));
+}
+
+static void ref_mat4_mul_vec4_batch(const float m[16], const float *in4, float *out4, size_t n) {
+    float mc[16];
+    memcpy(mc, m, sizeof(mc));
+    for (size_t i = 0; i < n; i++) {
+        float x = in4[i * 4 + 0], y = in4[i * 4 + 1], z = in4[i * 4 + 2], w = in4[i * 4 + 3];
+        out4[i * 4 + 0] = mc[0] * x + mc[4] * y + mc[8]  * z + mc[12] * w;
+        out4[i * 4 + 1] = mc[1] * x + mc[5] * y + mc[9]  * z + mc[13] * w;
+        out4[i * 4 + 2] = mc[2] * x + mc[6] * y + mc[10] * z + mc[14] * w;
+        out4[i * 4 + 3] = mc[3] * x + mc[7] * y + mc[11] * z + mc[15] * w;
+    }
+}
+
+static void ref_audio_mix_add_f32(float *dst, const float *src, size_t n, float gain) {
+    for (size_t i = 0; i < n; i++) dst[i] += src[i] * gain;
+}
+
+static void ref_audio_peak_rms_f32(const float *l, const float *r, size_t n,
+                                   float *pl, float *pr, float *sl, float *sr) {
+    float p_l = 0.0f, p_r = 0.0f;
+    double s_l = 0.0, s_r = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        if (l) {
+            float a = fabsf(l[i]);
+            if (isfinite(a) && a > p_l) p_l = a;
+            else if (isinf(a)) p_l = INFINITY;
+            s_l += (double)l[i] * (double)l[i];
+        }
+        if (r) {
+            float a = fabsf(r[i]);
+            if (isfinite(a) && a > p_r) p_r = a;
+            else if (isinf(a)) p_r = INFINITY;
+            s_r += (double)r[i] * (double)r[i];
+        }
+    }
+    if (pl) *pl = p_l;
+    if (pr) *pr = p_r;
+    if (sl) *sl = (float)s_l;
+    if (sr) *sr = (float)s_r;
+}
+
+static void ref_fft_butterfly_f32(float *re, float *im, const float *wr, const float *wi, size_t half_len) {
+    for (size_t k = 0; k < half_len; k++) {
+        float ar = re[k], ai = im[k];
+        float br = re[k + half_len], bi = im[k + half_len];
+        float tr = wr[k] * br - wi[k] * bi;
+        float ti = wr[k] * bi + wi[k] * br;
+        re[k]            = ar + tr;
+        im[k]            = ai + ti;
+        re[k + half_len] = ar - tr;
+        im[k + half_len] = ai - ti;
+    }
+}
+
+static uint32_t ref_scan_exclusive_u32(const uint32_t *in, uint32_t *out, size_t n) {
+    uint32_t carry = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t v = in[i];
+        out[i] = carry;
+        carry += v;
+    }
+    return carry;
+}
+
+static void ref_radix_hist4_u32(const uint32_t *keys, size_t n, uint32_t hist[1024]) {
+    memset(hist, 0, 1024 * sizeof(uint32_t));
+    if (!keys) return;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t k = keys[i];
+        hist[0   + (k & 0xFFu)]++;
+        hist[256 + ((k >> 8) & 0xFFu)]++;
+        hist[512 + ((k >> 16) & 0xFFu)]++;
+        hist[768 + ((k >> 24) & 0xFFu)]++;
+    }
+}
+
+static uint64_t ref_fnv1a_u64(const uint8_t *p, size_t n, uint64_t seed) {
+    uint64_t h = seed;
+    if (!p) return h;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 0x100000001b3ULL;
+    }
+    return h;
+}
+
+static size_t ref_find_newlines(const uint8_t *p, size_t n, uint32_t base_offset,
+                                uint32_t *out, size_t max_out) {
+    if (!p || n == 0) return 0;
+    size_t found = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (p[i] == (uint8_t)'\n') {
+            if (out && found < max_out) out[found] = base_offset + (uint32_t)i;
+            found++;
+        }
+    }
+    return found;
+}
+
+static bool ref_ascii_advance_f32(const uint8_t *utf8, size_t len, const float lut[128],
+                                  float letter_spacing, float word_spacing, float *out_adv) {
+    if (len == 0) {
+        if (out_adv) *out_adv = 0.0f;
+        return true;
+    }
+    if (!utf8 || !lut) {
+        if (out_adv) *out_adv = 0.0f;
+        return false;
+    }
+    double adv = 0.0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = utf8[i];
+        if (c >= 0x20u && c <= 0x7Eu) {
+            adv += (double)lut[c];
+            if (c == ' ') adv += (double)word_spacing;
+            if (i + 1 < len) adv += (double)letter_spacing;
+        } else if (c == '\t') {
+            adv += (double)lut[' '] * 4.0;
+        } else {
+            if (out_adv) *out_adv = 0.0f;
+            return false;
+        }
+    }
+    if (out_adv) *out_adv = (adv > 0.0) ? (float)adv : 0.0f;
+    return true;
+}
+
+/* Micro-benchmark helper */
+static volatile uint64_t g_bench_sink = 0;
+static volatile float    g_bench_fsink = 0.0f;
+
+static void run_asm_microbenchmarks(void) {
+    enum { N_BYTES = 16384, N_F32 = 4096, N_U32 = 4096, N_COL = 1024, N_RECT = 4096 };
+    static uint8_t  b_ascii[N_BYTES] __attribute__((aligned(64)));
+    static uint8_t  b_text[N_BYTES]  __attribute__((aligned(64)));
+    static uint8_t  b_zero[N_BYTES]  __attribute__((aligned(64)));
+    static float    f_a[N_F32]       __attribute__((aligned(64)));
+    static float    f_b[N_F32]       __attribute__((aligned(64)));
+    static float    f_out[N_F32]     __attribute__((aligned(64)));
+    static float    c_src[N_COL * 4] __attribute__((aligned(64)));
+    static float    c_dst[N_COL * 4] __attribute__((aligned(64)));
+    static float    rx[N_RECT]       __attribute__((aligned(64)));
+    static float    ry[N_RECT]       __attribute__((aligned(64)));
+    static float    rw[N_RECT]       __attribute__((aligned(64)));
+    static float    rh[N_RECT]       __attribute__((aligned(64)));
+    static uint8_t  vis[N_RECT]      __attribute__((aligned(64)));
+    static uint32_t u_in[N_U32]      __attribute__((aligned(64)));
+    static uint32_t u_out[N_U32]     __attribute__((aligned(64)));
+    static uint32_t hist[1024]       __attribute__((aligned(64)));
+    static uint32_t nl_off[4096]     __attribute__((aligned(64)));
+    static float    fft_re[1024]     __attribute__((aligned(64)));
+    static float    fft_im[1024]     __attribute__((aligned(64)));
+    static float    fft_wr[512]      __attribute__((aligned(64)));
+    static float    fft_wi[512]      __attribute__((aligned(64)));
+    static float    lut[128];
+
+    for (size_t i = 0; i < N_BYTES; i++) {
+        b_ascii[i] = (uint8_t)('a' + (i % 26));
+        b_text[i]  = ((i % 64) == 63) ? (uint8_t)'\n' : (uint8_t)('A' + (i % 26));
+    }
+    for (size_t i = 0; i < N_F32; i++) {
+        f_a[i] = sinf((float)i * 0.01f);
+        f_b[i] = cosf((float)i * 0.02f);
+        f_out[i] = 0.0f;
+        rx[i] = (float)(i % 200) - 20.0f;
+        ry[i] = (float)((i * 7) % 200) - 20.0f;
+        rw[i] = 25.0f;
+        rh[i] = 25.0f;
+        u_in[i] = (uint32_t)(i * 2654435761u + 17u);
+    }
+    for (size_t i = 0; i < N_COL * 4; i++) {
+        c_src[i] = 0.5f;
+        c_dst[i] = 0.25f;
+    }
+    for (size_t i = 0; i < 512; i++) {
+        float ang = -2.0f * 3.14159265f * (float)i / 1024.0f;
+        fft_wr[i] = cosf(ang);
+        fft_wi[i] = sinf(ang);
+        fft_re[i] = 0.1f; fft_re[i + 512] = -0.1f;
+        fft_im[i] = 0.2f; fft_im[i + 512] = -0.2f;
+    }
+    for (size_t i = 0; i < 128; i++) lut[i] = 7.5f + (float)(i & 7) * 0.25f;
+    float mA[16] = {1,0.1f,0,0, 0,1,0.2f,0, 0,0,1,0, 10,20,30,1};
+    float mB[16] = {1,0,0.3f,0, 0.1f,1,0,0, 0,0.2f,1,0, -5,4,2,1};
+    float mO[16] = {0};
+
+    printf("\n=== ARM64 NEON ASM Microbenchmarks (19 Kernels) ===\n");
+
+    const int ITERS = 4000;
+    uint64_t t0, t1, t2, t3;
+
+    /* is_ascii */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += ref_is_ascii(b_ascii, N_BYTES);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += mf_asm_is_ascii(b_ascii, N_BYTES);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_is_ascii            : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_BYTES * ITERS / (double)(t3 - t2),
+           (double)N_BYTES * ITERS / (double)(t1 - t0));
+
+    /* minmax_f32 */
+    float mn = 0, mx = 0;
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) { ref_minmax_f32(f_a, N_F32, &mn, &mx); g_bench_fsink += mx - mn; }
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) { mf_asm_minmax_f32(f_a, N_F32, &mn, &mx); g_bench_fsink += mx - mn; }
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_minmax_f32          : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_F32 * 4.0 * ITERS / (double)(t3 - t2),
+           (double)N_F32 * 4.0 * ITERS / (double)(t1 - t0));
+
+    /* dot_f32 */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_fsink += ref_dot_f32(f_a, f_b, N_F32);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_fsink += mf_asm_dot_f32(f_a, f_b, N_F32);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_dot_f32             : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_F32 * 8.0 * ITERS / (double)(t3 - t2),
+           (double)N_F32 * 8.0 * ITERS / (double)(t1 - t0));
+
+    /* cull_rects_aabb */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += ref_cull_rects_aabb(rx, ry, rw, rh, N_RECT, 0, 0, 100, 100, vis);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += mf_asm_cull_rects_aabb(rx, ry, rw, rh, N_RECT, 0, 0, 100, 100, vis);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_cull_rects_aabb     : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_RECT * 17.0 * ITERS / (double)(t3 - t2),
+           (double)N_RECT * 17.0 * ITERS / (double)(t1 - t0));
+
+    /* lerp_f32 */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) ref_lerp_f32(f_a, f_b, f_out, N_F32, 0.35f);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_lerp_f32(f_a, f_b, f_out, N_F32, 0.35f);
+    t3 = mf_time_now_ns();
+    g_bench_fsink += f_out[0];
+    printf("  mf_asm_lerp_f32            : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_F32 * 12.0 * ITERS / (double)(t3 - t2),
+           (double)N_F32 * 12.0 * ITERS / (double)(t1 - t0));
+
+    /* premultiply_rgba_f32 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_premultiply_rgba_f32(c_dst, N_COL);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_premultiply_rgba_f32: %6.1f GB/s\n",
+           (double)N_COL * 32.0 * ITERS / (double)(t3 - t2));
+
+    /* alpha_blend_rgba_f32 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_alpha_blend_rgba_f32(c_src, c_dst, N_COL, true);
+    t3 = mf_time_now_ns();
+    g_bench_fsink += c_dst[0];
+    printf("  mf_asm_alpha_blend_rgba_f32: %6.1f GB/s\n",
+           (double)N_COL * 48.0 * ITERS / (double)(t3 - t2));
+
+    /* mat4_mul */
+    const int MAT_ITERS = 200000;
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < MAT_ITERS; it++) { mf_asm_mat4_mul(mA, mB, mO); mA[0] = mO[0]; }
+    t3 = mf_time_now_ns();
+    g_bench_fsink += mO[12];
+    printf("  mf_asm_mat4_mul            : %6.2f ns/op\n",
+           (double)(t3 - t2) / (double)MAT_ITERS);
+
+    /* mat4_mul_vec4_batch */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_mat4_mul_vec4_batch(mB, c_src, c_dst, N_COL);
+    t3 = mf_time_now_ns();
+    g_bench_fsink += c_dst[0];
+    printf("  mf_asm_mat4_mul_vec4_batch : %6.1f GB/s\n",
+           (double)N_COL * 32.0 * ITERS / (double)(t3 - t2));
+
+    /* audio_mix_add_f32 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_audio_mix_add_f32(f_out, f_a, N_F32, 0.5f);
+    t3 = mf_time_now_ns();
+    g_bench_fsink += f_out[0];
+    printf("  mf_asm_audio_mix_add_f32   : %6.1f GB/s\n",
+           (double)N_F32 * 12.0 * ITERS / (double)(t3 - t2));
+
+    /* audio_peak_rms_f32 */
+    float pl, pr, sl, sr;
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) { mf_asm_audio_peak_rms_f32(f_a, f_b, N_F32, &pl, &pr, &sl, &sr); g_bench_fsink += pl + sl; }
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_audio_peak_rms_f32  : %6.1f GB/s\n",
+           (double)N_F32 * 8.0 * ITERS / (double)(t3 - t2));
+
+    /* fft_butterfly_f32 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS * 4; it++) mf_asm_fft_butterfly_f32(fft_re, fft_im, fft_wr, fft_wi, 512);
+    t3 = mf_time_now_ns();
+    g_bench_fsink += fft_re[0];
+    printf("  mf_asm_fft_butterfly_f32   : %6.1f GB/s  (%5.1f ns / 512-bfly)\n",
+           (double)512 * 40.0 * (ITERS * 4) / (double)(t3 - t2),
+           (double)(t3 - t2) / (double)(ITERS * 4));
+
+    /* scan_exclusive_u32 */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += ref_scan_exclusive_u32(u_in, u_out, N_U32);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += mf_asm_scan_exclusive_u32(u_in, u_out, N_U32);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_scan_exclusive_u32  : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_U32 * 8.0 * ITERS / (double)(t3 - t2),
+           (double)N_U32 * 8.0 * ITERS / (double)(t1 - t0));
+
+    /* radix_hist4_u32 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) { mf_asm_radix_hist4_u32(u_in, N_U32, hist); g_bench_sink += hist[0]; }
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_radix_hist4_u32     : %6.1f GB/s\n",
+           (double)N_U32 * 4.0 * ITERS / (double)(t3 - t2));
+
+    /* fnv1a_u64 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS / 4; it++) g_bench_sink += mf_asm_fnv1a_u64(b_ascii, N_BYTES, 14695981039346656037ULL);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_fnv1a_u64           : %6.2f GB/s\n",
+           (double)N_BYTES * (ITERS / 4) / (double)(t3 - t2));
+
+    /* find_newlines */
+    t0 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += ref_find_newlines(b_text, N_BYTES, 0, nl_off, 4096);
+    t1 = mf_time_now_ns();
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) g_bench_sink += mf_asm_find_newlines(b_text, N_BYTES, 0, nl_off, 4096);
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_find_newlines       : %6.1f GB/s  (scalar: %5.1f GB/s)\n",
+           (double)N_BYTES * ITERS / (double)(t3 - t2),
+           (double)N_BYTES * ITERS / (double)(t1 - t0));
+
+    /* ascii_advance_f32 */
+    float adv_out = 0.0f;
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS * 4; it++) {
+        mf_asm_ascii_advance_f32(b_ascii, 256, lut, 0.5f, 1.0f, &adv_out);
+        g_bench_fsink += adv_out;
+    }
+    t3 = mf_time_now_ns();
+    printf("  mf_asm_ascii_advance_f32   : %6.2f GB/s  (%5.1f ns / 256B)\n",
+           (double)256 * (ITERS * 4) / (double)(t3 - t2),
+           (double)(t3 - t2) / (double)(ITERS * 4));
+
+    /* mem_zero_128 */
+    t2 = mf_time_now_ns();
+    for (int it = 0; it < ITERS; it++) mf_asm_mem_zero_128(b_zero, N_BYTES);
+    t3 = mf_time_now_ns();
+    g_bench_sink += b_zero[0];
+    printf("  mf_asm_mem_zero_128        : %6.1f GB/s\n",
+           (double)N_BYTES * ITERS / (double)(t3 - t2));
+    printf("===================================================\n\n");
+}
+#endif
+
 int main(void) {
     /* 1. Oklab & sRGB Color Ops */
     MfColor4 srgb = { 0.72f, 0.31f, 0.89f, 0.85f };
@@ -168,25 +656,49 @@ int main(void) {
     CHECK(mf_abi_version() == MF_ABI_VERSION && mf_abi_is_compatible(), "mf_abi_version matches header");
 
 #if defined(__aarch64__) || defined(_M_ARM64)
-    /* 9. Hand-Tuned ARM64 NEON ASM vs Zig Parity across all tail lengths + NaN handling */
-    const size_t lens[] = { 0, 1, 3, 4, 7, 15, 16, 17, 63, 64, 65, 1025 };
+    /* 9. Exhaustive 19-Kernel ARM64 NEON ASM vs Scalar Reference Parity */
+    const size_t lens[] = {
+        0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 1025
+    };
     const size_t num_lens = sizeof(lens) / sizeof(lens[0]);
 
     static float buf_a[1040];
     static float buf_b[1040];
     static float buf_mm[1040];
+    static float buf_out_asm[1040];
+    static float buf_out_ref[1040];
     static uint8_t buf_ascii[1040];
+    static uint8_t buf_nl[1040];
     static float rx[1040], ry[1040], rw[1040], rh[1040];
     static MfRect aos_rects[1040];
-    static uint8_t vis_asm[1040], vis_zig[1040], vis_aos[1040];
+    static uint8_t vis_asm[1040], vis_ref[1040], vis_zig[1040], vis_aos[1040];
+    static float rgba_src[1040 * 4];
+    static float rgba_dst_asm[1040 * 4];
+    static float rgba_dst_ref[1040 * 4];
+    static uint32_t u32_in[1040];
+    static uint32_t u32_out_asm[1040];
+    static uint32_t u32_out_ref[1040];
+    static float fft_re_asm[2080], fft_im_asm[2080];
+    static float fft_re_ref[2080], fft_im_ref[2080];
+    static float fft_wr[1040], fft_wi[1040];
+    static float adv_lut[128];
+
+    for (size_t i = 0; i < 128; i++) {
+        adv_lut[i] = 4.25f + (float)(i % 13) * 0.5f;
+    }
+    adv_lut[' '] = 3.75f;
 
     for (size_t i = 0; i < 1040; i++) {
         buf_a[i] = sinf((float)(i + 1) * 0.137f) * 10.0f;
         buf_b[i] = cosf((float)(i + 1) * 0.271f) * 5.0f;
-        buf_mm[i] = ((i % 19) == 7) ? NAN : (sinf((float)(i + 1) * 0.23f) * 250.0f - 17.5f);
-        buf_ascii[i] = (uint8_t)(' ' + (i % 95));
+        if ((i % 23) == 7)       buf_mm[i] = NAN;
+        else if ((i % 29) == 11) buf_mm[i] = INFINITY;
+        else if ((i % 31) == 13) buf_mm[i] = -INFINITY;
+        else                     buf_mm[i] = sinf((float)(i + 1) * 0.23f) * 250.0f - 17.5f;
 
-        /* Deterministic mix of inside, outside, touching, zero-size, and NaN rects */
+        buf_ascii[i] = (uint8_t)(' ' + (i % 95));
+        buf_nl[i] = ((i % 17) == 0 || (i % 63) == 62 || (i % 64) == 0) ? (uint8_t)'\n' : (uint8_t)('a' + (i % 26));
+
         if ((i % 29) == 13) {
             rx[i] = NAN; ry[i] = 20.0f; rw[i] = 10.0f; rh[i] = 10.0f;
         } else if ((i % 11) == 5) {
@@ -198,67 +710,349 @@ int main(void) {
             rh[i] = (float)((i * 17 % 40) + 1);
         }
         aos_rects[i] = (MfRect){ rx[i], ry[i], rw[i], rh[i] };
+
+        /* Mix of normal, out-of-range, and NaN/Inf RGBA values */
+        for (int c = 0; c < 4; c++) {
+            float v = 0.5f + 0.7f * sinf((float)(i * 4 + c) * 0.31f);
+            if (i == 3 && c == 0) v = NAN;
+            if (i == 5 && c == 1) v = INFINITY;
+            if (i == 7 && c == 2) v = -INFINITY;
+            rgba_src[i * 4 + c] = v;
+        }
+        u32_in[i] = (uint32_t)(i * 2654435761u + 0x10203041u);
+        float ang = -2.0f * 3.14159265f * (float)i / 1040.0f;
+        fft_wr[i] = cosf(ang);
+        fft_wi[i] = sinf(ang);
     }
 
     for (size_t li = 0; li < num_lens; li++) {
         size_t n = lens[li];
 
-        /* 9a. minmax_f32 parity (with scattered NaNs) */
-        float z_mn = 123.0f, z_mx = -123.0f;
-        float a_mn = 456.0f, a_mx = -456.0f;
-        bool z_ok = mf_simd_minmax_f32(buf_mm, n, &z_mn, &z_mx);
+        /* 1. minmax_f32 parity (NaN + +/-Inf skipping) */
+        float r_mn = 111.0f, r_mx = -111.0f;
+        float a_mn = 222.0f, a_mx = -222.0f;
+        float z_mn = 333.0f, z_mx = -333.0f;
+        bool r_ok = ref_minmax_f32(buf_mm, n, &r_mn, &r_mx);
         bool a_ok = mf_asm_minmax_f32(buf_mm, n, &a_mn, &a_mx);
-        CHECK(z_ok == a_ok, "ASM vs Zig minmax_f32 bool parity");
-        if (z_ok) {
-            CHECK(a_mn == z_mn && a_mx == z_mx, "ASM vs Zig minmax_f32 exact value parity");
+        bool z_ok = mf_simd_minmax_f32(buf_mm, n, &z_mn, &z_mx);
+        CHECK(a_ok == r_ok && z_ok == r_ok, "ASM vs scalar/SIMD minmax_f32 bool parity");
+        if (r_ok) {
+            CHECK(a_mn == r_mn && a_mx == r_mx && z_mn == r_mn && z_mx == r_mx,
+                  "ASM vs scalar/SIMD minmax_f32 exact value parity");
         }
 
-        /* 9b. dot_f32 parity */
-        float z_dot = mf_simd_dot_f32(buf_a, buf_b, n);
+        /* 2. dot_f32 parity */
+        float r_dot = ref_dot_f32(buf_a, buf_b, n);
         float a_dot = mf_asm_dot_f32(buf_a, buf_b, n);
-        float tol = 1e-3f * (1.0f + fabsf(z_dot));
-        CHECK(fabsf(a_dot - z_dot) <= tol, "ASM vs Zig dot_f32 parity");
+        float z_dot = mf_simd_dot_f32(buf_a, buf_b, n);
+        float dot_tol = 1e-3f * (1.0f + fabsf(r_dot));
+        CHECK(fabsf(a_dot - r_dot) <= dot_tol && fabsf(z_dot - r_dot) <= dot_tol,
+              "ASM vs scalar/SIMD dot_f32 parity");
 
-        /* 9c. is_ascii parity (pure ASCII + injected non-ASCII at start/mid/end) */
-        CHECK(mf_asm_is_ascii(buf_ascii, n) == mf_simd_is_ascii(buf_ascii, n),
-              "ASM vs Zig is_ascii true parity");
-        CHECK(mf_asm_is_ascii(buf_ascii, n) == true, "ASM is_ascii true on pure ASCII");
+        /* 3. is_ascii parity (128B/iter + tails + probes) */
+        CHECK(mf_asm_is_ascii(buf_ascii, n) == ref_is_ascii(buf_ascii, n) &&
+              mf_simd_is_ascii(buf_ascii, n) == true,
+              "ASM vs scalar is_ascii true parity");
         if (n > 0) {
             size_t probes[3] = { 0, n / 2, n - 1 };
             for (int p = 0; p < 3; p++) {
                 size_t idx = probes[p];
                 uint8_t saved = buf_ascii[idx];
                 buf_ascii[idx] = 0x80;
-                bool z_asc = mf_simd_is_ascii(buf_ascii, n);
                 bool a_asc = mf_asm_is_ascii(buf_ascii, n);
+                bool z_asc = mf_simd_is_ascii(buf_ascii, n);
                 buf_ascii[idx] = saved;
-                CHECK(!a_asc && a_asc == z_asc, "ASM vs Zig is_ascii detects 0x80");
+                CHECK(!a_asc && !z_asc, "ASM vs scalar is_ascii detects 0x80");
             }
         }
 
-        /* 9d. cull_rects_aabb parity (ASM SoA vs Zig SoA vs Zig AoS) */
+        /* 4. cull_rects_aabb parity (8-wide + 4-wide + scalar) */
         memset(vis_asm, 0xCC, n);
+        memset(vis_ref, 0xBB, n);
         memset(vis_zig, 0xDD, n);
         memset(vis_aos, 0xEE, n);
         MfRect clip_p = { 10.0f, 10.0f, 100.0f, 100.0f };
         size_t c_asm = mf_asm_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, vis_asm);
+        size_t c_ref = ref_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, vis_ref);
         size_t c_zig = mf_simd_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, vis_zig);
         size_t c_aos = mf_simd_cull_rects(aos_rects, n, clip_p, vis_aos);
-        CHECK(c_asm == c_zig && c_asm == c_aos, "ASM vs Zig cull_rects_aabb count parity");
+        CHECK(c_asm == c_ref && c_asm == c_zig && c_asm == c_aos,
+              "ASM vs scalar/SIMD cull_rects_aabb count parity");
         if (n > 0) {
-            CHECK(memcmp(vis_asm, vis_zig, n) == 0 && memcmp(vis_asm, vis_aos, n) == 0,
-                  "ASM vs Zig cull_rects_aabb mask byte-for-byte parity");
+            CHECK(memcmp(vis_asm, vis_ref, n) == 0 &&
+                  memcmp(vis_asm, vis_zig, n) == 0 &&
+                  memcmp(vis_asm, vis_aos, n) == 0,
+                  "ASM vs scalar/SIMD cull_rects_aabb byte parity");
         }
-        CHECK(mf_asm_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, NULL) == c_asm,
-              "ASM cull_rects_aabb accepts NULL out_vis");
+        CHECK(mf_asm_cull_rects_aabb(rx, ry, rw, rh, n, 10.0f, 10.0f, 100.0f, 100.0f, NULL) == c_ref,
+              "ASM cull_rects_aabb NULL out_vis");
+
+        /* 6. lerp_f32 parity (out-of-place + in-place out==a and out==b) */
+        ref_lerp_f32(buf_a, buf_b, buf_out_ref, n, 0.37f);
+        mf_asm_lerp_f32(buf_a, buf_b, buf_out_asm, n, 0.37f);
+        for (size_t i = 0; i < n; i++) {
+            CHECK(fabsf(buf_out_asm[i] - buf_out_ref[i]) < 1e-4f, "ASM lerp_f32 parity");
+        }
+        memcpy(buf_out_asm, buf_a, n * sizeof(float));
+        mf_asm_lerp_f32(buf_out_asm, buf_b, buf_out_asm, n, 0.37f);
+        for (size_t i = 0; i < n; i++) {
+            CHECK(fabsf(buf_out_asm[i] - buf_out_ref[i]) < 1e-4f, "ASM lerp_f32 in-place out==a");
+        }
+        memcpy(buf_out_asm, buf_b, n * sizeof(float));
+        mf_asm_lerp_f32(buf_a, buf_out_asm, buf_out_asm, n, 0.37f);
+        for (size_t i = 0; i < n; i++) {
+            CHECK(fabsf(buf_out_asm[i] - buf_out_ref[i]) < 1e-4f, "ASM lerp_f32 in-place out==b");
+        }
+
+        /* 7. premultiply_rgba_f32 parity */
+        memcpy(rgba_dst_asm, rgba_src, n * 4 * sizeof(float));
+        memcpy(rgba_dst_ref, rgba_src, n * 4 * sizeof(float));
+        mf_asm_premultiply_rgba_f32(rgba_dst_asm, n);
+        ref_premultiply_rgba_f32(rgba_dst_ref, n);
+        for (size_t i = 0; i < n * 4; i++) {
+            CHECK(fabsf(rgba_dst_asm[i] - rgba_dst_ref[i]) < 1e-5f, "ASM premultiply_rgba_f32 parity");
+        }
+
+        /* 8. alpha_blend_rgba_f32 parity (both premul=true and premul=false + in-place src==dst) */
+        for (int pm = 0; pm <= 1; pm++) {
+            for (size_t i = 0; i < n * 4; i++) {
+                float dv = 0.4f + 0.3f * cosf((float)i * 0.19f);
+                rgba_dst_asm[i] = dv;
+                rgba_dst_ref[i] = dv;
+            }
+            mf_asm_alpha_blend_rgba_f32(rgba_src, rgba_dst_asm, n, pm != 0);
+            ref_alpha_blend_rgba_f32(rgba_src, rgba_dst_ref, n, pm != 0);
+            for (size_t i = 0; i < n * 4; i++) {
+                CHECK(fabsf(rgba_dst_asm[i] - rgba_dst_ref[i]) < 1e-5f, "ASM alpha_blend_rgba_f32 parity");
+            }
+        }
+        /* In-place src == dst */
+        memcpy(rgba_dst_asm, rgba_src, n * 4 * sizeof(float));
+        memcpy(rgba_dst_ref, rgba_src, n * 4 * sizeof(float));
+        mf_asm_alpha_blend_rgba_f32(rgba_dst_asm, rgba_dst_asm, n, true);
+        ref_alpha_blend_rgba_f32(rgba_dst_ref, rgba_dst_ref, n, true);
+        for (size_t i = 0; i < n * 4; i++) {
+            CHECK(fabsf(rgba_dst_asm[i] - rgba_dst_ref[i]) < 1e-5f, "ASM alpha_blend_rgba_f32 in-place");
+        }
+
+        /* 10. mat4_mul_vec4_batch parity (+ in-place out4 == in4) */
+        {
+            const float mat[16] = {
+                1.2f, -0.3f, 0.5f, 0.0f,
+                0.4f,  0.9f,-0.2f, 0.1f,
+               -0.6f,  0.2f, 1.1f,-0.05f,
+               12.5f, -7.25f, 3.0f, 1.0f
+            };
+            mf_asm_mat4_mul_vec4_batch(mat, rgba_src, rgba_dst_asm, n);
+            ref_mat4_mul_vec4_batch(mat, rgba_src, rgba_dst_ref, n);
+            for (size_t i = 0; i < n * 4; i++) {
+                if (isnan(rgba_dst_ref[i])) CHECK(isnan(rgba_dst_asm[i]), "mat4_vec4 NaN parity");
+                else if (isinf(rgba_dst_ref[i])) CHECK(isinf(rgba_dst_asm[i]), "mat4_vec4 Inf parity");
+                else CHECK(fabsf(rgba_dst_asm[i] - rgba_dst_ref[i]) < 1e-4f, "ASM mat4_mul_vec4_batch parity");
+            }
+            /* In-place */
+            memcpy(rgba_dst_asm, rgba_src, n * 4 * sizeof(float));
+            mf_asm_mat4_mul_vec4_batch(mat, rgba_dst_asm, rgba_dst_asm, n);
+            for (size_t i = 0; i < n * 4; i++) {
+                if (isnan(rgba_dst_ref[i])) CHECK(isnan(rgba_dst_asm[i]), "mat4_vec4 in-place NaN parity");
+                else if (isinf(rgba_dst_ref[i])) CHECK(isinf(rgba_dst_asm[i]), "mat4_vec4 in-place Inf parity");
+                else CHECK(fabsf(rgba_dst_asm[i] - rgba_dst_ref[i]) < 1e-4f, "ASM mat4_mul_vec4_batch in-place");
+            }
+        }
+
+        /* 11. audio_mix_add_f32 parity (+ in-place dst == src) */
+        memcpy(buf_out_asm, buf_a, n * sizeof(float));
+        memcpy(buf_out_ref, buf_a, n * sizeof(float));
+        mf_asm_audio_mix_add_f32(buf_out_asm, buf_b, n, 0.725f);
+        ref_audio_mix_add_f32(buf_out_ref, buf_b, n, 0.725f);
+        for (size_t i = 0; i < n; i++) {
+            CHECK(fabsf(buf_out_asm[i] - buf_out_ref[i]) < 1e-4f, "ASM audio_mix_add_f32 parity");
+        }
+        memcpy(buf_out_asm, buf_a, n * sizeof(float));
+        memcpy(buf_out_ref, buf_a, n * sizeof(float));
+        mf_asm_audio_mix_add_f32(buf_out_asm, buf_out_asm, n, 0.725f);
+        ref_audio_mix_add_f32(buf_out_ref, buf_out_ref, n, 0.725f);
+        for (size_t i = 0; i < n; i++) {
+            CHECK(fabsf(buf_out_asm[i] - buf_out_ref[i]) < 1e-4f, "ASM audio_mix_add_f32 in-place");
+        }
+
+        /* 12. audio_peak_rms_f32 parity (stereo + mono L + mono R) */
+        {
+            float apl, apr, asl, asr, rpl, rpr, rsl, rsr;
+            mf_asm_audio_peak_rms_f32(buf_a, buf_b, n, &apl, &apr, &asl, &asr);
+            ref_audio_peak_rms_f32(buf_a, buf_b, n, &rpl, &rpr, &rsl, &rsr);
+            CHECK(fabsf(apl - rpl) < 1e-5f && fabsf(apr - rpr) < 1e-5f, "ASM audio_peak_rms stereo peak parity");
+            CHECK(fabsf(asl - rsl) <= 1e-3f * (1.0f + rsl) && fabsf(asr - rsr) <= 1e-3f * (1.0f + rsr),
+                  "ASM audio_peak_rms stereo sumsq parity");
+
+            mf_asm_audio_peak_rms_f32(buf_a, NULL, n, &apl, &apr, &asl, &asr);
+            CHECK(fabsf(apl - rpl) < 1e-5f && apr == 0.0f && asr == 0.0f &&
+                  fabsf(asl - rsl) <= 1e-3f * (1.0f + rsl), "ASM audio_peak_rms mono L parity");
+
+            mf_asm_audio_peak_rms_f32(NULL, buf_b, n, &apl, &apr, &asl, &asr);
+            CHECK(apl == 0.0f && asl == 0.0f && fabsf(apr - rpr) < 1e-5f &&
+                  fabsf(asr - rsr) <= 1e-3f * (1.0f + rsr), "ASM audio_peak_rms mono R parity");
+        }
+
+        /* 13. fft_butterfly_f32 parity */
+        if (n <= 1025) {
+            for (size_t i = 0; i < 2 * n; i++) {
+                float vr = sinf((float)(i + 1) * 0.17f);
+                float vi = cosf((float)(i + 1) * 0.29f);
+                fft_re_asm[i] = fft_re_ref[i] = vr;
+                fft_im_asm[i] = fft_im_ref[i] = vi;
+            }
+            mf_asm_fft_butterfly_f32(fft_re_asm, fft_im_asm, fft_wr, fft_wi, n);
+            ref_fft_butterfly_f32(fft_re_ref, fft_im_ref, fft_wr, fft_wi, n);
+            for (size_t i = 0; i < 2 * n; i++) {
+                CHECK(fabsf(fft_re_asm[i] - fft_re_ref[i]) < 1e-5f &&
+                      fabsf(fft_im_asm[i] - fft_im_ref[i]) < 1e-5f,
+                      "ASM fft_butterfly_f32 parity");
+            }
+        }
+
+        /* 14. scan_exclusive_u32 parity (out-of-place + in-place + wrapping overflow) */
+        {
+            uint32_t s_asm = mf_asm_scan_exclusive_u32(u32_in, u32_out_asm, n);
+            uint32_t s_ref = ref_scan_exclusive_u32(u32_in, u32_out_ref, n);
+            CHECK(s_asm == s_ref, "ASM scan_exclusive_u32 total parity");
+            if (n > 0) CHECK(memcmp(u32_out_asm, u32_out_ref, n * sizeof(uint32_t)) == 0,
+                             "ASM scan_exclusive_u32 exact output parity");
+
+            memcpy(u32_out_asm, u32_in, n * sizeof(uint32_t));
+            uint32_t s_ip = mf_asm_scan_exclusive_u32(u32_out_asm, u32_out_asm, n);
+            CHECK(s_ip == s_ref, "ASM scan_exclusive_u32 in-place total parity");
+            if (n > 0) CHECK(memcmp(u32_out_asm, u32_out_ref, n * sizeof(uint32_t)) == 0,
+                             "ASM scan_exclusive_u32 in-place output parity");
+        }
+
+        /* 15. radix_hist4_u32 parity (pre-filled garbage verifies zeroing) */
+        {
+            uint32_t h_asm[1024], h_ref[1024];
+            memset(h_asm, 0xAB, sizeof(h_asm));
+            mf_asm_radix_hist4_u32(u32_in, n, h_asm);
+            ref_radix_hist4_u32(u32_in, n, h_ref);
+            CHECK(memcmp(h_asm, h_ref, sizeof(h_asm)) == 0, "ASM radix_hist4_u32 exact parity");
+        }
+
+        /* 16. fnv1a_u64 parity */
+        {
+            uint64_t seed = 14695981039346656037ULL;
+            uint64_t h_asm = mf_asm_fnv1a_u64(buf_ascii, n, seed);
+            uint64_t h_ref = ref_fnv1a_u64(buf_ascii, n, seed);
+            CHECK(h_asm == h_ref, "ASM fnv1a_u64 exact bit parity");
+        }
+
+        /* 17. find_newlines parity (full, truncated with canary, and NULL out_offsets) */
+        {
+            uint32_t o_asm[1044], o_ref[1044];
+            memset(o_asm, 0xCC, sizeof(o_asm));
+            memset(o_ref, 0xCC, sizeof(o_ref));
+            uint32_t base_off = 4200u;
+            size_t cnt_asm = mf_asm_find_newlines(buf_nl, n, base_off, o_asm, 1040);
+            size_t cnt_ref = ref_find_newlines(buf_nl, n, base_off, o_ref, 1040);
+            CHECK(cnt_asm == cnt_ref, "ASM find_newlines count parity");
+            if (cnt_ref > 0) {
+                CHECK(memcmp(o_asm, o_ref, cnt_ref * sizeof(uint32_t)) == 0,
+                      "ASM find_newlines exact offsets parity");
+            }
+            /* Count-only NULL out_offsets */
+            CHECK(mf_asm_find_newlines(buf_nl, n, base_off, NULL, 1040) == cnt_ref,
+                  "ASM find_newlines NULL out_offsets counts accurately");
+            /* Truncated max_out with canary guard */
+            if (cnt_ref >= 3) {
+                uint32_t trunc_buf[4] = { 0, 0, 0xDEADBEEFu, 0xCAFEBABEu };
+                size_t cnt_tr = mf_asm_find_newlines(buf_nl, n, base_off, trunc_buf, 2);
+                CHECK(cnt_tr == cnt_ref && trunc_buf[0] == o_ref[0] && trunc_buf[1] == o_ref[1] &&
+                      trunc_buf[2] == 0xDEADBEEFu && trunc_buf[3] == 0xCAFEBABEu,
+                      "ASM find_newlines respects max_out without overrun");
+            }
+        }
+
+        /* 18. ascii_advance_f32 parity (pure printable + with tabs) */
+        {
+            float adv_a = -1.0f, adv_r = -2.0f;
+            bool ok_a = mf_asm_ascii_advance_f32(buf_ascii, n, adv_lut, 0.35f, 1.25f, &adv_a);
+            bool ok_r = ref_ascii_advance_f32(buf_ascii, n, adv_lut, 0.35f, 1.25f, &adv_r);
+            CHECK(ok_a == ok_r && ok_a == true, "ASM ascii_advance_f32 bool parity");
+            CHECK(fabsf(adv_a - adv_r) <= 1e-3f * (1.0f + adv_r), "ASM ascii_advance_f32 value parity");
+
+            if (n >= 3) {
+                uint8_t saved = buf_ascii[n / 2];
+                buf_ascii[n / 2] = '\t';
+                ok_a = mf_asm_ascii_advance_f32(buf_ascii, n, adv_lut, 0.35f, 1.25f, &adv_a);
+                ok_r = ref_ascii_advance_f32(buf_ascii, n, adv_lut, 0.35f, 1.25f, &adv_r);
+                buf_ascii[n / 2] = saved;
+                CHECK(ok_a == ok_r && ok_a == true && fabsf(adv_a - adv_r) <= 1e-3f * (1.0f + adv_r),
+                      "ASM ascii_advance_f32 tab parity");
+            }
+        }
+
+        /* 19. mem_zero_128 parity with guard canaries */
+        {
+            uint8_t zbuf[1056];
+            memset(zbuf, 0x5A, sizeof(zbuf));
+            size_t off = (li % 15) + 1; /* misaligned start + 1-byte left canary */
+            mf_asm_mem_zero_128(zbuf + off, n);
+            for (size_t i = 0; i < off; i++) CHECK(zbuf[i] == 0x5A, "mem_zero_128 left canary intact");
+            for (size_t i = 0; i < n; i++)   CHECK(zbuf[off + i] == 0, "mem_zero_128 zeroed byte");
+            for (size_t i = off + n; i < sizeof(zbuf); i++) CHECK(zbuf[i] == 0x5A, "mem_zero_128 right canary intact");
+        }
     }
 
-    /* NaN & NULL safety edge cases for all 5 ASM kernels */
+    /* 9b. mat4_mul exact parity + aliasing (out==a, out==b, out==a==b) + NULL */
+    {
+        const float mA[16] = {
+            1.0f, 2.0f, 3.0f, 4.0f,
+           -1.5f, 0.5f, 2.5f,-0.5f,
+            0.25f,-3.0f, 1.0f, 0.75f,
+           10.0f,-20.0f, 5.0f, 1.0f
+        };
+        const float mB[16] = {
+            0.5f,-1.0f, 2.0f, 0.0f,
+            3.0f, 0.25f,-0.5f, 1.0f,
+           -2.0f, 1.5f, 0.75f,-0.25f,
+            4.0f,-6.0f, 8.0f, 1.0f
+        };
+        float o_asm[16], o_ref[16], alias_a[16], alias_b[16], alias_self[16], self_ref[16];
+        mf_asm_mat4_mul(mA, mB, o_asm);
+        ref_mat4_mul(mA, mB, o_ref);
+        memcpy(alias_a, mA, sizeof(mA));
+        mf_asm_mat4_mul(alias_a, mB, alias_a);
+        memcpy(alias_b, mB, sizeof(mB));
+        mf_asm_mat4_mul(mA, alias_b, alias_b);
+        memcpy(alias_self, mA, sizeof(mA));
+        mf_asm_mat4_mul(alias_self, alias_self, alias_self);
+        ref_mat4_mul(mA, mA, self_ref);
+        for (int i = 0; i < 16; i++) {
+            CHECK(fabsf(o_asm[i] - o_ref[i]) < 1e-4f, "ASM mat4_mul parity");
+            CHECK(fabsf(alias_a[i] - o_ref[i]) < 1e-4f, "ASM mat4_mul out==a alias");
+            CHECK(fabsf(alias_b[i] - o_ref[i]) < 1e-4f, "ASM mat4_mul out==b alias");
+            CHECK(fabsf(alias_self[i] - self_ref[i]) < 1e-4f, "ASM mat4_mul out==a==b alias");
+        }
+        /* mat4_mul_vec4_batch with out4 == mat aliasing */
+        float mat_alias[16];
+        memcpy(mat_alias, mA, sizeof(mA));
+        float v4_ref[16];
+        ref_mat4_mul_vec4_batch(mA, mB, v4_ref, 4);
+        mf_asm_mat4_mul_vec4_batch(mat_alias, mB, mat_alias, 4);
+        for (int i = 0; i < 16; i++) {
+            CHECK(fabsf(mat_alias[i] - v4_ref[i]) < 1e-4f, "ASM mat4_mul_vec4_batch out4==mat alias");
+        }
+        mf_asm_mat4_mul(NULL, mB, o_asm);
+        mf_asm_mat4_mul(mA, NULL, o_asm);
+        mf_asm_mat4_mul(mA, mB, NULL);
+        mf_asm_mat4_mul_vec4_batch(NULL, mB, o_asm, 4);
+        mf_asm_mat4_mul_vec4_batch(mA, NULL, o_asm, 4);
+        mf_asm_mat4_mul_vec4_batch(mA, mB, NULL, 4);
+    }
+
+    /* 9c. Exhaustive NULL, NaN/Inf, unaligned & rejection edge cases for all 19 kernels */
     {
         float all_nan_17[17];
-        for (int i = 0; i < 17; i++) all_nan_17[i] = NAN;
+        for (int i = 0; i < 17; i++) all_nan_17[i] = (i % 3 == 0) ? NAN : ((i % 3 == 1) ? INFINITY : -INFINITY);
         float mn2 = 0.0f, mx2 = 0.0f;
-        CHECK(!mf_asm_minmax_f32(all_nan_17, 17, &mn2, &mx2), "ASM minmax_f32 false on all-NaN");
+        CHECK(!mf_asm_minmax_f32(all_nan_17, 17, &mn2, &mx2), "ASM minmax_f32 false on all-NaN/Inf");
         all_nan_17[16] = -42.25f;
         CHECK(mf_asm_minmax_f32(all_nan_17, 17, &mn2, &mx2) && mn2 == -42.25f && mx2 == -42.25f,
               "ASM minmax_f32 finds lone finite element in scalar tail");
@@ -268,6 +1062,7 @@ int main(void) {
         CHECK(mf_asm_dot_f32(NULL, buf_b, 16) == 0.0f && mf_asm_dot_f32(buf_a, NULL, 16) == 0.0f,
               "ASM dot_f32 NULL safe");
         CHECK(mf_asm_is_ascii(NULL, 16) && mf_asm_is_ascii(buf_ascii, 0), "ASM is_ascii NULL/0 safe");
+
         /* Unaligned ASCII offsets 0..15 with 0x80 sweep across 131 bytes */
         uint8_t unaligned_buf[148];
         memset(unaligned_buf, 'Z', sizeof(unaligned_buf));
@@ -276,6 +1071,10 @@ int main(void) {
             unaligned_buf[off + 130] = 0xFF;
             CHECK(!mf_asm_is_ascii(unaligned_buf + off, 131), "ASM is_ascii unaligned tail detect");
             unaligned_buf[off + 130] = 'Z';
+            /* Also test fnv1a_u64 unaligned */
+            CHECK(mf_asm_fnv1a_u64(unaligned_buf + off, 131, 14695981039346656037ULL) ==
+                  ref_fnv1a_u64(unaligned_buf + off, 131, 14695981039346656037ULL),
+                  "ASM fnv1a_u64 unaligned exact parity");
         }
 
         /* Invalid / NaN clip rect zeros out_vis and returns 0 */
@@ -285,9 +1084,79 @@ int main(void) {
         for (int i = 0; i < 17; i++) CHECK(vis_asm[i] == 0, "ASM cull_rects_aabb zeros vis on NaN clip");
         CHECK(mf_asm_cull_rects_aabb(NULL, ry, rw, rh, 17, 0.0f, 0.0f, 10.0f, 10.0f, vis_asm) == 0,
               "ASM cull_rects_aabb guards NULL pointer");
+
+        /* lerp_f32 NULL & non-finite t -> 0.0 */
+        mf_asm_lerp_f32(NULL, buf_b, buf_out_asm, 16, 0.5f);
+        mf_asm_lerp_f32(buf_a, NULL, buf_out_asm, 16, 0.5f);
+        mf_asm_lerp_f32(buf_a, buf_b, NULL, 16, 0.5f);
+        mf_asm_lerp_f32(buf_a, buf_b, buf_out_asm, 17, NAN);
+        for (int i = 0; i < 17; i++) CHECK(buf_out_asm[i] == buf_a[i], "ASM lerp_f32 NaN t falls back to a[i]");
+        mf_asm_lerp_f32(buf_a, buf_b, buf_out_asm, 17, INFINITY);
+        for (int i = 0; i < 17; i++) CHECK(buf_out_asm[i] == buf_a[i], "ASM lerp_f32 Inf t falls back to a[i]");
+
+        /* premultiply & alpha_blend NULL safe */
+        mf_asm_premultiply_rgba_f32(NULL, 16);
+        mf_asm_alpha_blend_rgba_f32(NULL, rgba_dst_asm, 16, true);
+        mf_asm_alpha_blend_rgba_f32(rgba_src, NULL, 16, false);
+
+        /* audio NULL & NaN peak safe */
+        mf_asm_audio_mix_add_f32(NULL, buf_b, 16, 1.0f);
+        mf_asm_audio_mix_add_f32(buf_out_asm, NULL, 16, 1.0f);
+        float p0 = 9.0f, p1 = 9.0f, s0 = 9.0f, s1 = 9.0f;
+        mf_asm_audio_peak_rms_f32(NULL, NULL, 16, &p0, &p1, &s0, &s1);
+        CHECK(p0 == 0.0f && p1 == 0.0f && s0 == 0.0f && s1 == 0.0f, "audio_peak_rms all-NULL zeros outputs");
+        mf_asm_audio_peak_rms_f32(buf_a, buf_b, 16, NULL, NULL, NULL, NULL);
+        float nan_sig[17];
+        for (int i = 0; i < 17; i++) nan_sig[i] = (i == 9) ? -0.75f : NAN;
+        mf_asm_audio_peak_rms_f32(nan_sig, NULL, 17, &p0, NULL, NULL, NULL);
+        CHECK(fabsf(p0 - 0.75f) < 1e-6f, "audio_peak_rms fmaxnm ignores NaN in peak");
+
+        /* fft NULL safe */
+        mf_asm_fft_butterfly_f32(NULL, fft_im_asm, fft_wr, fft_wi, 8);
+        mf_asm_fft_butterfly_f32(fft_re_asm, NULL, fft_wr, fft_wi, 8);
+        mf_asm_fft_butterfly_f32(fft_re_asm, fft_im_asm, NULL, fft_wi, 8);
+        mf_asm_fft_butterfly_f32(fft_re_asm, fft_im_asm, fft_wr, NULL, 8);
+
+        /* scan_exclusive, radix_hist4, fnv1a, find_newlines, mem_zero NULL safe */
+        CHECK(mf_asm_scan_exclusive_u32(NULL, u32_out_asm, 16) == 0, "scan_exclusive NULL in safe");
+        CHECK(mf_asm_scan_exclusive_u32(u32_in, NULL, 16) == 0, "scan_exclusive NULL out safe");
+        uint32_t hnull[1024];
+        memset(hnull, 0xFF, sizeof(hnull));
+        mf_asm_radix_hist4_u32(NULL, 16, hnull);
+        for (int i = 0; i < 1024; i++) CHECK(hnull[i] == 0, "radix_hist4 NULL keys zeroes hist");
+        mf_asm_radix_hist4_u32(u32_in, 16, NULL);
+        CHECK(mf_asm_fnv1a_u64(NULL, 16, 0x1234ULL) == 0x1234ULL, "fnv1a NULL returns seed");
+        CHECK(mf_asm_find_newlines(NULL, 16, 0, u32_out_asm, 16) == 0, "find_newlines NULL ptr returns 0");
+        mf_asm_mem_zero_128(NULL, 128);
+
+        /* ascii_advance_f32 edge cases: negative clamping, non-printable rejection, NULLs */
+        float adv = 99.0f;
+        CHECK(mf_asm_ascii_advance_f32((const uint8_t *)"", 0, adv_lut, 1.0f, 1.0f, &adv) && adv == 0.0f,
+              "ascii_advance empty string true & 0");
+        CHECK(!mf_asm_ascii_advance_f32(NULL, 5, adv_lut, 0.0f, 0.0f, &adv) && adv == 0.0f,
+              "ascii_advance NULL utf8 false");
+        CHECK(!mf_asm_ascii_advance_f32((const uint8_t *)"hello", 5, NULL, 0.0f, 0.0f, &adv) && adv == 0.0f,
+              "ascii_advance NULL lut false");
+        CHECK(mf_asm_ascii_advance_f32((const uint8_t *)"hello world", 11, adv_lut, 0.0f, 0.0f, NULL),
+              "ascii_advance NULL out_adv safe");
+        CHECK(mf_asm_ascii_advance_f32((const uint8_t *)"abcd", 4, adv_lut, -100.0f, 0.0f, &adv) && adv == 0.0f,
+              "ascii_advance clamps negative total to 0.0f");
+
+        /* Reject control chars (<0x20 except \t), 0x7F, and >=0x80 at every position 0..16 */
+        uint8_t bad_bytes[] = { 0x00, 0x08, 0x0A, 0x0D, 0x1F, 0x7F, 0x80, 0xC3, 0xFF };
+        uint8_t probe_str[17];
+        for (size_t bi = 0; bi < sizeof(bad_bytes); bi++) {
+            for (size_t pos = 0; pos < 17; pos++) {
+                memset(probe_str, 'A', sizeof(probe_str));
+                probe_str[pos] = bad_bytes[bi];
+                adv = 42.0f;
+                CHECK(!mf_asm_ascii_advance_f32(probe_str, 17, adv_lut, 0.5f, 0.5f, &adv) && adv == 0.0f,
+                      "ascii_advance rejects non-printable/UTF-8 byte");
+            }
+        }
     }
 
-    /* 9e. spring_step4_crit ASM vs Zig exact parity */
+    /* 9d. spring_step4_crit ASM vs Zig exact parity */
     {
         float x_asm[4] = { 0.0f, 2.5f, -7.25f, 14.0f };
         float v_asm[4] = { 0.0f, 1.5f, -3.0f, 0.25f };
@@ -311,6 +1180,8 @@ int main(void) {
             CHECK(fabsf(x_asm[k] - tgt[k]) < 1e-2f, "ASM spring_step4_crit converges to target");
         }
     }
+
+    run_asm_microbenchmarks();
 #endif
 
     /* 10. C-ABI struct parity, new helpers & regression guards */
