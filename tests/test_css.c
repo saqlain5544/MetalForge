@@ -536,8 +536,10 @@ static void test_safety_and_benchmarks(void) {
 static void test_memory_and_regressions(void) {
     /* 8A. Compact struct sizes & memory introspection */
     CHECK(sizeof(MfCssStyle) == 4040);
-    CHECK(sizeof(MfCssStyleSheet) == 77328);
-    CHECK(mf_css_sheet_memory_bytes(NULL) == 77328);
+    CHECK(sizeof(MfCssRuleHeader) == 72);
+    CHECK(sizeof(MfCssStyleSheet) == 79376);
+    CHECK(sizeof(MfCssStyleSheet) <= 96u * 1024u);
+    CHECK(mf_css_sheet_memory_bytes(NULL) == 79376);
     CHECK(sizeof(MfCssAnimator) == 231856);
     CHECK(mf_css_animator_memory_bytes(NULL) == 231856);
     size_t base_tree_bytes = mf_css_tree_memory_bytes(NULL);
@@ -632,7 +634,7 @@ static void test_memory_and_regressions(void) {
         "@media (prefers-reduced-motion: no-preference) { .motion-ok { opacity: 0.88; } }\n";
 
     uint32_t added = mf_css_parse_stylesheet_cstr(css, sh, an);
-    CHECK(added == 4); /* .box, .box:hover, button.tab.active, .motion-ok (::before & combinator rejected!) */
+    CHECK(added == 5); /* .box, .box:hover, button.tab.active, .box .child, .motion-ok (::before rejected!) */
 
     MfCssEnv env = mf_css_env_default(1280.0f, 800.0f);
     MfCssStyle def = mf_css_style_default();
@@ -823,6 +825,83 @@ static void test_memory_and_regressions(void) {
     mf_css_tree_destroy(tree);
 }
 
+/* =========================================================================
+ * 9. Extended CSS Selectors: Combinators, Structural Pseudos, :not() & [attr]
+ * ========================================================================= */
+static void test_extended_css_selectors(void) {
+    MfCssStyleSheet *sh = (MfCssStyleSheet *)calloc(1, sizeof(MfCssStyleSheet));
+    CHECK(sh != NULL);
+    mf_css_sheet_init(sh);
+
+    const char *css =
+        /* Combinators & multi-level */
+        ".card > h3 { opacity: 0.91; }\n"
+        ".sidebar .nav-tab.active { opacity: 0.82; }\n"
+        "nav > button:hover { opacity: 0.73; }\n"
+        /* Structural pseudo-classes */
+        "li:first-child { opacity: 0.11; }\n"
+        "li:last-child { opacity: 0.22; }\n"
+        "li:nth-child(odd) { opacity: 0.33; }\n"
+        "li:nth-child(even) { opacity: 0.44; }\n"
+        "li:nth-child(3) { opacity: 0.55; }\n"
+        "div:empty { opacity: 0.66; }\n"
+        /* :not() and attribute selectors (work directly in mf_css_sheet_resolve too!) */
+        "button:not(.muted) { opacity: 0.85; }\n"
+        "button:not([disabled]) { padding-left: 14px; }\n"
+        "*:not(span) { padding-right: 12px; }\n"
+        "mf-modal[open] { opacity: 0.95; }\n"
+        "div[data-x=\"y\"] { padding-top: 22px; }\n"
+        /* Unsupported pseudo-elements and sibling combinators are cleanly skipped */
+        ".card::after { opacity: 0.10; }\n"
+        "h1 + p { opacity: 0.10; }\n"
+        "h1 ~ p { opacity: 0.10; }\n";
+
+    uint32_t added = mf_css_parse_stylesheet_cstr(css, sh, NULL);
+    CHECK(added == 14);
+    CHECK(sh->rule_count == 14);
+
+    /* Standalone mf_css_sheet_resolve: ignores combinator/structural rules, applies :not() & [attr] */
+    MfCssEnv env = mf_css_env_default(1280.0f, 800.0f);
+    MfCssStyle def = mf_css_style_default();
+
+    /* button without .muted or [disabled] matches button:not(.muted), button:not([disabled]), *:not(span) */
+    uint64_t btnPlain[1] = { mf_css_hash_str("button") };
+    MfCssStyle rPlain = mf_css_sheet_resolve(sh, &def, btnPlain, 1, MF_CSS_STATE_NONE, &env);
+    CHECK_NEAR(rPlain.opacity, 0.85f, 1e-3f);
+    CHECK_NEAR(rPlain.padding[3].value, 14.0f, 1e-3f);
+    CHECK_NEAR(rPlain.padding[1].value, 12.0f, 1e-3f);
+
+    /* button.muted[disabled] is excluded by :not(.muted) and :not([disabled]) */
+    uint64_t btnMutedDis[3] = { mf_css_hash_str("button"), mf_css_hash_str(".muted"), mf_css_hash_str("[disabled]") };
+    MfCssStyle rMuted = mf_css_sheet_resolve(sh, &def, btnMutedDis, 3, MF_CSS_STATE_DISABLED, &env);
+    CHECK_NEAR(rMuted.opacity, 1.0f, 1e-3f);
+    CHECK_NEAR(rMuted.padding[3].value, 0.0f, 1e-3f);
+
+    /* span is excluded by *:not(span) */
+    uint64_t spanSel[1] = { mf_css_hash_str("span") };
+    MfCssStyle rSpan = mf_css_sheet_resolve(sh, &def, spanSel, 1, MF_CSS_STATE_NONE, &env);
+    CHECK_NEAR(rSpan.padding[1].value, 0.0f, 1e-3f);
+
+    /* mf-modal[open] and div[data-x="y"] */
+    uint64_t modalOpen[2] = { mf_css_hash_str("mf-modal"), mf_css_hash_str("[open]") };
+    MfCssStyle rModal = mf_css_sheet_resolve(sh, &def, modalOpen, 2, MF_CSS_STATE_NONE, &env);
+    CHECK_NEAR(rModal.opacity, 0.95f, 1e-3f);
+
+    uint64_t divAttr[2] = { mf_css_hash_str("div"), mf_css_hash_str("[data-x=y]") };
+    MfCssStyle rAttr = mf_css_sheet_resolve(sh, &def, divAttr, 2, MF_CSS_STATE_NONE, &env);
+    CHECK_NEAR(rAttr.padding[0].value, 22.0f, 1e-3f);
+
+    /* Combinator rule `.card > h3` does NOT falsely match bare `h3` without DOM context */
+    uint64_t h3Sel[1] = { mf_css_hash_str("h3") };
+    MfCssStyle rH3 = mf_css_sheet_resolve(sh, &def, h3Sel, 1, MF_CSS_STATE_NONE, &env);
+    CHECK_NEAR(rH3.opacity, 1.0f, 1e-3f);
+
+    free(sh);
+
+    MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
+    CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
+}
+
 int main(void) {
     printf("[test_css] Running comprehensive General CSS Styling & Grid Layout C-ABI suite...\n");
     test_colors();
@@ -833,6 +912,7 @@ int main(void) {
     test_cascade_and_animations();
     test_safety_and_benchmarks();
     test_memory_and_regressions();
+    test_extended_css_selectors();
 
     printf("[test_css] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

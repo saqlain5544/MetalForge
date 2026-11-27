@@ -414,12 +414,78 @@ pub const StateFlags = enum(u32) {
     checked = 1 << 5,
 };
 
+pub const PseudoFlags = struct {
+    pub const first_child: u8 = 1 << 0;
+    pub const last_child: u8 = 1 << 1;
+    pub const empty: u8 = 1 << 2;
+    pub const nth_child: u8 = 1 << 3;
+    pub const ancestor_hover: u8 = 1 << 4;
+    pub const has_combinator: u8 = 1 << 5;
+    pub const structural_mask: u8 = first_child | last_child | empty | nth_child;
+};
+
+pub const Combinator = enum(u8) {
+    subject_extra = 0,
+    descendant = 1,
+    child = 2,
+};
+
+pub const ExtSelFlags = struct {
+    pub const hash_count_mask: u8 = 0x07;
+    pub const has_not_hash: u8 = 1 << 3;
+    pub const has_state: u8 = 1 << 4;
+    pub const has_structural: u8 = 1 << 5;
+};
+
+pub const StructuralInfo = struct {
+    is_first: bool = false,
+    is_last: bool = false,
+    is_empty: bool = false,
+    child_index: i32 = 0,
+};
+
 pub fn hashStr(s: []const u8) u64 {
     var h: u64 = 14695981039346656037;
     for (s) |b| {
         h ^= b;
         h *%= 1099511628211;
     }
+    return h;
+}
+
+pub fn hashAttrPresence(key: []const u8) u64 {
+    if (key.len == 0) return 0;
+    var h: u64 = 14695981039346656037;
+    h ^= '[';
+    h *%= 1099511628211;
+    for (key) |b| {
+        const lb: u8 = if (b >= 'A' and b <= 'Z') b + 32 else b;
+        h ^= lb;
+        h *%= 1099511628211;
+    }
+    h ^= ']';
+    h *%= 1099511628211;
+    return h;
+}
+
+pub fn hashAttrEquals(key: []const u8, val: []const u8) u64 {
+    if (key.len == 0) return 0;
+    var h: u64 = 14695981039346656037;
+    h ^= '[';
+    h *%= 1099511628211;
+    for (key) |b| {
+        const lb: u8 = if (b >= 'A' and b <= 'Z') b + 32 else b;
+        h ^= lb;
+        h *%= 1099511628211;
+    }
+    h ^= '=';
+    h *%= 1099511628211;
+    for (val) |b| {
+        h ^= b;
+        h *%= 1099511628211;
+    }
+    h ^= ']';
+    h *%= 1099511628211;
     return h;
 }
 
@@ -909,6 +975,7 @@ pub const CssRuleHeader = extern struct {
     selector_hash: u64 = 0,
     selector_hash2: u64 = 0,
     selector_hash3: u64 = 0,
+    not_hash: u64 = 0,
     inherit_mask: u64 = 0,
     state_mask: u32 = 0,
     specificity: u32 = 0,
@@ -916,8 +983,14 @@ pub const CssRuleHeader = extern struct {
     media_max_w: f32 = 0.0,
     payload_offset: u32 = 0,
     payload_len: u16 = 0,
+    pseudo_flags: u8 = 0,
+    ext_sel_len: u8 = 0,
+    nth_a: i16 = 0,
+    nth_b: i16 = 0,
     media_dark: i8 = -1,
     media_reduced_motion: i8 = -1,
+    not_state_mask: u8 = 0,
+    _pad: u8 = 0,
 };
 
 pub const CssStyleSheet = extern struct {
@@ -1058,9 +1131,9 @@ comptime {
     if (@sizeOf(CssTransform) != 560) @compileError("CssTransform ABI size mismatch");
     if (@sizeOf(CssStyle) != 4040) @compileError("CssStyle ABI size mismatch");
     if (@sizeOf(CssRule) != 4080) @compileError("CssRule ABI size mismatch");
-    if (@sizeOf(CssRuleHeader) != 56) @compileError("CssRuleHeader ABI size mismatch");
+    if (@sizeOf(CssRuleHeader) != 72) @compileError("CssRuleHeader ABI size mismatch");
     if (@sizeOf(CssCustomProp) != 72) @compileError("CssCustomProp ABI size mismatch");
-    if (@sizeOf(CssStyleSheet) != 77328) @compileError("CssStyleSheet ABI size mismatch");
+    if (@sizeOf(CssStyleSheet) != 79376) @compileError("CssStyleSheet ABI size mismatch");
     if (@sizeOf(CssKeyframe) != 4072) @compileError("CssKeyframe ABI size mismatch");
     if (@sizeOf(CssShadowList) != 244) @compileError("CssShadowList ABI size mismatch");
     if (@sizeOf(CssAnimSnap) != 728) @compileError("CssAnimSnap ABI size mismatch");

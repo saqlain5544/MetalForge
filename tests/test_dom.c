@@ -1242,6 +1242,358 @@ static void test_synthetic_emit_bubbling(void) {
     CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
 }
 
+/* =========================================================================
+ * 13. Web-Parity CSS Selectors (Combinators, Structural, :not, [attr])
+ *     & Accurate Combinator Hover Invalidation
+ * ========================================================================= */
+static void test_web_selectors_and_combinators(void) {
+    MfDom *dom = mf_dom_create();
+    CHECK(dom != NULL);
+
+    const char *html =
+        "<style>\n"
+        "  .app { display: grid; grid-template-columns: 1fr; gap: 8px; padding: 12px; }\n"
+        "  /* Combinators + specificity */\n"
+        "  h3 { opacity: 0.40; }\n"
+        "  .card > h3 { opacity: 0.90; padding-left: 18px; }\n"
+        "  .sidebar .nav-tab { opacity: 0.50; }\n"
+        "  .sidebar .nav-tab.active { opacity: 0.95; }\n"
+        "  nav > button { opacity: 0.60; }\n"
+        "  nav > button:hover { opacity: 0.99; }\n"
+        "  .hover-card:hover > .title { padding-right: 30px; }\n"
+        "  /* Structural pseudo-classes */\n"
+        "  ul > li { padding-left: 4px; }\n"
+        "  ul > li:nth-child(odd) { padding-top: 10px; }\n"
+        "  ul > li:nth-child(even) { padding-top: 20px; }\n"
+        "  ul > li:first-child { padding-left: 11px; }\n"
+        "  ul > li:last-child { padding-left: 44px; }\n"
+        "  ul > li:nth-child(3) { padding-right: 33px; }\n"
+        "  .empty-box:empty { padding-bottom: 25px; }\n"
+        "  /* :not() pseudo-class */\n"
+        "  .chip:not(.muted) { padding-left: 16px; }\n"
+        "  .not-tag > *:not(span) { padding-right: 19px; }\n"
+        "  .act-btn:not([disabled]) { padding-top: 15px; }\n"
+        "  /* Attribute selectors */\n"
+        "  button[disabled] { padding-bottom: 17px; }\n"
+        "  checkbox[checked] { padding-top: 9px; }\n"
+        "  mf-modal[open] { opacity: 0.88; }\n"
+        "  div[data-x=\"y\"] { padding-left: 27px; }\n"
+        "</style>\n"
+        "<div id='app' class='app'>\n"
+        "  <div id='card' class='card'>\n"
+        "    <h3 id='direct-h3'>Direct Child</h3>\n"
+        "    <div id='nested'><h3 id='deep-h3'>Nested Descendant</h3></div>\n"
+        "  </div>\n"
+        "  <aside class='sidebar'>\n"
+        "    <div><button id='tab-a' class='nav-tab active'>Active Tab</button></div>\n"
+        "    <div><button id='tab-b' class='nav-tab'>Idle Tab</button></div>\n"
+        "  </aside>\n"
+        "  <nav id='nav'><button id='nav-btn'>Nav Action</button></nav>\n"
+        "  <div id='plain-wrap'><button id='plain-btn'>Plain Action</button></div>\n"
+        "  <div id='hcard' class='hover-card' style='height: 40px;'><p id='htitle' class='title'>Card Title</p></div>\n"
+        "  <ul id='list'>\n"
+        "    <li id='li1'>One</li>\n"
+        "    <li id='li2'>Two</li>\n"
+        "    <li id='li3'>Three</li>\n"
+        "    <li id='li4'>Four</li>\n"
+        "  </ul>\n"
+        "  <div id='eb1' class='empty-box'></div>\n"
+        "  <div id='eb2' class='empty-box'>Has text</div>\n"
+        "  <div id='eb3' class='empty-box'><span></span></div>\n"
+        "  <div id='chips'>\n"
+        "    <badge id='c1' class='chip'>Live</badge>\n"
+        "    <badge id='c2' class='chip muted'>Muted</badge>\n"
+        "  </div>\n"
+        "  <div class='not-tag'>\n"
+        "    <p id='nt-p'>Para</p>\n"
+        "    <span id='nt-s'>Span</span>\n"
+        "  </div>\n"
+        "  <button id='btn-en' class='act-btn'>Enabled</button>\n"
+        "  <button id='btn-dis' class='act-btn' disabled>Disabled</button>\n"
+        "  <checkbox id='chk-on' checked />\n"
+        "  <checkbox id='chk-off' />\n"
+        "  <mf-modal id='mod' open>Modal</mf-modal>\n"
+        "  <div id='attr-y' data-x='y'>Y</div>\n"
+        "  <div id='attr-z' data-x='z'>Z</div>\n"
+        "</div>\n";
+
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    CHECK(root != MF_DOM_INVALID);
+    mf_dom_update_and_layout(dom, 800.0f, 1200.0f, 1.0f / 60.0f);
+
+    /* Direct child `.card > h3` matches direct-h3, NOT deep-h3 */
+    uint32_t direct_h3 = mf_dom_get_by_id(dom, "direct-h3");
+    uint32_t deep_h3   = mf_dom_get_by_id(dom, "deep-h3");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, direct_h3)->opacity, 0.90f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, direct_h3)->padding[3].value, 18.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, deep_h3)->opacity, 0.40f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, deep_h3)->padding[3].value, 0.0f, 1e-3f);
+
+    /* Descendant `.sidebar .nav-tab.active` beats `.sidebar .nav-tab` */
+    uint32_t tab_a = mf_dom_get_by_id(dom, "tab-a");
+    uint32_t tab_b = mf_dom_get_by_id(dom, "tab-b");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, tab_a)->opacity, 0.95f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, tab_b)->opacity, 0.50f, 1e-3f);
+
+    /* Structural pseudo-classes: :first-child, :last-child, :nth-child(odd/even/N), :empty */
+    uint32_t li1 = mf_dom_get_by_id(dom, "li1");
+    uint32_t li2 = mf_dom_get_by_id(dom, "li2");
+    uint32_t li3 = mf_dom_get_by_id(dom, "li3");
+    uint32_t li4 = mf_dom_get_by_id(dom, "li4");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li1)->padding[3].value, 11.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li1)->padding[0].value, 10.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li2)->padding[3].value, 4.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li2)->padding[0].value, 20.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li3)->padding[0].value, 10.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li3)->padding[1].value, 33.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li4)->padding[3].value, 44.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, li4)->padding[0].value, 20.0f, 1e-3f);
+
+    uint32_t eb1 = mf_dom_get_by_id(dom, "eb1");
+    uint32_t eb2 = mf_dom_get_by_id(dom, "eb2");
+    uint32_t eb3 = mf_dom_get_by_id(dom, "eb3");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, eb1)->padding[2].value, 25.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, eb2)->padding[2].value, 0.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, eb3)->padding[2].value, 0.0f, 1e-3f);
+
+    /* :not(.cls), :not(tag), :not([attr]) */
+    uint32_t c1 = mf_dom_get_by_id(dom, "c1");
+    uint32_t c2 = mf_dom_get_by_id(dom, "c2");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, c1)->padding[3].value, 16.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, c2)->padding[3].value, 10.0f, 1e-3f); /* UA badge default 10px */
+
+    uint32_t nt_p = mf_dom_get_by_id(dom, "nt-p");
+    uint32_t nt_s = mf_dom_get_by_id(dom, "nt-s");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, nt_p)->padding[1].value, 19.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, nt_s)->padding[1].value, 0.0f, 1e-3f);
+
+    uint32_t btn_en  = mf_dom_get_by_id(dom, "btn-en");
+    uint32_t btn_dis = mf_dom_get_by_id(dom, "btn-dis");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, btn_en)->padding[0].value, 15.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, btn_dis)->padding[0].value, 9.0f, 1e-3f); /* UA button default 9px */
+    CHECK_NEAR(mf_dom_get_computed_style(dom, btn_dis)->padding[2].value, 17.0f, 1e-3f);
+
+    /* [checked], [open], [data-x="y"] + dynamic attribute mutation triggers dirty re-style! */
+    uint32_t chk_on  = mf_dom_get_by_id(dom, "chk-on");
+    uint32_t chk_off = mf_dom_get_by_id(dom, "chk-off");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, chk_on)->padding[0].value, 9.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, chk_off)->padding[0].value, 0.0f, 1e-3f);
+
+    uint32_t mod    = mf_dom_get_by_id(dom, "mod");
+    uint32_t attr_y = mf_dom_get_by_id(dom, "attr-y");
+    uint32_t attr_z = mf_dom_get_by_id(dom, "attr-z");
+    CHECK_NEAR(mf_dom_get_computed_style(dom, mod)->opacity, 0.88f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, attr_y)->padding[3].value, 27.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, attr_z)->padding[3].value, 0.0f, 1e-3f);
+
+    /* Remove `open` & set `data-x="y"` dynamically -> styles update cleanly */
+    CHECK(mf_dom_remove_attr(dom, mod, "open"));
+    CHECK(mf_dom_set_attr(dom, attr_z, "data-x", "y"));
+    mf_dom_update_and_layout(dom, 800.0f, 1200.0f, 1.0f / 60.0f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, mod)->opacity, 1.0f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, attr_z)->padding[3].value, 27.0f, 1e-3f);
+
+    /* Hover combinator accuracy (`nav > button:hover` & `.hover-card:hover > .title`) */
+    uint32_t plain_btn = mf_dom_get_by_id(dom, "plain-btn");
+    uint32_t nav_btn   = mf_dom_get_by_id(dom, "nav-btn");
+    uint32_t htitle    = mf_dom_get_by_id(dom, "htitle");
+    MfRect pbox = mf_dom_get_layout(dom, plain_btn).border_box;
+    MfRect nbox = mf_dom_get_layout(dom, nav_btn).border_box;
+    MfRect tbox = mf_dom_get_layout(dom, htitle).border_box;
+
+    /* Plain button is NOT inside <nav> -> hovering it does NOT trigger dirty */
+    CHECK(!mf_dom_dispatch_mouse_move(dom, pbox.x + 8.0f, pbox.y + 8.0f));
+    /* Nav button IS inside <nav> -> hovering it DOES trigger dirty and updates opacity to 0.99 */
+    CHECK(mf_dom_dispatch_mouse_move(dom, nbox.x + 8.0f, nbox.y + 8.0f));
+    mf_dom_update_and_layout(dom, 800.0f, 1200.0f, 1.0f / 60.0f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, nav_btn)->opacity, 0.99f, 1e-3f);
+    /* Ancestor hover rule `.hover-card:hover > .title` triggers dirty when hovering child `.title` */
+    CHECK(mf_dom_dispatch_mouse_move(dom, tbox.x + 8.0f, tbox.y + 8.0f));
+    mf_dom_update_and_layout(dom, 800.0f, 1200.0f, 1.0f / 60.0f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, htitle)->padding[1].value, 30.0f, 1e-3f);
+
+    /* query_selector / query_selector_all with combinators, attributes, structural pseudos & :not() */
+    uint32_t out[8];
+    CHECK(mf_dom_query_selector(dom, ".card > h3") == direct_h3);
+    CHECK(mf_dom_query_selector_all(dom, ".card h3", out, 8) == 2);
+    CHECK(out[0] == direct_h3 && out[1] == deep_h3);
+    CHECK(mf_dom_query_selector(dom, ".sidebar .nav-tab.active") == tab_a);
+    CHECK(mf_dom_query_selector(dom, "button[disabled]") == btn_dis);
+    CHECK(mf_dom_query_selector_all(dom, "div[data-x=\"y\"]", out, 8) == 2);
+    CHECK(mf_dom_query_selector_all(dom, "ul > li:nth-child(even)", out, 8) == 2);
+    CHECK(out[0] == li2 && out[1] == li4);
+    CHECK(mf_dom_query_selector(dom, ".empty-box:empty") == eb1);
+    CHECK(mf_dom_query_selector(dom, ".chip:not(.muted)") == c1);
+
+    /* mf_dom_matches & mf_dom_closest */
+    CHECK(mf_dom_matches(dom, direct_h3, ".card > h3"));
+    CHECK(!mf_dom_matches(dom, deep_h3, ".card > h3"));
+    CHECK(mf_dom_matches(dom, deep_h3, ".card h3"));
+    CHECK(mf_dom_matches(dom, li3, "ul > li:nth-child(3)"));
+    CHECK(mf_dom_matches(dom, btn_dis, "button[disabled]"));
+    CHECK(!mf_dom_matches(dom, btn_en, "button[disabled]"));
+    CHECK(!mf_dom_matches(NULL, direct_h3, "h3"));
+    CHECK(!mf_dom_matches(dom, MF_DOM_INVALID, "h3"));
+
+    CHECK(mf_dom_closest(dom, deep_h3, "h3") == deep_h3);
+    CHECK(mf_dom_closest(dom, deep_h3, ".card") == mf_dom_get_by_id(dom, "card"));
+    CHECK(mf_dom_closest(dom, tab_a, "aside.sidebar") != MF_DOM_INVALID);
+    CHECK(mf_dom_closest(dom, tab_a, ".card") == MF_DOM_INVALID);
+    CHECK(mf_dom_closest(NULL, deep_h3, ".card") == MF_DOM_INVALID);
+
+    mf_dom_destroy(dom);
+
+    MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
+    CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
+}
+
+/* =========================================================================
+ * 14. Ergonomic DOM Mutation & Scroll APIs
+ *     (clear_children, set_inner_html, clone_node, scroll_into_view)
+ * ========================================================================= */
+static void test_dom_mutations_clone_and_scroll_into_view(void) {
+    MfDom *dom = mf_dom_create();
+    CHECK(dom != NULL);
+    MfSignalStore store;
+    mf_signal_store_init(&store);
+    MfSignalId sig = mf_signal_create_i64(&store, 42);
+
+    const char *html =
+        "<div id='root' style='display: grid; grid-template-columns: 1fr; gap: 8px; padding: 10px;'>\n"
+        "  <div id='host'>Old host text\n"
+        "    <div id='ch1'><mf-canvas id='nested-cv'></mf-canvas></div>\n"
+        "    <p id='ch2'>Bound</p>\n"
+        "  </div>\n"
+        "  <div id='tpl' class='card featured' data-kind='item' style='padding-left: 14px;'>\n"
+        "    <span id='tpl-lbl' class='lbl'>Template</span>\n"
+        "    <slider id='tpl-sl' min='10' max='90' step='5' value='55' />\n"
+        "    <checkbox id='tpl-chk' checked disabled />\n"
+        "    <input id='tpl-inp' placeholder='Enter...' value='abc' />\n"
+        "  </div>\n"
+        "  <scroll id='scroller' style='width: 240px; height: 100px; overflow-x: auto; overflow-y: auto;'>\n"
+        "    <div id='row0' style='width: 400px; height: 40px;'>R0</div>\n"
+        "    <div id='row1' style='width: 400px; height: 40px;'>R1</div>\n"
+        "    <div id='row2' style='width: 400px; height: 40px;'>R2</div>\n"
+        "    <div id='row3' style='width: 400px; height: 40px;'>R3</div>\n"
+        "    <div id='row4' style='width: 400px; height: 40px;'>R4</div>\n"
+        "    <div id='row5' style='width: 400px; height: 40px;'>R5</div>\n"
+        "  </scroll>\n"
+        "</div>\n";
+
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    CHECK(root != MF_DOM_INVALID);
+
+    /* 14A. mf_dom_clear_children fires nested attachment dtors & unbinds signals cleanly */
+    uint32_t host = mf_dom_get_by_id(dom, "host");
+    uint32_t nested_cv = mf_dom_get_by_id(dom, "nested-cv");
+    uint32_t ch2 = mf_dom_get_by_id(dom, "ch2");
+    int dtor_hits = 0;
+    CHECK(mf_dom_set_node_data(dom, nested_cv, 77, make_attachment(77, &dtor_hits), test_attach_dtor));
+    CHECK(mf_dom_bind_signal_text(dom, ch2, &store, sig, "S=", ""));
+    CHECK(mf_dom_sync_signals(dom) == 1);
+
+    CHECK(mf_dom_clear_children(dom, host));
+    CHECK(dtor_hits == 1);
+    CHECK(mf_dom_first_child(dom, host) == MF_DOM_INVALID);
+    CHECK(mf_signal_set_i64(&store, sig, 99));
+    CHECK(mf_dom_sync_signals(dom) == 0); /* unbound cleanly when child was cleared! */
+    CHECK(!mf_dom_clear_children(NULL, host));
+    CHECK(!mf_dom_clear_children(dom, MF_DOM_INVALID));
+
+    /* 14B. mf_dom_set_inner_html_cstr replaces old text & children */
+    uint32_t first_new = mf_dom_set_inner_html_cstr(dom, host, "<p id='nh1'>Alpha</p><p id='nh2'>Beta</p>");
+    CHECK(first_new != MF_DOM_INVALID);
+    CHECK(first_new == mf_dom_get_by_id(dom, "nh1"));
+    CHECK(mf_dom_first_child(dom, host) == first_new);
+    size_t hlen = 0;
+    CHECK(strlen(mf_dom_get_text(dom, host, &hlen)) == 0 && hlen == 0);
+    /* Replacing again frees previous children and mounts new subtree */
+    uint32_t replaced = mf_dom_set_inner_html_cstr(dom, host, "<span id='nh3'>Gamma</span>");
+    CHECK(replaced != MF_DOM_INVALID && replaced == mf_dom_get_by_id(dom, "nh3"));
+    CHECK(mf_dom_get_by_id(dom, "nh1") == MF_DOM_INVALID);
+    /* Empty HTML clears cleanly and returns MF_DOM_INVALID */
+    CHECK(mf_dom_set_inner_html_cstr(dom, host, "") == MF_DOM_INVALID);
+    CHECK(mf_dom_first_child(dom, host) == MF_DOM_INVALID);
+    CHECK(mf_dom_set_inner_html_cstr(NULL, host, "<p>X</p>") == MF_DOM_INVALID);
+
+    /* 14C. mf_dom_clone_node (shallow & deep): copies state/attrs/style, omits id & attachments */
+    uint32_t tpl = mf_dom_get_by_id(dom, "tpl");
+    int tpl_dtor = 0;
+    CHECK(mf_dom_set_node_data(dom, tpl, 88, make_attachment(88, &tpl_dtor), test_attach_dtor));
+
+    uint32_t shallow = mf_dom_clone_node(dom, tpl, false);
+    CHECK(shallow != MF_DOM_INVALID && shallow != tpl);
+    CHECK(mf_dom_first_child(dom, shallow) == MF_DOM_INVALID);
+    CHECK(mf_dom_has_class(dom, shallow, "card") && mf_dom_has_class(dom, shallow, "featured"));
+    CHECK(strcmp(mf_dom_get_attr(dom, shallow, "data-kind"), "item") == 0);
+    CHECK(mf_dom_get_inline_style(dom, shallow) != NULL);
+    CHECK_NEAR(mf_dom_get_inline_style(dom, shallow)->padding[3].value, 14.0f, 1e-3f);
+    CHECK(strlen(mf_dom_get_id(dom, shallow)) == 0);
+    CHECK(mf_dom_get_by_id(dom, "tpl") == tpl);
+    CHECK(mf_dom_get_node_data(dom, shallow, 0) == NULL); /* no duplicate attachment! */
+    CHECK(mf_dom_remove_node(dom, shallow));
+    CHECK(tpl_dtor == 0); /* removing clone must NOT invoke original's dtor */
+
+    uint32_t deep = mf_dom_clone_node(dom, tpl, true);
+    CHECK(deep != MF_DOM_INVALID && deep != tpl);
+    CHECK(mf_dom_append_child(dom, host, deep));
+    uint32_t d_lbl = mf_dom_first_child(dom, deep);
+    uint32_t d_sl  = mf_dom_next_sibling(dom, d_lbl);
+    uint32_t d_chk = mf_dom_next_sibling(dom, d_sl);
+    uint32_t d_inp = mf_dom_next_sibling(dom, d_chk);
+    CHECK(d_lbl != MF_DOM_INVALID && d_sl != MF_DOM_INVALID && d_chk != MF_DOM_INVALID && d_inp != MF_DOM_INVALID);
+    CHECK(mf_dom_get_tag(dom, d_lbl) == MF_TAG_SPAN);
+    CHECK(strcmp(mf_dom_get_text(dom, d_lbl, &hlen), "Template") == 0);
+    CHECK_NEAR(mf_dom_get_value_f32(dom, d_sl), 55.0f, 1e-3f);
+    float rmin = 0, rmax = 0, rstep = 0;
+    CHECK(mf_dom_get_range(dom, d_sl, &rmin, &rmax, &rstep));
+    CHECK_NEAR(rmin, 10.0f, 1e-3f); CHECK_NEAR(rmax, 90.0f, 1e-3f); CHECK_NEAR(rstep, 5.0f, 1e-3f);
+    CHECK(mf_dom_is_checked(dom, d_chk) && mf_dom_is_disabled(dom, d_chk));
+    CHECK(strcmp(mf_dom_get_placeholder(dom, d_inp), "Enter...") == 0);
+    CHECK(strcmp(mf_dom_get_value_str(dom, d_inp, &hlen), "abc") == 0);
+    CHECK(mf_dom_clone_node(NULL, tpl, true) == MF_DOM_INVALID);
+    CHECK(mf_dom_clone_node(dom, MF_DOM_INVALID, true) == MF_DOM_INVALID);
+
+    /* 14D. mf_dom_scroll_into_view: scrolls down, up, no-ops when visible */
+    mf_dom_update_and_layout(dom, 640.0f, 600.0f, 1.0f / 60.0f);
+    uint32_t scroller = mf_dom_get_by_id(dom, "scroller");
+    uint32_t row0 = mf_dom_get_by_id(dom, "row0");
+    uint32_t row5 = mf_dom_get_by_id(dom, "row5");
+
+    /* Row 5 is at y=[200..240] inside 100px scroll container -> scroll_y becomes ~140 */
+    CHECK(mf_dom_scroll_into_view(dom, row5));
+    float sx = 0, sy = 0;
+    mf_dom_get_scroll(dom, scroller, &sx, &sy);
+    CHECK_NEAR(sy, 140.0f, 2.0f);
+
+    /* Re-layout -> Row 5 is now cleanly visible inside scroller's content_box! */
+    mf_dom_update_and_layout(dom, 640.0f, 600.0f, 1.0f / 60.0f);
+    MfRect sc_cbox = mf_dom_get_layout(dom, scroller).content_box;
+    MfRect r5_box  = mf_dom_get_layout(dom, row5).border_box;
+    CHECK(r5_box.y >= sc_cbox.y - 1.0f);
+    CHECK(r5_box.y + r5_box.h <= sc_cbox.y + sc_cbox.h + 1.0f);
+
+    /* Already visible -> calling scroll_into_view again does NOT jump scroll_y or dirty DOM */
+    CHECK(mf_dom_scroll_into_view(dom, row5));
+    CHECK(!mf_dom_update_and_layout(dom, 640.0f, 600.0f, 1.0f / 60.0f));
+
+    /* Scroll back up to Row 0 -> scroll_y returns to 0 */
+    CHECK(mf_dom_scroll_into_view(dom, row0));
+    mf_dom_get_scroll(dom, scroller, &sx, &sy);
+    CHECK_NEAR(sy, 0.0f, 1.0f);
+
+    /* Node without scrollable ancestor returns false */
+    CHECK(!mf_dom_scroll_into_view(dom, tpl));
+    CHECK(!mf_dom_scroll_into_view(NULL, row0));
+    CHECK(!mf_dom_scroll_into_view(dom, MF_DOM_INVALID));
+
+    mf_dom_destroy(dom);
+    CHECK(tpl_dtor == 1);
+
+    MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
+    CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
+}
+
 int main(void) {
     printf("[test_dom] Running Zero-GC HTML/CSS DOM, Auto-Wrapping & W3C Event Runtime suite...\n");
     test_css_parser();
@@ -1256,6 +1608,8 @@ int main(void) {
     test_vars_themes_and_oklch_seed();
     test_signal_bindings_and_a11y_sync();
     test_synthetic_emit_bubbling();
+    test_web_selectors_and_combinators();
+    test_dom_mutations_clone_and_scroll_into_view();
     printf("[test_dom] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }
