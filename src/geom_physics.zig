@@ -711,65 +711,30 @@ pub const Bvh2D = extern struct {
     node_count: u32 = 0,
     item_count: u32 = 0,
 
-    inline fn itemCentroid2(comptime axis: u1, item: BvhItem) f32 {
-        return if (axis == 0) (item.min_x + item.max_x) else (item.min_y + item.max_y);
-    }
+    const NodeBounds = struct {
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        cmin_x: f32,
+        cmax_x: f32,
+        cmin_y: f32,
+        cmax_y: f32,
+    };
 
-    /// In-place Hoare quickselect with median-of-3 pivot partitioning items[start..end]
-    /// around `mid` along `axis`. Guarantees O(N) on equal centroids and ~2-4x fewer
-    /// 20-byte BvhItem swaps than Lomuto or 3-way partitioning.
-    fn nthElementAxis(comptime axis: u1, items: []BvhItem, start_in: usize, mid: usize, end_in: usize) void {
-        var left = start_in;
-        var right = end_in - 1;
-        while (left < right) {
-            const m = left + ((right - left) >> 1);
-            const vl = itemCentroid2(axis, items[left]);
-            const vm = itemCentroid2(axis, items[m]);
-            const vr = itemCentroid2(axis, items[right]);
-            const pivot = if (vl < vm)
-                (if (vm < vr) vm else if (vl < vr) vr else vl)
-            else
-                (if (vl < vr) vl else if (vm < vr) vr else vm);
-
-            var i = left;
-            var j = right;
-            while (true) {
-                while (itemCentroid2(axis, items[i]) < pivot) i += 1;
-                while (itemCentroid2(axis, items[j]) > pivot) j -= 1;
-                if (i >= j) break;
-                const tmp = items[i];
-                items[i] = items[j];
-                items[j] = tmp;
-                i += 1;
-                j -= 1;
-            }
-
-            if (mid <= j) {
-                right = j;
-            } else {
-                left = j + 1;
-            }
-        }
-    }
-
-    fn buildNode(self: *Bvh2D, start: u32, count: u32) u32 {
-        const node_idx = self.node_count;
-        self.node_count += 1;
-
-        var min_x = self.items[start].min_x;
-        var min_y = self.items[start].min_y;
-        var max_x = self.items[start].max_x;
-        var max_y = self.items[start].max_y;
-
+    inline fn computeSliceBounds(items: []const BvhItem, start: u32, end: u32) NodeBounds {
+        const it0 = items[start];
+        var min_x = it0.min_x;
+        var min_y = it0.min_y;
+        var max_x = it0.max_x;
+        var max_y = it0.max_y;
         var cmin_x = min_x + max_x;
         var cmax_x = cmin_x;
         var cmin_y = min_y + max_y;
         var cmax_y = cmin_y;
-
         var i: u32 = start + 1;
-        const end = start + count;
         while (i < end) : (i += 1) {
-            const it = self.items[i];
+            const it = items[i];
             min_x = @min(min_x, it.min_x);
             min_y = @min(min_y, it.min_y);
             max_x = @max(max_x, it.max_x);
@@ -781,44 +746,164 @@ pub const Bvh2D = extern struct {
             cmin_y = @min(cmin_y, cy2);
             cmax_y = @max(cmax_y, cy2);
         }
+        return .{
+            .min_x = min_x,
+            .min_y = min_y,
+            .max_x = max_x,
+            .max_y = max_y,
+            .cmin_x = cmin_x,
+            .cmax_x = cmax_x,
+            .cmin_y = cmin_y,
+            .cmax_y = cmax_y,
+        };
+    }
+
+    /// Single-pass spatial midpoint partition that simultaneously computes tight
+    /// left and right child AABBs and centroid bounds (zero extra scan passes!).
+    fn partitionMidpoint(
+        comptime axis: u1,
+        items: []BvhItem,
+        start: u32,
+        end: u32,
+        pivot: f32,
+    ) struct { mid: u32, left_b: NodeBounds, right_b: NodeBounds } {
+        const inf = math.inf(f32);
+        var l_min_x: f32 = inf;
+        var l_min_y: f32 = inf;
+        var l_max_x: f32 = -inf;
+        var l_max_y: f32 = -inf;
+        var l_cmin_x: f32 = inf;
+        var l_cmax_x: f32 = -inf;
+        var l_cmin_y: f32 = inf;
+        var l_cmax_y: f32 = -inf;
+
+        var r_min_x: f32 = inf;
+        var r_min_y: f32 = inf;
+        var r_max_x: f32 = -inf;
+        var r_max_y: f32 = -inf;
+        var r_cmin_x: f32 = inf;
+        var r_cmax_x: f32 = -inf;
+        var r_cmin_y: f32 = inf;
+        var r_cmax_y: f32 = -inf;
+
+        var i: u32 = start;
+        var j: u32 = end;
+        while (i < j) {
+            const it = items[i];
+            const c_val = if (axis == 0) (it.min_x + it.max_x) else (it.min_y + it.max_y);
+            if (c_val < pivot) {
+                l_min_x = @min(l_min_x, it.min_x);
+                l_min_y = @min(l_min_y, it.min_y);
+                l_max_x = @max(l_max_x, it.max_x);
+                l_max_y = @max(l_max_y, it.max_y);
+                const cx2 = it.min_x + it.max_x;
+                const cy2 = it.min_y + it.max_y;
+                l_cmin_x = @min(l_cmin_x, cx2);
+                l_cmax_x = @max(l_cmax_x, cx2);
+                l_cmin_y = @min(l_cmin_y, cy2);
+                l_cmax_y = @max(l_cmax_y, cy2);
+                i += 1;
+            } else {
+                j -= 1;
+                items[i] = items[j];
+                items[j] = it;
+                r_min_x = @min(r_min_x, it.min_x);
+                r_min_y = @min(r_min_y, it.min_y);
+                r_max_x = @max(r_max_x, it.max_x);
+                r_max_y = @max(r_max_y, it.max_y);
+                const cx2 = it.min_x + it.max_x;
+                const cy2 = it.min_y + it.max_y;
+                r_cmin_x = @min(r_cmin_x, cx2);
+                r_cmax_x = @max(r_cmax_x, cx2);
+                r_cmin_y = @min(r_cmin_y, cy2);
+                r_cmax_y = @max(r_cmax_y, cy2);
+            }
+        }
+        return .{
+            .mid = i,
+            .left_b = .{
+                .min_x = l_min_x,
+                .min_y = l_min_y,
+                .max_x = l_max_x,
+                .max_y = l_max_y,
+                .cmin_x = l_cmin_x,
+                .cmax_x = l_cmax_x,
+                .cmin_y = l_cmin_y,
+                .cmax_y = l_cmax_y,
+            },
+            .right_b = .{
+                .min_x = r_min_x,
+                .min_y = r_min_y,
+                .max_x = r_max_x,
+                .max_y = r_max_y,
+                .cmin_x = r_cmin_x,
+                .cmax_x = r_cmax_x,
+                .cmin_y = r_cmin_y,
+                .cmax_y = r_cmax_y,
+            },
+        };
+    }
+
+    fn buildNode(self: *Bvh2D, start: u32, count: u32, b: NodeBounds, depth: u32) u32 {
+        const node_idx = self.node_count;
+        self.node_count += 1;
 
         if (count <= BVH_LEAF_SIZE or self.node_count + 2 > BVH_MAX_NODES) {
             self.nodes[node_idx] = .{
-                .min_x = min_x,
-                .min_y = min_y,
-                .max_x = max_x,
-                .max_y = max_y,
+                .min_x = b.min_x,
+                .min_y = b.min_y,
+                .max_x = b.max_x,
+                .max_y = b.max_y,
                 .right_or_first = start,
                 .count = count,
             };
             return node_idx;
         }
 
-        const c_ext_x = cmax_x - cmin_x;
-        const c_ext_y = cmax_y - cmin_y;
+        const c_ext_x = b.cmax_x - b.cmin_x;
+        const c_ext_y = b.cmax_y - b.cmin_y;
         const axis: u1 = if (c_ext_x != c_ext_y)
             (if (c_ext_x > c_ext_y) 0 else 1)
         else
-            (if ((max_x - min_x) >= (max_y - min_y)) 0 else 1);
+            (if ((b.max_x - b.min_x) >= (b.max_y - b.min_y)) 0 else 1);
 
-        const left_count = count / 2;
-        const mid = start + left_count;
-        // O(1) skip when all centroids along the chosen split axis coincide
-        if (axis == 0) {
-            if (c_ext_x > 0.0) nthElementAxis(0, self.items[0..self.item_count], start, mid, end);
+        const end = start + count;
+        var mid: u32 = undefined;
+        var left_b: NodeBounds = undefined;
+        var right_b: NodeBounds = undefined;
+
+        const c_ext = if (axis == 0) c_ext_x else c_ext_y;
+        if (c_ext > 0.0 and depth < 24) {
+            const pivot = if (axis == 0) 0.5 * (b.cmin_x + b.cmax_x) else 0.5 * (b.cmin_y + b.cmax_y);
+            const part = if (axis == 0)
+                partitionMidpoint(0, self.items[0..self.item_count], start, end, pivot)
+            else
+                partitionMidpoint(1, self.items[0..self.item_count], start, end, pivot);
+            if (part.mid > start and part.mid < end) {
+                mid = part.mid;
+                left_b = part.left_b;
+                right_b = part.right_b;
+            } else {
+                mid = start + (count >> 1);
+                left_b = computeSliceBounds(self.items[0..self.item_count], start, mid);
+                right_b = computeSliceBounds(self.items[0..self.item_count], mid, end);
+            }
         } else {
-            if (c_ext_y > 0.0) nthElementAxis(1, self.items[0..self.item_count], start, mid, end);
+            mid = start + (count >> 1);
+            left_b = computeSliceBounds(self.items[0..self.item_count], start, mid);
+            right_b = computeSliceBounds(self.items[0..self.item_count], mid, end);
         }
 
+        const left_count = mid - start;
         // Preorder layout: left child is guaranteed to be node_idx + 1
-        _ = self.buildNode(start, left_count);
-        const right_idx = self.buildNode(mid, count - left_count);
+        _ = self.buildNode(start, left_count, left_b, depth + 1);
+        const right_idx = self.buildNode(mid, count - left_count, right_b, depth + 1);
 
         self.nodes[node_idx] = .{
-            .min_x = min_x,
-            .min_y = min_y,
-            .max_x = max_x,
-            .max_y = max_y,
+            .min_x = b.min_x,
+            .min_y = b.min_y,
+            .max_x = b.max_x,
+            .max_y = b.max_y,
             .right_or_first = right_idx,
             .count = 0,
         };
@@ -829,6 +914,16 @@ pub const Bvh2D = extern struct {
         self.node_count = 0;
         self.item_count = 0;
         if (item_bounds.len == 0) return;
+
+        const inf = math.inf(f32);
+        var min_x: f32 = inf;
+        var min_y: f32 = inf;
+        var max_x_all: f32 = -inf;
+        var max_y_all: f32 = -inf;
+        var cmin_x: f32 = inf;
+        var cmax_x: f32 = -inf;
+        var cmin_y: f32 = inf;
+        var cmax_y: f32 = -inf;
 
         var n: u32 = 0;
         for (item_bounds, 0..) |r, idx| {
@@ -848,16 +943,35 @@ pub const Bvh2D = extern struct {
                 .max_y = max_y,
                 .id = id,
             };
+            min_x = @min(min_x, r.x);
+            min_y = @min(min_y, r.y);
+            max_x_all = @max(max_x_all, max_x);
+            max_y_all = @max(max_y_all, max_y);
+            const cx2 = r.x + max_x;
+            const cy2 = r.y + max_y;
+            cmin_x = @min(cmin_x, cx2);
+            cmax_x = @max(cmax_x, cx2);
+            cmin_y = @min(cmin_y, cy2);
+            cmax_y = @max(cmax_y, cy2);
             n += 1;
         }
         self.item_count = n;
         if (n == 0) return;
-        // Max recursion depth is strictly <= ceil(log2(1024)) = 10
-        _ = self.buildNode(0, n);
+        _ = self.buildNode(0, n, .{
+            .min_x = min_x,
+            .min_y = min_y,
+            .max_x = max_x_all,
+            .max_y = max_y_all,
+            .cmin_x = cmin_x,
+            .cmax_x = cmax_x,
+            .cmin_y = cmin_y,
+            .cmax_y = cmax_y,
+        }, 0);
     }
 
     inline fn aabbOverlap(ax0: f32, ay0: f32, ax1: f32, ay1: f32, bx0: f32, by0: f32, bx1: f32, by1: f32) bool {
-        return ax0 <= bx1 and ax1 >= bx0 and ay0 <= by1 and ay1 >= by0;
+        // Branchless bitwise AND avoids 3 intermediate branch mispredictions per node/item test
+        return (ax0 <= bx1) & (ax1 >= bx0) & (ay0 <= by1) & (ay1 >= by0);
     }
 
     pub fn queryRect(self: *const Bvh2D, query_rect: Rect, out_ids: []u32) usize {
@@ -883,53 +997,71 @@ pub const Bvh2D = extern struct {
 
         var stack: [64]u32 = undefined;
         var sp: usize = 0;
-        stack[sp] = 0;
-        sp += 1;
-
+        var cur_idx: u32 = 0;
         var hit_n: usize = 0;
-        while (sp > 0) {
-            sp -= 1;
-            const node_idx = stack[sp];
-            if (node_idx >= nc) continue;
-            const node = self.nodes[node_idx];
 
+        while (true) {
+            const node = self.nodes[cur_idx];
             if (node.count > 0) {
                 const start = node.right_or_first;
-                if (start >= ic) continue;
-                const end = @min(start +| node.count, ic);
-                var i = start;
-                while (i < end) : (i += 1) {
-                    const it = self.items[i];
-                    if (aabbOverlap(it.min_x, it.min_y, it.max_x, it.max_y, qx0, qy0, qx1, qy1)) {
-                        if (hit_n >= out_ids.len) return hit_n;
-                        out_ids[hit_n] = it.id;
-                        hit_n += 1;
+                if (start < ic) {
+                    const end = @min(start +| node.count, ic);
+                    var i = start;
+                    while (i < end) : (i += 1) {
+                        const it = self.items[i];
+                        if (aabbOverlap(it.min_x, it.min_y, it.max_x, it.max_y, qx0, qy0, qx1, qy1)) {
+                            if (hit_n >= out_ids.len) return hit_n;
+                            out_ids[hit_n] = it.id;
+                            hit_n += 1;
+                        }
                     }
                 }
+                if (sp == 0) break;
+                sp -= 1;
+                cur_idx = stack[sp];
             } else {
-                const left_idx = node_idx + 1;
+                const left_idx = cur_idx + 1;
                 const right_idx = node.right_or_first;
-                if (right_idx < nc) {
-                    const rn = self.nodes[right_idx];
-                    if (aabbOverlap(rn.min_x, rn.min_y, rn.max_x, rn.max_y, qx0, qy0, qx1, qy1)) {
-                        if (sp < stack.len) {
-                            stack[sp] = right_idx;
-                            sp += 1;
-                        }
-                    }
-                }
-                if (left_idx < nc) {
+                const hit_l = left_idx < nc and blk: {
                     const ln = self.nodes[left_idx];
-                    if (aabbOverlap(ln.min_x, ln.min_y, ln.max_x, ln.max_y, qx0, qy0, qx1, qy1)) {
-                        if (sp < stack.len) {
-                            stack[sp] = left_idx;
-                            sp += 1;
-                        }
+                    break :blk aabbOverlap(ln.min_x, ln.min_y, ln.max_x, ln.max_y, qx0, qy0, qx1, qy1);
+                };
+                const hit_r = right_idx < nc and blk: {
+                    const rn = self.nodes[right_idx];
+                    break :blk aabbOverlap(rn.min_x, rn.min_y, rn.max_x, rn.max_y, qx0, qy0, qx1, qy1);
+                };
+                if (hit_l) {
+                    if (hit_r and sp < stack.len) {
+                        stack[sp] = right_idx;
+                        sp += 1;
                     }
+                    cur_idx = left_idx;
+                } else if (hit_r) {
+                    cur_idx = right_idx;
+                } else {
+                    if (sp == 0) break;
+                    sp -= 1;
+                    cur_idx = stack[sp];
                 }
             }
         }
         return hit_n;
+    }
+
+    inline fn rayAabbSlabFast(
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        inv_d: @Vector(4, f32),
+        neg_o_inv_d: @Vector(4, f32),
+        best_t: f32,
+    ) ?f32 {
+        const box = @Vector(4, f32){ min_x, min_y, max_x, max_y };
+        const t = @mulAdd(@Vector(4, f32), box, inv_d, neg_o_inv_d);
+        const tmin = @max(@as(f32, 0.0), @max(@min(t[0], t[2]), @min(t[1], t[3])));
+        const tmax = @min(best_t, @min(@max(t[0], t[2]), @max(t[1], t[3])));
+        return if (tmin <= tmax) tmin else null;
     }
 
     inline fn rayAabbSlab(
@@ -988,24 +1120,114 @@ pub const Bvh2D = extern struct {
 
         const inv_dx: f32 = if (dx != 0.0) 1.0 / dx else 0.0;
         const inv_dy: f32 = if (dy != 0.0) 1.0 / dy else 0.0;
-        if ((dx == 0.0 or !math.isFinite(inv_dx)) and (dy == 0.0 or !math.isFinite(inv_dy))) {
-            return null;
-        }
-
-        const root = self.nodes[0];
-        if (rayAabbSlab(root.min_x, root.min_y, root.max_x, root.max_y, ox, oy, dx, dy, inv_dx, inv_dy, max_t) == null) {
-            return null;
-        }
+        const dx_ok = dx != 0.0 and math.isFinite(inv_dx);
+        const dy_ok = dy != 0.0 and math.isFinite(inv_dy);
+        if (!dx_ok and !dy_ok) return null;
 
         const StackEntry = struct { idx: u32, t: f32 };
         var stack: [64]StackEntry = undefined;
         var sp: usize = 0;
-        stack[sp] = .{ .idx = 0, .t = 0.0 };
-        sp += 1;
 
         var best_t = max_t;
         var best_id: u32 = 0;
         var found = false;
+
+        if (dx_ok and dy_ok) {
+            const inv_d = @Vector(4, f32){ inv_dx, inv_dy, inv_dx, inv_dy };
+            const neg_o_inv_d = @Vector(4, f32){ -ox * inv_dx, -oy * inv_dy, -ox * inv_dx, -oy * inv_dy };
+
+            const root = self.nodes[0];
+            if (rayAabbSlabFast(root.min_x, root.min_y, root.max_x, root.max_y, inv_d, neg_o_inv_d, max_t) == null) {
+                return null;
+            }
+
+            var cur_idx: u32 = 0;
+            while (true) {
+                const node = self.nodes[cur_idx];
+                if (node.count > 0) {
+                    const start = node.right_or_first;
+                    if (start < ic) {
+                        const end = @min(start +| node.count, ic);
+                        var i = start;
+                        while (i < end) : (i += 1) {
+                            const it = self.items[i];
+                            if (rayAabbSlabFast(it.min_x, it.min_y, it.max_x, it.max_y, inv_d, neg_o_inv_d, best_t)) |hit_t| {
+                                if (!found or hit_t < best_t or (hit_t == best_t and it.id < best_id)) {
+                                    found = true;
+                                    best_t = hit_t;
+                                    best_id = it.id;
+                                }
+                            }
+                        }
+                    }
+                    // Pop next unpruned node from stack
+                    while (true) {
+                        if (sp == 0) {
+                            if (!found) return null;
+                            return .{ .id = best_id, .t = best_t };
+                        }
+                        sp -= 1;
+                        const e = stack[sp];
+                        if (e.t <= best_t) {
+                            cur_idx = e.idx;
+                            break;
+                        }
+                    }
+                } else {
+                    const left_idx = cur_idx + 1;
+                    const right_idx = node.right_or_first;
+                    const lt: ?f32 = if (left_idx < nc) blk: {
+                        const ln = self.nodes[left_idx];
+                        break :blk rayAabbSlabFast(ln.min_x, ln.min_y, ln.max_x, ln.max_y, inv_d, neg_o_inv_d, best_t);
+                    } else null;
+                    const rt: ?f32 = if (right_idx < nc) blk: {
+                        const rn = self.nodes[right_idx];
+                        break :blk rayAabbSlabFast(rn.min_x, rn.min_y, rn.max_x, rn.max_y, inv_d, neg_o_inv_d, best_t);
+                    } else null;
+
+                    if (lt != null and rt != null) {
+                        if (lt.? <= rt.?) {
+                            if (sp < stack.len) {
+                                stack[sp] = .{ .idx = right_idx, .t = rt.? };
+                                sp += 1;
+                            }
+                            cur_idx = left_idx;
+                        } else {
+                            if (sp < stack.len) {
+                                stack[sp] = .{ .idx = left_idx, .t = lt.? };
+                                sp += 1;
+                            }
+                            cur_idx = right_idx;
+                        }
+                    } else if (lt != null) {
+                        cur_idx = left_idx;
+                    } else if (rt != null) {
+                        cur_idx = right_idx;
+                    } else {
+                        while (true) {
+                            if (sp == 0) {
+                                if (!found) return null;
+                                return .{ .id = best_id, .t = best_t };
+                            }
+                            sp -= 1;
+                            const e = stack[sp];
+                            if (e.t <= best_t) {
+                                cur_idx = e.idx;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Axis-aligned / subnormal direction fallback path
+        const root = self.nodes[0];
+        if (rayAabbSlab(root.min_x, root.min_y, root.max_x, root.max_y, ox, oy, dx, dy, inv_dx, inv_dy, max_t) == null) {
+            return null;
+        }
+        stack[sp] = .{ .idx = 0, .t = 0.0 };
+        sp += 1;
 
         while (sp > 0) {
             sp -= 1;
@@ -1041,7 +1263,6 @@ pub const Bvh2D = extern struct {
                 } else null;
 
                 if (lt != null and rt != null) {
-                    // Push farther child first so nearer child is traversed first
                     if (lt.? <= rt.?) {
                         if (sp + 2 <= stack.len) {
                             stack[sp] = .{ .idx = right_idx, .t = rt.? };
@@ -1300,15 +1521,24 @@ pub const XpbdWorld = extern struct {
 
         const gx: f32 = if (math.isFinite(self.gravity_x)) self.gravity_x else 0.0;
         const gy: f32 = if (math.isFinite(self.gravity_y)) self.gravity_y else 0.0;
+        const gx_dt: f32 = gx * sub_dt;
+        const gy_dt: f32 = gy * sub_dt;
         const damp_coeff: f32 = if (math.isFinite(self.damping) and self.damping >= 0.0) @min(self.damping, 100.0) else 0.0;
         const damp_scale: f32 = 1.0 / (1.0 + damp_coeff * sub_dt);
         const restit: f32 = if (math.isFinite(self.restitution)) @min(1.0, @max(0.0, self.restitution)) else 0.0;
         const g_thresh_x = 2.0 * @abs(gx) * sub_dt + 1e-3;
         const g_thresh_y = 2.0 * @abs(gy) * sub_dt + 1e-3;
+        const active_bounds = self.has_bounds and self.bounds.w > 0.0 and self.bounds.h > 0.0;
+        const bx = self.bounds.x;
+        const by = self.bounds.y;
+        const bx1 = bx + self.bounds.w;
+        const by1 = by + self.bounds.h;
+        const bmid_x = bx + self.bounds.w * 0.5;
+        const bmid_y = by + self.bounds.h * 0.5;
 
-        var s: u32 = 0;
-        while (s < substeps) : (s += 1) {
-            // 1. Semi-implicit Euler position prediction
+        // Precompute sanitized inverse masses and constraint parameters ONCE across all substeps
+        var w_arr: [XPBD_MAX_BODIES]f32 = undefined;
+        {
             var i: u32 = 0;
             while (i < p_count) : (i += 1) {
                 const p = &self.particles[i];
@@ -1318,105 +1548,128 @@ pub const XpbdWorld = extern struct {
                     p.vx = 0.0;
                     p.vy = 0.0;
                 }
-                p.prev_x = p.x;
-                p.prev_y = p.y;
-                if (p.pinned or p.inv_mass <= 0.0) {
-                    p.vx = 0.0;
-                    p.vy = 0.0;
-                    continue;
-                }
                 if (!math.isFinite(p.vx)) p.vx = 0.0;
                 if (!math.isFinite(p.vy)) p.vy = 0.0;
-                p.vx = (p.vx + gx * sub_dt) * damp_scale;
-                p.vy = (p.vy + gy * sub_dt) * damp_scale;
-                p.x += p.vx * sub_dt;
-                p.y += p.vy * sub_dt;
+                w_arr[i] = if (p.pinned or !math.isFinite(p.inv_mass) or p.inv_mass <= 0.0) 0.0 else p.inv_mass;
             }
+        }
 
-            // 2. XPBD distance constraint projection (Small Steps: reset lambda each substep)
+        const PreConstraint = struct {
+            a: u32,
+            b: u32,
+            w1: f32,
+            w2: f32,
+            rl: f32,
+            denom: f32,
+            src_idx: u32,
+        };
+        var pre_c: [XPBD_MAX_CONSTRAINTS]PreConstraint = undefined;
+        var valid_c: u32 = 0;
+        {
             var ci: u32 = 0;
             while (ci < c_count) : (ci += 1) {
                 const c = &self.constraints[ci];
                 c.lambda = 0.0;
                 if (c.a >= p_count or c.b >= p_count or c.a == c.b) continue;
-                const pa = &self.particles[c.a];
-                const pb = &self.particles[c.b];
-
-                const w1: f32 = if (pa.pinned or !math.isFinite(pa.inv_mass) or pa.inv_mass <= 0.0) 0.0 else pa.inv_mass;
-                const w2: f32 = if (pb.pinned or !math.isFinite(pb.inv_mass) or pb.inv_mass <= 0.0) 0.0 else pb.inv_mass;
+                const w1 = w_arr[c.a];
+                const w2 = w_arr[c.b];
                 const w_sum = w1 + w2;
                 if (w_sum <= 0.0 or !math.isFinite(w_sum)) continue;
+                const rl = if (math.isFinite(c.rest_len) and c.rest_len >= 0.0) c.rest_len else 0.0;
+                const comp = if (math.isFinite(c.compliance) and c.compliance >= 0.0) c.compliance else 0.0;
+                const alpha_tilde: f32 = if (comp > 0.0) comp * inv_sub_dt2 else 0.0;
+                const denom = w_sum + alpha_tilde;
+                if (denom <= 1e-12 or !math.isFinite(denom)) continue;
+                pre_c[valid_c] = .{
+                    .a = c.a,
+                    .b = c.b,
+                    .w1 = w1,
+                    .w2 = w2,
+                    .rl = rl,
+                    .denom = denom,
+                    .src_idx = ci,
+                };
+                valid_c += 1;
+            }
+        }
+
+        var s: u32 = 0;
+        while (s < substeps) : (s += 1) {
+            // 1. Semi-implicit Euler position prediction
+            var i: u32 = 0;
+            while (i < p_count) : (i += 1) {
+                const p = &self.particles[i];
+                p.prev_x = p.x;
+                p.prev_y = p.y;
+                if (w_arr[i] == 0.0) {
+                    p.vx = 0.0;
+                    p.vy = 0.0;
+                    continue;
+                }
+                const vx = (p.vx + gx_dt) * damp_scale;
+                const vy = (p.vy + gy_dt) * damp_scale;
+                p.vx = vx;
+                p.vy = vy;
+                p.x += vx * sub_dt;
+                p.y += vy * sub_dt;
+            }
+
+            // 2. XPBD distance constraint projection (single fused fdiv per constraint!)
+            var ci: u32 = 0;
+            while (ci < valid_c) : (ci += 1) {
+                const pc = pre_c[ci];
+                const pa = &self.particles[pc.a];
+                const pb = &self.particles[pc.b];
 
                 const dx = pb.x - pa.x;
                 const dy = pb.y - pa.y;
                 const dist = @sqrt(dx * dx + dy * dy);
-                if (dist < 1e-7 or !math.isFinite(dist)) continue;
+                if (dist < 1e-7) continue;
 
-                const rl = if (math.isFinite(c.rest_len) and c.rest_len >= 0.0) c.rest_len else 0.0;
-                const comp = if (math.isFinite(c.compliance) and c.compliance >= 0.0) c.compliance else 0.0;
-                const C = dist - rl;
-                const alpha_tilde: f32 = if (comp > 0.0) comp * inv_sub_dt2 else 0.0;
-                const denom = w_sum + alpha_tilde;
-                if (denom <= 1e-12 or !math.isFinite(denom)) continue;
-
-                const dlambda = (-C - alpha_tilde * c.lambda) / denom;
-                if (!math.isFinite(dlambda)) continue;
-                c.lambda += dlambda;
-
-                const inv_dist = 1.0 / dist;
-                const nx = dx * inv_dist;
-                const ny = dy * inv_dist;
-
-                if (w1 > 0.0) {
-                    pa.x -= w1 * dlambda * nx;
-                    pa.y -= w1 * dlambda * ny;
+                const C = dist - pc.rl;
+                const d_denom = pc.denom * dist;
+                const corr = -C / d_denom;
+                if (s + 1 == substeps) {
+                    self.constraints[pc.src_idx].lambda = corr * dist;
                 }
-                if (w2 > 0.0) {
-                    pb.x += w2 * dlambda * nx;
-                    pb.y += w2 * dlambda * ny;
+
+                const cx = dx * corr;
+                const cy = dy * corr;
+                if (pc.w1 > 0.0) {
+                    pa.x -= pc.w1 * cx;
+                    pa.y -= pc.w1 * cy;
+                }
+                if (pc.w2 > 0.0) {
+                    pb.x += pc.w2 * cx;
+                    pb.y += pc.w2 * cy;
                 }
             }
 
             // 3. World boundary collision & velocity update
-            i = 0;
-            while (i < p_count) : (i += 1) {
-                const p = &self.particles[i];
-                if (p.pinned or p.inv_mass <= 0.0) {
-                    p.vx = 0.0;
-                    p.vy = 0.0;
-                    continue;
-                }
+            if (active_bounds) {
+                i = 0;
+                while (i < p_count) : (i += 1) {
+                    if (w_arr[i] == 0.0) continue;
+                    const p = &self.particles[i];
+                    const pre_vx = (p.x - p.prev_x) * inv_sub_dt;
+                    const pre_vy = (p.y - p.prev_y) * inv_sub_dt;
 
-                if (!math.isFinite(p.x) or !math.isFinite(p.y)) {
-                    p.x = p.prev_x;
-                    p.y = p.prev_y;
-                    p.vx = 0.0;
-                    p.vy = 0.0;
-                    continue;
-                }
-
-                const pre_vx = (p.x - p.prev_x) * inv_sub_dt;
-                const pre_vy = (p.y - p.prev_y) * inv_sub_dt;
-                var hit_x = false;
-                var hit_y = false;
-
-                if (self.has_bounds and self.bounds.w > 0.0 and self.bounds.h > 0.0) {
                     const r = @max(0.0, p.radius);
-                    var min_x = self.bounds.x + r;
-                    var max_x = self.bounds.x + self.bounds.w - r;
+                    var min_x = bx + r;
+                    var max_x = bx1 - r;
                     if (min_x > max_x) {
-                        const mid_x = self.bounds.x + self.bounds.w * 0.5;
-                        min_x = mid_x;
-                        max_x = mid_x;
+                        min_x = bmid_x;
+                        max_x = bmid_x;
                     }
-                    var min_y = self.bounds.y + r;
-                    var max_y = self.bounds.y + self.bounds.h - r;
+                    var min_y = by + r;
+                    var max_y = by1 - r;
                     if (min_y > max_y) {
-                        const mid_y = self.bounds.y + self.bounds.h * 0.5;
-                        min_y = mid_y;
-                        max_y = mid_y;
+                        min_y = bmid_y;
+                        max_y = bmid_y;
                     }
 
+                    var hit_x = false;
+                    var hit_y = false;
                     if (p.x < min_x) {
                         p.x = min_x;
                         if (pre_vx < 0.0) hit_x = true;
@@ -1432,16 +1685,23 @@ pub const XpbdWorld = extern struct {
                         p.y = max_y;
                         if (pre_vy > 0.0) hit_y = true;
                     }
-                }
 
-                p.vx = (p.x - p.prev_x) * inv_sub_dt;
-                p.vy = (p.y - p.prev_y) * inv_sub_dt;
-
-                if (hit_x) {
-                    p.vx = if (@abs(pre_vx) > g_thresh_x) (-pre_vx * restit) else 0.0;
+                    p.vx = if (hit_x)
+                        (if (@abs(pre_vx) > g_thresh_x) (-pre_vx * restit) else 0.0)
+                    else
+                        (p.x - p.prev_x) * inv_sub_dt;
+                    p.vy = if (hit_y)
+                        (if (@abs(pre_vy) > g_thresh_y) (-pre_vy * restit) else 0.0)
+                    else
+                        (p.y - p.prev_y) * inv_sub_dt;
                 }
-                if (hit_y) {
-                    p.vy = if (@abs(pre_vy) > g_thresh_y) (-pre_vy * restit) else 0.0;
+            } else {
+                i = 0;
+                while (i < p_count) : (i += 1) {
+                    if (w_arr[i] == 0.0) continue;
+                    const p = &self.particles[i];
+                    p.vx = (p.x - p.prev_x) * inv_sub_dt;
+                    p.vy = (p.y - p.prev_y) * inv_sub_dt;
                 }
             }
         }

@@ -72,11 +72,79 @@ pub fn isAsciiFast(bytes: []const u8) bool {
     return simd.isAscii(bytes);
 }
 
+/// Fast 64-byte unrolled SIMD ASCII alphabetic counter for deferred LTR strong count.
+inline fn countAsciiAlpha(bytes: []const u8) u32 {
+    const bit5: Vec16 = @splat(0x20);
+    const ch_a: Vec16 = @splat('a');
+    const ch_z: Vec16 = @splat('z');
+    const ones: Vec16 = @splat(1);
+    const zeros: Vec16 = @splat(0);
+
+    var total: u32 = 0;
+    var i: usize = 0;
+    while (i + 64 <= bytes.len) : (i += 64) {
+        var acc: Vec16 = zeros;
+        // Accumulate up to 64 * 60 = 3840 bytes (60 * 4 = 240 <= 255) before horizontal reduce
+        var blk: usize = 0;
+        while (blk < 60 and i + 64 <= bytes.len) : ({
+            blk += 1;
+            i += 64;
+        }) {
+            const l0 = @as(Vec16, bytes[i..][0..16].*) | bit5;
+            const l1 = @as(Vec16, bytes[i + 16 ..][0..16].*) | bit5;
+            const l2 = @as(Vec16, bytes[i + 32 ..][0..16].*) | bit5;
+            const l3 = @as(Vec16, bytes[i + 48 ..][0..16].*) | bit5;
+            acc += @select(u8, (l0 >= ch_a) & (l0 <= ch_z), ones, zeros);
+            acc += @select(u8, (l1 >= ch_a) & (l1 <= ch_z), ones, zeros);
+            acc += @select(u8, (l2 >= ch_a) & (l2 <= ch_z), ones, zeros);
+            acc += @select(u8, (l3 >= ch_a) & (l3 <= ch_z), ones, zeros);
+        }
+        // Widen before reduce to prevent u8 overflow during horizontal sum
+        const wide: @Vector(16, u16) = acc;
+        total +|= @reduce(.Add, wide);
+        if (i + 64 > bytes.len) break;
+    }
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const lo = @as(Vec16, bytes[i..][0..16].*) | bit5;
+        const m = @select(u8, (lo >= ch_a) & (lo <= ch_z), ones, zeros);
+        total +|= @reduce(.Add, m);
+    }
+    while (i < bytes.len) : (i += 1) {
+        const lo = bytes[i] | 0x20;
+        if (lo >= 'a' and lo <= 'z') total +|= 1;
+    }
+    return total;
+}
+
 pub fn analyze(bytes: []const u8) ScriptInfo {
     var info = ScriptInfo{};
+    var i: usize = 0;
+
+    // 64-byte unrolled NEON pure-ASCII prefix fast-skip:
+    // Checks 64 bytes/iter via OR-reduction of high bit; if the entire slice is ASCII,
+    // returns immediately without ever computing alpha counts (rtl_strong == 0 -> rtl_dominant == false).
+    while (i + 64 <= bytes.len) : (i += 64) {
+        const v0: Vec16 = bytes[i..][0..16].*;
+        const v1: Vec16 = bytes[i + 16 ..][0..16].*;
+        const v2: Vec16 = bytes[i + 32 ..][0..16].*;
+        const v3: Vec16 = bytes[i + 48 ..][0..16].*;
+        const any_hi = (v0 | v1) | (v2 | v3);
+        if ((@reduce(.Or, any_hi) & 0x80) != 0) break;
+    }
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const v: Vec16 = bytes[i..][0..16].*;
+        if ((@reduce(.Or, v) & 0x80) != 0) break;
+    }
+    while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+
+    const ascii_prefix = i;
+    const prefix_u32: u32 = @intCast(@min(ascii_prefix, std.math.maxInt(u32)));
+    info.codepoint_count = prefix_u32;
+    info.cluster_count = prefix_u32;
+    if (i == bytes.len) return info;
+
     var rtl_strong: u32 = 0;
     var ltr_strong: u32 = 0;
-    var i: usize = 0;
     var prev_zwj = false;
 
     const bit5: Vec16 = @splat(0x20);
@@ -86,7 +154,33 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
     const zeros: Vec16 = @splat(0);
 
     while (i < bytes.len) {
-        // 16-byte ARM64 NEON fast path for pure ASCII spans
+        // 64-byte unrolled NEON fast-skip for ASCII spans inside mixed text
+        if (i + 64 <= bytes.len) {
+            const v0: Vec16 = bytes[i..][0..16].*;
+            const v1: Vec16 = bytes[i + 16 ..][0..16].*;
+            const v2: Vec16 = bytes[i + 32 ..][0..16].*;
+            const v3: Vec16 = bytes[i + 48 ..][0..16].*;
+            if ((@reduce(.Or, (v0 | v1) | (v2 | v3)) & 0x80) == 0) {
+                const l0 = v0 | bit5;
+                const l1 = v1 | bit5;
+                const l2 = v2 | bit5;
+                const l3 = v3 | bit5;
+                const s0 = @select(u8, (l0 >= ch_a) & (l0 <= ch_z), ones, zeros);
+                const s1 = @select(u8, (l1 >= ch_a) & (l1 <= ch_z), ones, zeros);
+                const s2 = @select(u8, (l2 >= ch_a) & (l2 <= ch_z), ones, zeros);
+                const s3 = @select(u8, (l3 >= ch_a) & (l3 <= ch_z), ones, zeros);
+                const sum_v = (s0 + s1) + (s2 + s3);
+                const alpha_count: u32 = @reduce(.Add, sum_v);
+                ltr_strong +|= alpha_count;
+                info.codepoint_count +|= 64;
+                info.cluster_count +|= if (prev_zwj and info.cluster_count > 0) 63 else 64;
+                prev_zwj = false;
+                i += 64;
+                continue;
+            }
+        }
+
+        // 16-byte ARM64 NEON fast path for shorter ASCII spans
         if (i + 16 <= bytes.len) {
             const v: Vec16 = bytes[i..][0..16].*;
             if (@reduce(.Or, v) < 0x80) {
@@ -135,6 +229,11 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
             info.cluster_count +|= 1;
         }
         prev_zwj = (d.cp == 0x200D);
+    }
+
+    // Only count ASCII letters in the initial ASCII prefix if RTL strong characters were found
+    if (rtl_strong > 0 and ascii_prefix > 0) {
+        ltr_strong +|= countAsciiAlpha(bytes[0..ascii_prefix]);
     }
     info.rtl_dominant = rtl_strong > 0 and rtl_strong >= ltr_strong;
     return info;

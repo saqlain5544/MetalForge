@@ -276,16 +276,17 @@ pub fn lttb(
                 avg_end = last_idx + 1;
             }
 
-            // 4-point unrolled f64 sum of in_y; if finite, avg_x is exact O(1) midpoint!
-            var sy0: Vec2d = .{ 0.0, 0.0 };
-            var sy1: Vec2d = .{ 0.0, 0.0 };
+            // 8-point unrolled f32 SIMD sum of in_y; if finite, avg_x is exact O(1) midpoint!
+            const Vec4 = @Vector(4, f32);
+            var sy0: Vec4 = @splat(0.0);
+            var sy1: Vec4 = @splat(0.0);
             var j: u32 = avg_start;
-            while (j + 4 <= avg_end) : (j += 4) {
-                sy0 += Vec2d{ in_y[j], in_y[j + 1] };
-                sy1 += Vec2d{ in_y[j + 2], in_y[j + 3] };
+            while (j + 8 <= avg_end) : (j += 8) {
+                sy0 += @as(Vec4, in_y[j..][0..4].*);
+                sy1 += @as(Vec4, in_y[j + 4 ..][0..4].*);
             }
             const sy_tot = sy0 + sy1;
-            var avg_y = sy_tot[0] + sy_tot[1];
+            var avg_y: f64 = @as(f64, sy_tot[0]) + @as(f64, sy_tot[1]) + @as(f64, sy_tot[2]) + @as(f64, sy_tot[3]);
             while (j < avg_end) : (j += 1) {
                 avg_y += in_y[j];
             }
@@ -320,28 +321,41 @@ pub fn lttb(
             const dx_ac = a_x - avg_x;
             const dy_ac = avg_y - a_y;
             const c_const = -(dx_ac * a_y + a_x * dy_ac);
-            const dx_v: Vec2d = @splat(dx_ac);
-            const step4_v: Vec2d = @splat(4.0 * dy_ac);
+            // Shift origin to range_offs in f64 so f32 SIMD inner loop has zero catastrophic cancellation!
+            const c_shifted: f32 = @floatCast(c_const + @as(f64, @floatFromInt(range_offs)) * dy_ac);
+            const dx_f: f32 = @floatCast(dx_ac);
+            const dy_f: f32 = @floatCast(dy_ac);
+            const dx_v: Vec4 = @splat(dx_f);
+            const step8_v: Vec4 = @splat(8.0 * dy_f);
 
-            var max_area: f64 = -1.0;
+            var max_area: f32 = -1.0;
             var best_k: u32 = range_offs;
             var best_y: f32 = @floatCast(a_y);
             var found = false;
 
             var k: u32 = range_offs;
-            const kf0: f64 = @floatFromInt(k);
-            var ramp01 = Vec2d{ kf0 * dy_ac + c_const, (kf0 + 1.0) * dy_ac + c_const };
-            var ramp23 = Vec2d{ (kf0 + 2.0) * dy_ac + c_const, (kf0 + 3.0) * dy_ac + c_const };
-            while (k + 4 <= range_to) : (k += 4) {
-                const py01 = Vec2d{ in_y[k], in_y[k + 1] };
-                const py23 = Vec2d{ in_y[k + 2], in_y[k + 3] };
-                const a01 = @abs(dx_v * py01 + ramp01);
-                const a23 = @abs(dx_v * py23 + ramp23);
-                const m = @max(a01, a23);
-                if (@max(m[0], m[1]) > max_area) {
-                    inline for (0..4) |lane| {
+            var ramp03 = Vec4{
+                c_shifted,
+                c_shifted + dy_f,
+                c_shifted + 2.0 * dy_f,
+                c_shifted + 3.0 * dy_f,
+            };
+            var ramp47 = Vec4{
+                c_shifted + 4.0 * dy_f,
+                c_shifted + 5.0 * dy_f,
+                c_shifted + 6.0 * dy_f,
+                c_shifted + 7.0 * dy_f,
+            };
+            while (k + 8 <= range_to) : (k += 8) {
+                const py03: Vec4 = in_y[k..][0..4].*;
+                const py47: Vec4 = in_y[k + 4 ..][0..4].*;
+                const a03 = @abs(dx_v * py03 + ramp03);
+                const a47 = @abs(dx_v * py47 + ramp47);
+                const m4 = @max(a03, a47);
+                if (@reduce(.Max, m4) > max_area) {
+                    inline for (0..8) |lane| {
                         const py = in_y[k + lane];
-                        const area = if (lane < 2) a01[lane] else a23[lane - 2];
+                        const area = if (lane < 4) a03[lane] else a47[lane - 4];
                         if (area > max_area and math.isFinite(py)) {
                             max_area = area;
                             best_k = k + @as(u32, @intCast(lane));
@@ -350,12 +364,12 @@ pub fn lttb(
                         }
                     }
                 }
-                ramp01 += step4_v;
-                ramp23 += step4_v;
+                ramp03 += step8_v;
+                ramp47 += step8_v;
             }
             while (k < range_to) : (k += 1) {
                 const py = in_y[k];
-                const area = @abs(dx_ac * @as(f64, py) + @as(f64, @floatFromInt(k)) * dy_ac + c_const);
+                const area: f32 = @floatCast(@abs(dx_ac * @as(f64, py) + @as(f64, @floatFromInt(k)) * dy_ac + c_const));
                 if (area > max_area and math.isFinite(py)) {
                     max_area = area;
                     best_k = k;
@@ -559,25 +573,52 @@ pub fn fftRealMagnitude(
     var re: [MAX_HALF_FFT]f32 align(16) = undefined;
     var im: [MAX_HALF_FFT]f32 align(16) = undefined;
 
+    const Vec4 = @Vector(4, f32);
+    const zero4: Vec4 = @splat(0.0);
+
     if (apply_hann_window) {
-        for (0..m) |k| {
-            const s_idx = k << 1;
-            const r0 = samples[s_idx];
-            const r1 = samples[s_idx + 1];
-            const c0 = if (math.isFinite(r0)) r0 else 0.0;
-            const c1 = if (math.isFinite(r1)) r1 else 0.0;
-            const j: usize = FFT_BITREV9[k] >> rev_shift;
-            re[j] = c0 * FFT_HANN1024[s_idx * hann_stride];
-            im[j] = c1 * FFT_HANN1024[(s_idx + 1) * hann_stride];
+        if (hann_stride == 1) {
+            // Vectorized 4-wide NEON Hann window apply + branchless finite sanitize for 1024-pt FFT
+            var k: usize = 0;
+            while (k < m) : (k += 2) {
+                const s_idx = k << 1;
+                const sv: Vec4 = samples[s_idx..][0..4].*;
+                const hv: Vec4 = FFT_HANN1024[s_idx..][0..4].*;
+                const diff = sv - sv;
+                const clean = @select(f32, diff == zero4, sv, zero4);
+                const w = clean * hv;
+                const j0: usize = FFT_BITREV9[k];
+                const j1: usize = FFT_BITREV9[k + 1];
+                re[j0] = w[0];
+                im[j0] = w[1];
+                re[j1] = w[2];
+                im[j1] = w[3];
+            }
+        } else {
+            for (0..m) |k| {
+                const s_idx = k << 1;
+                const r0 = samples[s_idx];
+                const r1 = samples[s_idx + 1];
+                const c0 = if (math.isFinite(r0)) r0 else 0.0;
+                const c1 = if (math.isFinite(r1)) r1 else 0.0;
+                const j: usize = FFT_BITREV9[k] >> rev_shift;
+                re[j] = c0 * FFT_HANN1024[s_idx * hann_stride];
+                im[j] = c1 * FFT_HANN1024[(s_idx + 1) * hann_stride];
+            }
         }
     } else {
-        for (0..m) |k| {
+        var k: usize = 0;
+        while (k < m) : (k += 2) {
             const s_idx = k << 1;
-            const r0 = samples[s_idx];
-            const r1 = samples[s_idx + 1];
-            const j: usize = FFT_BITREV9[k] >> rev_shift;
-            re[j] = if (math.isFinite(r0)) r0 else 0.0;
-            im[j] = if (math.isFinite(r1)) r1 else 0.0;
+            const sv: Vec4 = samples[s_idx..][0..4].*;
+            const diff = sv - sv;
+            const clean = @select(f32, diff == zero4, sv, zero4);
+            const j0: usize = FFT_BITREV9[k] >> rev_shift;
+            const j1: usize = FFT_BITREV9[k + 1] >> rev_shift;
+            re[j0] = clean[0];
+            im[j0] = clean[1];
+            re[j1] = clean[2];
+            im[j1] = clean[3];
         }
     }
 
@@ -622,7 +663,6 @@ pub fn fftRealMagnitude(
 
     // Remaining Cooley-Tukey DIT stages (half_len >= 4) using inline 4-wide NEON at half_len == 4
     // and 8-wide dual-pipe ARM64 NEON ASM (`mf_asm_fft_butterfly_f32`) for half_len >= 8!
-    const Vec4 = @Vector(4, f32);
     var half_len: usize = 4;
     while (half_len < m) : (half_len <<= 1) {
         const full_len = half_len << 1;
@@ -688,6 +728,73 @@ pub fn fftRealMagnitude(
 
     var k: usize = 1;
     var tw_idx: usize = tw_step;
+    if (tw_step == 1) {
+        // Vectorized 4-wide NEON real-FFT magnitude unpack (falls back to f64 only on extreme overflow)
+        const half_v: Vec4 = @splat(0.5);
+        const neg_half_v: Vec4 = @splat(-0.5);
+        const ac_v: Vec4 = @splat(@floatCast(ac_scale));
+        const rev_mask = @Vector(4, i32){ 3, 2, 1, 0 };
+        while (k + 4 <= half_m) : ({
+            k += 4;
+            tw_idx += 4;
+        }) {
+            const zkr: Vec4 = re[k..][0..4].*;
+            const zki: Vec4 = im[k..][0..4].*;
+            const mk_lo = m - (k + 3);
+            const zmr = @shuffle(f32, @as(Vec4, re[mk_lo..][0..4].*), undefined, rev_mask);
+            const zmi = @shuffle(f32, @as(Vec4, im[mk_lo..][0..4].*), undefined, rev_mask);
+
+            const er = half_v * (zkr + zmr);
+            const ei = half_v * (zki - zmi);
+            const or_ = half_v * (zki + zmi);
+            const oi = neg_half_v * (zkr - zmr);
+
+            const wr: Vec4 = FFT_COS[tw_idx..][0..4].*;
+            const wi: Vec4 = FFT_SIN[tw_idx..][0..4].*;
+            const tr = wr * or_ - wi * oi;
+            const ti = wr * oi + wi * or_;
+
+            const xkr = er + tr;
+            const xki = ei + ti;
+            const xmr = er - tr;
+            const xmi = ti - ei;
+
+            const mk_sq = xkr * xkr + xki * xki;
+            const mmk_sq = xmr * xmr + xmi * xmi;
+            const mk_v = @sqrt(mk_sq) * ac_v;
+            const mmk_v = @sqrt(mmk_sq) * ac_v;
+            const check = (mk_v - mk_v) + (mmk_v - mmk_v);
+            if (@reduce(.And, check == zero4)) {
+                mag[k..][0..4].* = mk_v;
+                mag[mk_lo..][0..4].* = @shuffle(f32, mmk_v, undefined, rev_mask);
+            } else {
+                for (0..4) |lane| {
+                    const kl = k + lane;
+                    const mkl = m - kl;
+                    const zkr_d: f64 = re[kl];
+                    const zki_d: f64 = im[kl];
+                    const zmr_d: f64 = re[mkl];
+                    const zmi_d: f64 = im[mkl];
+                    const er_d = 0.5 * (zkr_d + zmr_d);
+                    const ei_d = 0.5 * (zki_d - zmi_d);
+                    const or_d = 0.5 * (zki_d + zmi_d);
+                    const oi_d = -0.5 * (zkr_d - zmr_d);
+                    const wr_d: f64 = FFT_COS[tw_idx + lane];
+                    const wi_d: f64 = FFT_SIN[tw_idx + lane];
+                    const tr_d = wr_d * or_d - wi_d * oi_d;
+                    const ti_d = wr_d * oi_d + wi_d * or_d;
+                    const xkr_d = er_d + tr_d;
+                    const xki_d = ei_d + ti_d;
+                    const xmr_d = er_d - tr_d;
+                    const xmi_d = ti_d - ei_d;
+                    const mv1 = @sqrt(xkr_d * xkr_d + xki_d * xki_d) * ac_scale;
+                    const mv2 = @sqrt(xmr_d * xmr_d + xmi_d * xmi_d) * ac_scale;
+                    mag[kl] = if (math.isFinite(mv1)) @floatCast(@min(mv1, f32_max)) else @floatCast(f32_max);
+                    mag[mkl] = if (math.isFinite(mv2)) @floatCast(@min(mv2, f32_max)) else @floatCast(f32_max);
+                }
+            }
+        }
+    }
     while (k < half_m) : ({
         k += 1;
         tw_idx += tw_step;
@@ -726,7 +833,31 @@ pub fn fftRealMagnitude(
     if (out_db) |od| {
         const copy_n = @min(bins, od.len);
         const log2_to_db: f32 = 20.0 / math.log2(10.0);
-        for (0..copy_n) |idx| {
+        const log2_to_db_v: Vec4 = @splat(log2_to_db);
+        const min_mag_v: Vec4 = @splat(1e-6);
+        const db_lo_v: Vec4 = @splat(-120.0);
+        const db_hi_v: Vec4 = @splat(20.0);
+        const Vec4u = @Vector(4, u32);
+        const Vec4i = @Vector(4, i32);
+        const one_v: Vec4 = @splat(1.0);
+        const c1: Vec4 = @splat(1.44254494);
+        const c2: Vec4 = @splat(-0.71814526);
+        const c3: Vec4 = @splat(0.45754920);
+        const c4: Vec4 = @splat(-0.18194888);
+
+        var idx: usize = 0;
+        while (idx + 4 <= copy_n) : (idx += 4) {
+            const clamped = @max(@as(Vec4, mag[idx..][0..4].*), min_mag_v);
+            const bits: Vec4u = @bitCast(clamped);
+            const exp_i: Vec4i = @as(Vec4i, @intCast((bits >> @as(Vec4u, @splat(23))) & @as(Vec4u, @splat(0xFF)))) - @as(Vec4i, @splat(127));
+            const m_bits = (bits & @as(Vec4u, @splat(0x007FFFFF))) | @as(Vec4u, @splat(0x3F800000));
+            const mf: Vec4 = @bitCast(m_bits);
+            const f = mf - one_v;
+            const log2_v = @as(Vec4, @floatFromInt(exp_i)) + f * (c1 + f * (c2 + f * (c3 + f * c4)));
+            const db = log2_to_db_v * log2_v;
+            od[idx..][0..4].* = @max(db_lo_v, @min(db_hi_v, db));
+        }
+        while (idx < copy_n) : (idx += 1) {
             const clamped = @max(mag[idx], 1e-6);
             const db = log2_to_db * @log2(clamped);
             od[idx] = @max(-120.0, @min(20.0, db));
