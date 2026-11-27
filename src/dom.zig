@@ -1062,6 +1062,20 @@ pub const Dom = struct {
         return false;
     }
 
+    const TAG_COUNT: usize = @intFromEnum(DomTag.mf_palette) + 1;
+    const TAG_HASHES: [TAG_COUNT]u64 = blk: {
+        @setEvalBranchQuota(20000);
+        var tbl: [TAG_COUNT]u64 = undefined;
+        for (0..TAG_COUNT) |i| {
+            tbl[i] = T.hashStr(tagName(@enumFromInt(i)));
+        }
+        break :blk tbl;
+    };
+
+    inline fn tagHash(tag_raw: u8) u64 {
+        return if (tag_raw < TAG_COUNT) TAG_HASHES[tag_raw] else TAG_HASHES[0];
+    }
+
     fn tagName(tag: DomTag) []const u8 {
         return switch (tag) {
             .div => "div",
@@ -1229,10 +1243,20 @@ pub const Dom = struct {
         return self.css_tree.computedAt(cid).display == @intFromEnum(T.Display.none);
     }
 
-    /// Built-in User-Agent Default Stylesheet for every semantic HTML element.
-    fn uaDefaultStyle(tag: DomTag, dark: bool) T.CssStyle {
+    const UA_DEFAULT_BASE: T.CssStyle = blk: {
         var s = T.styleDefault();
         s.typo.overflow_wrap = 1; // break-word
+        break :blk s;
+    };
+
+    /// Built-in User-Agent Default Stylesheet for every semantic HTML element (writes in-place).
+    fn initUaDefaultStyle(s: *T.CssStyle, tag: DomTag, dark: bool) void {
+        s.* = UA_DEFAULT_BASE;
+        // Fast-exit for plain structural containers (zero color/OKLCH work!)
+        switch (tag) {
+            .div, .section, .header, .footer, .main, .nav, .aside, .article, .label, .li, .tr, .th, .td, .canvas => return,
+            else => {},
+        }
         const fg = if (dark) T.colorHex(0xF1F5F9, 1.0) else T.colorHex(0x0F172A, 1.0);
         const muted = if (dark) T.colorHex(0x94A3B8, 1.0) else T.colorHex(0x475569, 1.0);
         const surface = if (dark) T.colorOklch(0.24, 0.02, 255.0, 1.0) else T.colorHex(0xFFFFFF, 1.0);
@@ -1717,6 +1741,11 @@ pub const Dom = struct {
             },
             else => {},
         }
+    }
+
+    fn uaDefaultStyle(tag: DomTag, dark: bool) T.CssStyle {
+        var s: T.CssStyle = undefined;
+        initUaDefaultStyle(&s, tag, dark);
         return s;
     }
 
@@ -2037,7 +2066,9 @@ pub const Dom = struct {
     pub fn stateFlags(self: *const Dom, id: u32) u32 {
         if (id >= MAX_DOM_NODES or !self.nodes[id].used) return 0;
         var f: u32 = 0;
-        if (self.hovered_id == id or self.isAncestorOf(id, self.hovered_id)) f |= @intFromEnum(T.StateFlags.hover);
+        if (self.hovered_id == id or (self.hovered_id != DOM_INVALID and self.isAncestorOf(id, self.hovered_id))) {
+            f |= @intFromEnum(T.StateFlags.hover);
+        }
         if (self.active_id == id) f |= @intFromEnum(T.StateFlags.active);
         if (self.focused_id == id) f |= @intFromEnum(T.StateFlags.focus) | @intFromEnum(T.StateFlags.focus_visible);
         if (self.nodes[id].disabled) f |= @intFromEnum(T.StateFlags.disabled);
@@ -2076,7 +2107,7 @@ pub const Dom = struct {
         const node = &self.nodes[id];
         var sc: usize = 0;
 
-        out[sc] = T.hashStr(tagName(node.tagEnum()));
+        out[sc] = tagHash(node.tag);
         sc += 1;
         for (0..node.class_count) |i| {
             if (sc >= out.len) break;
@@ -2134,7 +2165,7 @@ pub const Dom = struct {
         if (target_hash == 0) return true;
         if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
         const node = &self.nodes[id];
-        if (T.hashStr(tagName(node.tagEnum())) == target_hash) return true;
+        if (tagHash(node.tag) == target_hash) return true;
         if (node.id_hash != 0 and node.id_hash == target_hash) return true;
         for (0..node.class_count) |i| {
             if (node.class_hashes[i] == target_hash) return true;
@@ -2359,11 +2390,52 @@ pub const Dom = struct {
     // =====================================================================
     // Cascade Resolution -> Animation -> CssTree Sync & Grid Solve
     // =====================================================================
-    fn resolveNodeStyle(self: *const Dom, id: u32) T.CssStyle {
+    const StyleCacheEntry = struct {
+        class_hashes: [MAX_CLASSES_PER_NODE]u64 = @splat(0),
+        sf: u32 = 0,
+        sidx: u16 = 0,
+        tag: u8 = 0,
+        class_count: u8 = 0,
+    };
+
+    const FrameStyleCache = struct {
+        entries: [32]StyleCacheEntry = undefined,
+        count: u8 = 0,
+        enabled: bool = false,
+
+        inline fn lookup(self: *const FrameStyleCache, tag: u8, sf: u32, class_count: u8, class_hashes: *const [MAX_CLASSES_PER_NODE]u64) ?u16 {
+            for (0..self.count) |i| {
+                const e = &self.entries[i];
+                if (e.tag == tag and e.sf == sf and e.class_count == class_count) {
+                    var eq = true;
+                    for (0..class_count) |c| {
+                        if (e.class_hashes[c] != class_hashes[c]) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) return e.sidx;
+                }
+            }
+            return null;
+        }
+
+        inline fn put(self: *FrameStyleCache, tag: u8, sf: u32, class_count: u8, class_hashes: *const [MAX_CLASSES_PER_NODE]u64, sidx: u16) void {
+            if (self.count >= self.entries.len) return;
+            const e = &self.entries[self.count];
+            e.tag = tag;
+            e.sf = sf;
+            e.class_count = class_count;
+            e.sidx = sidx;
+            for (0..class_count) |c| e.class_hashes[c] = class_hashes[c];
+            self.count += 1;
+        }
+    };
+
+    fn resolveNodeStyleInto(self: *const Dom, id: u32, sf: u32, st: *T.CssStyle) void {
         const node = &self.nodes[id];
         const tag = node.tagEnum();
-        var st = uaDefaultStyle(tag, self.env.dark_mode);
-        const sf = self.stateFlags(id);
+        initUaDefaultStyle(st, tag, self.env.dark_mode);
 
         if (tag == .checkbox and node.checked) {
             st.bg_color = T.colorOklch(0.60, 0.20, 258.0, 1.0);
@@ -2383,14 +2455,16 @@ pub const Dom = struct {
             st.cursor = @intFromEnum(T.Cursor.not_allowed);
         }
 
-        // Gather selector hashes: [tag, .class0..N, #id, boolean/attr hashes]
-        var sels: [48]u64 = undefined;
-        const sc = self.gatherNodeHashes(id, &sels);
+        if (self.sheet.rule_count > 0) {
+            // Gather selector hashes: [tag, .class0..N, #id, boolean/attr hashes]
+            var sels: [48]u64 = undefined;
+            const sc = self.gatherNodeHashes(id, &sels);
+            st.* = anim.sheetResolveWithCtx(&self.sheet, st, id, sels[0..sc], sf, self, self.env);
+        }
 
-        st = anim.sheetResolveWithCtx(&self.sheet, &st, id, sels[0..sc], sf, self, self.env);
         if (node.inline_style_idx != NO_POOL) {
             if (self.inlineStyleSlotPtr(node.inline_style_idx)) |islot| {
-                T.styleMergeSubMask(&st, &islot.style, islot.sub_mask);
+                T.styleMergeSubMask(st, &islot.style, islot.sub_mask);
             }
         }
         if (node.image_id != 0) {
@@ -2400,7 +2474,6 @@ pub const Dom = struct {
         }
         // Only tag `user_id` on animated nodes so identical static nodes deduplicate in CssTree's interning pool!
         st.user_id = if (st.transition_count > 0 or st.animation.keyframes_id != 0) node.user_key else 0;
-        return st;
     }
 
     fn syncSubtree(
@@ -2411,45 +2484,74 @@ pub const Dom = struct {
         any_anim: *bool,
         prev_boxes: ?*const [MAX_DOM_NODES]T.Rect,
         prev_has_box: ?*const [MAX_DOM_NODES]bool,
+        st_scratch: *T.CssStyle,
+        style_cache: *FrameStyleCache,
     ) void {
         if (dom_id >= MAX_DOM_NODES or !self.nodes[dom_id].used) return;
         const node = &self.nodes[dom_id];
         const tag = node.tagEnum();
-        var st = self.resolveNodeStyle(dom_id);
+        const sf = self.stateFlags(dom_id);
+        const txt = self.nodeTextSlice(dom_id);
+        const ph = if (txt.len == 0 and (tag == .input or tag == .textarea)) self.nodePlaceholderSlice(dom_id) else "";
 
-        // Step retargetable transitions & @keyframes using snapshotted pre-reset border_box
-        if (st.transition_count > 0 or st.animation.keyframes_id != 0) {
-            const prev_box = if (prev_boxes != null and prev_has_box != null and prev_has_box.?[dom_id])
-                prev_boxes.?[dom_id]
-            else
-                T.Rect{ .x = 0, .y = 0, .w = self.env.viewport_w, .h = self.env.viewport_h };
-            if (self.ensureAnimator()) |an| {
-                var live: T.CssStyle = st;
-                if (anim.animatorUpdateNode(an, node.user_key, &st, prev_box, self.env, dt, &live)) {
-                    any_anim.* = true;
-                }
-                st = live;
+        const can_cache = style_cache.enabled and
+            node.inline_style_idx == NO_POOL and
+            node.id_hash == 0 and
+            node.id_slot == NO_POOL and
+            node.attr_head == NO_POOL and
+            node.placeholder_slot == NO_POOL and
+            node.image_id == 0 and
+            ph.len == 0;
+
+        var cid: u32 = T.INVALID;
+        if (can_cache) {
+            if (style_cache.lookup(node.tag, sf, node.class_count, &node.class_hashes)) |cached_sidx| {
+                cid = self.css_tree.addNodeWithStyleIdx(css_parent, cached_sidx);
             }
         }
 
-        // Apply placeholder dim BEFORE interning into CssTree (never mutate interned styles!)
-        const txt = self.nodeTextSlice(dom_id);
-        const ph = if (txt.len == 0 and (tag == .input or tag == .textarea)) self.nodePlaceholderSlice(dom_id) else "";
-        if (ph.len > 0) {
-            st.typo.color.srgb.a *= 0.45;
+        if (cid == T.INVALID) {
+            self.resolveNodeStyleInto(dom_id, sf, st_scratch);
+
+            // Step retargetable transitions & @keyframes using snapshotted pre-reset border_box
+            const has_anim = st_scratch.transition_count > 0 or st_scratch.animation.keyframes_id != 0;
+            if (has_anim) {
+                const prev_box = if (prev_boxes != null and prev_has_box != null and prev_has_box.?[dom_id])
+                    prev_boxes.?[dom_id]
+                else
+                    T.Rect{ .x = 0, .y = 0, .w = self.env.viewport_w, .h = self.env.viewport_h };
+                if (self.ensureAnimator()) |an| {
+                    var live: T.CssStyle = st_scratch.*;
+                    if (anim.animatorUpdateNode(an, node.user_key, st_scratch, prev_box, self.env, dt, &live)) {
+                        any_anim.* = true;
+                    }
+                    st_scratch.* = live;
+                }
+            }
+
+            // Apply placeholder dim BEFORE interning into CssTree (never mutate interned styles!)
+            if (ph.len > 0) {
+                st_scratch.typo.color.srgb.a *= 0.45;
+            }
+
+            cid = self.css_tree.addNode(css_parent, st_scratch);
+            if (cid == T.INVALID) return;
+            if (can_cache and !has_anim) {
+                style_cache.put(node.tag, sf, node.class_count, &node.class_hashes, self.css_tree.style_idx[cid]);
+            }
         }
 
-        const cid = self.css_tree.addNode(css_parent, &st);
-        if (cid == T.INVALID) return;
         node.css_node_id = @intCast(cid);
         self.css_to_dom[cid] = @intCast(dom_id);
 
-        // Attach grid areas registered on this DOM node
-        const dom16: u16 = @intCast(dom_id);
-        for (0..self.area_count) |ai| {
-            if (self.areas[ai].node_id == dom16) {
-                const ar = self.areas[ai];
-                _ = self.css_tree.addGridArea(cid, ar.name_hash, ar.cs, ar.ce, ar.rs, ar.re);
+        // Attach grid areas registered on this DOM node (hoisted guard avoids loop when empty)
+        if (self.area_count > 0) {
+            const dom16: u16 = @intCast(dom_id);
+            for (0..self.area_count) |ai| {
+                if (self.areas[ai].node_id == dom16) {
+                    const ar = self.areas[ai];
+                    _ = self.css_tree.addGridArea(cid, ar.name_hash, ar.cs, ar.ce, ar.rs, ar.re);
+                }
             }
         }
 
@@ -2469,7 +2571,7 @@ pub const Dom = struct {
 
         var ch = node.first_child;
         while (ch != NO_NODE) : (ch = self.nodes[ch].next_sibling) {
-            self.syncSubtree(ch, cid, dt, any_anim, prev_boxes, prev_has_box);
+            self.syncSubtree(ch, cid, dt, any_anim, prev_boxes, prev_has_box, st_scratch, style_cache);
         }
     }
 
@@ -2499,10 +2601,11 @@ pub const Dom = struct {
 
         // Snapshot previous border_box BEFORE css_tree.reset() so animated transforms have exact box geometry
         var prev_boxes: [MAX_DOM_NODES]T.Rect = undefined;
-        var prev_has_box: [MAX_DOM_NODES]bool = @splat(false);
+        var prev_has_box: [MAX_DOM_NODES]bool = undefined;
         const capture_prev = self.has_layout and (self.animator != null);
         if (capture_prev) {
             const nc = @min(@as(usize, self.node_count), MAX_DOM_NODES);
+            @memset(prev_has_box[0..nc], false);
             for (0..nc) |di| {
                 if (self.nodes[di].used) {
                     const cid = self.nodes[di].css_node_id;
@@ -2514,9 +2617,25 @@ pub const Dom = struct {
             }
         }
 
+        const prev_css_count: usize = @min(@as(usize, self.css_tree.node_count), T.MAX_NODES);
         self.css_tree.reset();
         self.css_tree.env = self.env;
-        @memset(&self.css_to_dom, NO_NODE);
+        if (prev_css_count > 0) {
+            @memset(self.css_to_dom[0..prev_css_count], NO_NODE);
+        }
+
+        // Enable frame-local style deduplication cache when stylesheet has no structural/combinator rules
+        var sheet_has_ctx_rules = false;
+        const rc: usize = @min(self.sheet.rule_count, T.MAX_RULES);
+        for (0..rc) |ri| {
+            const hdr = &self.sheet.rule_headers[ri];
+            if ((hdr.pseudo_flags & T.PseudoFlags.structural_mask) != 0 or hdr.ext_sel_len > 0) {
+                sheet_has_ctx_rules = true;
+                break;
+            }
+        }
+        var style_cache = FrameStyleCache{ .enabled = !sheet_has_ctx_rules };
+        var st_scratch: T.CssStyle = undefined;
 
         var any_anim = false;
         self.syncSubtree(
@@ -2526,6 +2645,8 @@ pub const Dom = struct {
             &any_anim,
             if (capture_prev) &prev_boxes else null,
             if (capture_prev) &prev_has_box else null,
+            &st_scratch,
+            &style_cache,
         );
         if (self.animator) |an| {
             if (anim.animatorEndFrame(an)) any_anim = true;
@@ -2685,9 +2806,11 @@ pub const Dom = struct {
                     return true;
                 }
             }
-            var sels: [48]u64 = undefined;
-            const sc = self.gatherNodeHashes(cur, &sels);
-            if (anim.sheetNodeAffectedByHover(&self.sheet, cur, sels[0..sc], self)) return true;
+            if (self.sheet.rule_count > 0) {
+                var sels: [48]u64 = undefined;
+                const sc = self.gatherNodeHashes(cur, &sels);
+                if (anim.sheetNodeAffectedByHover(&self.sheet, cur, sels[0..sc], self)) return true;
+            }
             const p = self.nodes[cur].parent;
             cur = if (p == NO_NODE) DOM_INVALID else p;
         }

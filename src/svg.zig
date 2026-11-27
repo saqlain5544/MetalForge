@@ -273,37 +273,58 @@ const Scanner = struct {
         return self.src[self.pos];
     }
 
+    const POW10_NEG = [19]f64{
+        1.0,  1e-1,  1e-2,  1e-3,  1e-4,  1e-5,  1e-6,  1e-7,  1e-8,  1e-9,
+        1e-10, 1e-11, 1e-12, 1e-13, 1e-14, 1e-15, 1e-16, 1e-17, 1e-18,
+    };
+
     /// Parses SVG floating-point number strictly adhering to tight separators (`M10-5L20.5.5`, `1.2e-3`).
     fn parseNumber(self: *Scanner) ?f32 {
         self.skipWsComma();
-        if (self.pos >= self.src.len) return null;
+        const src = self.src;
+        var pos = self.pos;
+        if (pos >= src.len) return null;
 
-        const start = self.pos;
-        var sign: f64 = 1.0;
-        if (self.src[self.pos] == '+') {
-            self.pos += 1;
-        } else if (self.src[self.pos] == '-') {
-            sign = -1.0;
-            self.pos += 1;
+        const start = pos;
+        var neg = false;
+        if (src[pos] == '+') {
+            pos += 1;
+        } else if (src[pos] == '-') {
+            neg = true;
+            pos += 1;
         }
 
-        var int_part: f64 = 0.0;
+        // Fast integer mantissa accumulation (avoids FP multiply-add per digit!)
+        var mant: u64 = 0;
+        var sig_digits: u32 = 0;
+        var extra_int_exp: i32 = 0;
         var has_digits = false;
-        while (self.pos < self.src.len and isDigit(self.src[self.pos])) {
+        while (pos < src.len) {
+            const d = src[pos] -% '0';
+            if (d > 9) break;
             has_digits = true;
-            int_part = int_part * 10.0 + @as(f64, @floatFromInt(self.src[self.pos] - '0'));
-            self.pos += 1;
+            if (sig_digits < 18) {
+                mant = mant * 10 + d;
+                if (mant != 0) sig_digits += 1;
+            } else {
+                extra_int_exp += 1;
+            }
+            pos += 1;
         }
 
-        var frac_part: f64 = 0.0;
-        var frac_scale: f64 = 0.1;
-        if (self.pos < self.src.len and self.src[self.pos] == '.') {
-            self.pos += 1;
-            while (self.pos < self.src.len and isDigit(self.src[self.pos])) {
+        var frac_digits: i32 = 0;
+        if (pos < src.len and src[pos] == '.') {
+            pos += 1;
+            while (pos < src.len) {
+                const d = src[pos] -% '0';
+                if (d > 9) break;
                 has_digits = true;
-                frac_part += @as(f64, @floatFromInt(self.src[self.pos] - '0')) * frac_scale;
-                frac_scale *= 0.1;
-                self.pos += 1;
+                if (sig_digits < 18) {
+                    mant = mant * 10 + d;
+                    if (mant != 0) sig_digits += 1;
+                    frac_digits += 1;
+                }
+                pos += 1;
             }
         }
 
@@ -312,47 +333,59 @@ const Scanner = struct {
             return null;
         }
 
-        var val = sign * (int_part + frac_part);
+        var total_exp: i32 = extra_int_exp - frac_digits;
 
         // Optional scientific exponent
-        if (self.pos < self.src.len and (self.src[self.pos] == 'e' or self.src[self.pos] == 'E')) {
-            const exp_save = self.pos;
-            self.pos += 1;
+        if (pos < src.len and (src[pos] == 'e' or src[pos] == 'E')) {
+            const exp_save = pos;
+            pos += 1;
             var exp_sign: i32 = 1;
-            if (self.pos < self.src.len and self.src[self.pos] == '+') {
-                self.pos += 1;
-            } else if (self.pos < self.src.len and self.src[self.pos] == '-') {
+            if (pos < src.len and src[pos] == '+') {
+                pos += 1;
+            } else if (pos < src.len and src[pos] == '-') {
                 exp_sign = -1;
-                self.pos += 1;
+                pos += 1;
             }
             var exp_val: i32 = 0;
             var has_exp_digits = false;
-            while (self.pos < self.src.len and isDigit(self.src[self.pos])) {
+            while (pos < src.len) {
+                const d = src[pos] -% '0';
+                if (d > 9) break;
                 has_exp_digits = true;
-                if (exp_val < 1000) {
-                    exp_val = exp_val * 10 + @as(i32, self.src[self.pos] - '0');
-                }
-                self.pos += 1;
+                if (exp_val < 1000) exp_val = exp_val * 10 + @as(i32, d);
+                pos += 1;
             }
             if (has_exp_digits) {
-                if (val != 0.0) {
-                    const eff_exp = exp_sign * exp_val;
-                    if (eff_exp > 308) {
-                        val = if (val > 0.0) 1e20 else -1e20;
-                    } else if (eff_exp < -308) {
-                        val = 0.0;
-                    } else {
-                        val *= math.pow(f64, 10.0, @as(f64, @floatFromInt(eff_exp)));
-                    }
-                }
+                total_exp += exp_sign * exp_val;
             } else {
-                self.pos = exp_save;
+                pos = exp_save;
             }
         }
+        self.pos = pos;
 
+        if (mant == 0) return 0.0;
+        var val: f64 = @floatFromInt(mant);
+        if (total_exp != 0) {
+            if (total_exp > 0) {
+                if (total_exp > 308) {
+                    val = 1e20;
+                } else {
+                    val *= math.pow(f64, 10.0, @as(f64, @floatFromInt(total_exp)));
+                }
+            } else {
+                const neg_e = -total_exp;
+                if (neg_e <= 18) {
+                    val *= POW10_NEG[@intCast(neg_e)];
+                } else if (neg_e > 308) {
+                    val = 0.0;
+                } else {
+                    val *= math.pow(f64, 10.0, @as(f64, @floatFromInt(total_exp)));
+                }
+            }
+        }
+        if (neg) val = -val;
         if (!math.isFinite(val)) return 0.0;
-        const clamped = @max(-1e20, @min(1e20, val));
-        return @floatCast(clamped);
+        return @floatCast(@max(-1e20, @min(1e20, val)));
     }
 
     /// Parses SVG arc single-digit flag ('0' or '1') which may be directly concatenated with next token.
@@ -1704,11 +1737,17 @@ pub fn triangulate(verts: []const Point, out_indices: []u32) u32 {
             const cr = cross2D(a, b, c);
             if (cr <= 1e-9) continue; // Reflex or collinear
 
-            // Check no other vertex lies inside triangle (a, b, c)
+            // Tight AABB reject before pointInTriangleCCW (skips >90% of vertices in 4 compares!)
+            const min_x = @min(a.x, @min(b.x, c.x)) - 1e-4;
+            const max_x = @max(a.x, @max(b.x, c.x)) + 1e-4;
+            const min_y = @min(a.y, @min(b.y, c.y)) - 1e-4;
+            const max_y = @max(a.y, @max(b.y, c.y)) + 1e-4;
+
             var contains = false;
             for (0..n) |j| {
                 if (j == prev_i or j == i or j == next_i) continue;
                 const p = verts[ring[j]];
+                if (p.x < min_x or p.x > max_x or p.y < min_y or p.y > max_y) continue;
                 if (ptsNearlyEqual(p, a) or ptsNearlyEqual(p, b) or ptsNearlyEqual(p, c)) continue;
                 if (pointInTriangleCCW(p, a, b, c)) {
                     contains = true;
@@ -1871,28 +1910,36 @@ const StrokeBuilder = struct {
         const steps: u32 = @intFromFloat(@max(2.0, @min(16.0, @ceil(@abs(da) / 0.35))));
         const center = self.addVert(p.x, p.y, 1.0, dist) orelse return;
         const ow = hw + feather;
+        const has_feather = feather > 1e-4;
+
+        // 2D rotation recurrence: 2 trig calls total instead of 2*(steps+1)!
+        const step_a = da / @as(f32, @floatFromInt(steps));
+        const rot_c = @cos(step_a);
+        const rot_s = @sin(step_a);
+        var ca = @cos(a0);
+        var sa = @sin(a0);
 
         var prev_in: u32 = 0;
         var prev_out: u32 = 0;
         var i: u32 = 0;
         while (i <= steps) : (i += 1) {
-            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
-            const ang = a0 + da * t;
-            const ca = @cos(ang);
-            const sa = @sin(ang);
             const vi = self.addVert(p.x + ca * hw, p.y + sa * hw, 1.0, dist) orelse return;
-            const vo = if (feather > 1e-4)
+            const vo = if (has_feather)
                 (self.addVert(p.x + ca * ow, p.y + sa * ow, 0.0, dist) orelse return)
             else
                 vi;
             if (i > 0) {
                 self.addTri(center, prev_in, vi);
-                if (feather > 1e-4) {
+                if (has_feather) {
                     self.addQuad(prev_in, prev_out, vo, vi);
                 }
             }
             prev_in = vi;
             prev_out = vo;
+            const nca = ca * rot_c - sa * rot_s;
+            const nsa = sa * rot_c + ca * rot_s;
+            ca = nca;
+            sa = nsa;
         }
     }
 

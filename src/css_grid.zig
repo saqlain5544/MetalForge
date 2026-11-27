@@ -28,6 +28,9 @@ const HT_TOMB: u16 = 0xFFFE;
 const LAYOUT_SLAB_SHIFT = 8;
 const LAYOUT_SLAB_SIZE: usize = 1 << LAYOUT_SLAB_SHIFT; // 256 layouts per slab (~58 KB)
 const MAX_LAYOUT_SLABS: usize = MAX_NODES / LAYOUT_SLAB_SIZE; // 4 slabs = 1024 nodes
+const DEFAULT_STYLE: T.CssStyle = T.styleDefault();
+const IDENTITY_MAT4: T.CssMat4 = T.mat4Identity();
+const HT_TOUCHED_CAP: usize = 64;
 
 const ResolvedAxis = struct {
     pos: [MAX_RESOLVED_TRACKS + 1]f32 = @splat(0.0),
@@ -84,6 +87,8 @@ pub const CssTree = struct {
     style_refcnt: [MAX_STYLE_POOL]u16 = @splat(0),
     style_freelist: [MAX_STYLE_POOL]u16 = @splat(0),
     style_ht: [STYLE_HT_CAP]u16 = @splat(HT_EMPTY),
+    style_ht_touched: [HT_TOUCHED_CAP]u16 = undefined,
+    style_ht_touched_count: u8 = 0, // <= HT_TOUCHED_CAP for O(unique) reset; 0xFF = full clear
     style_high_water: u16 = 0,
     style_live_count: u16 = 0,
     style_free_count: u16 = 0,
@@ -112,7 +117,7 @@ pub const CssTree = struct {
     child_count: [MAX_NODES]u16 = @splat(0),
 
     visited_epoch: [MAX_NODES]u32 = @splat(0),
-    tree_order: [MAX_NODES]u32 = @splat(0),
+    tree_order: [MAX_NODES]u16 = @splat(0),
 
     areas_container: [MAX_AREAS_TOTAL]u16 = @splat(NO_NODE),
     areas: [MAX_AREAS_TOTAL]T.CssGridArea = @splat(.{}),
@@ -142,9 +147,10 @@ pub const CssTree = struct {
         self.style_live_count = 0;
         self.style_free_count = 0;
         self.style_ht_tombstones = 0;
+        self.style_ht_touched_count = 0;
         self.style_ht = @splat(HT_EMPTY);
         self.style_refcnt = @splat(0);
-        self.fallback_style = T.styleDefault();
+        self.fallback_style = DEFAULT_STYLE;
         self.visited_epoch = @splat(0);
         self.solve_epoch = 0;
         self.env = T.envDefault(1280.0, 800.0);
@@ -169,7 +175,14 @@ pub const CssTree = struct {
     pub fn reset(self: *CssTree) void {
         if (self.style_high_water > 0) {
             @memset(self.style_refcnt[0..self.style_high_water], 0);
-            @memset(&self.style_ht, HT_EMPTY);
+            if (self.style_ht_touched_count <= HT_TOUCHED_CAP) {
+                for (self.style_ht_touched[0..self.style_ht_touched_count]) |slot| {
+                    self.style_ht[slot] = HT_EMPTY;
+                }
+            } else {
+                @memset(&self.style_ht, HT_EMPTY);
+            }
+            self.style_ht_touched_count = 0;
             self.style_high_water = 0;
             self.style_live_count = 0;
             self.style_free_count = 0;
@@ -262,6 +275,7 @@ pub const CssTree = struct {
     fn rebuildStyleHashTable(self: *CssTree) void {
         @memset(&self.style_ht, HT_EMPTY);
         self.style_ht_tombstones = 0;
+        self.style_ht_touched_count = 0xFF;
         const hw: usize = self.style_high_water;
         for (0..hw) |i| {
             if (self.style_refcnt[i] == 0) continue;
@@ -315,6 +329,14 @@ pub const CssTree = struct {
 
         const insert_slot = first_tomb orelse slot;
         if (first_tomb != null and self.style_ht_tombstones > 0) self.style_ht_tombstones -= 1;
+        if (self.style_ht[insert_slot] == HT_EMPTY) {
+            if (self.style_ht_touched_count < HT_TOUCHED_CAP) {
+                self.style_ht_touched[self.style_ht_touched_count] = @intCast(insert_slot);
+                self.style_ht_touched_count += 1;
+            } else {
+                self.style_ht_touched_count = 0xFF;
+            }
+        }
         self.style_ht[insert_slot] = new_idx;
         return new_idx;
     }
@@ -367,6 +389,54 @@ pub const CssTree = struct {
         return true;
     }
 
+    pub fn addNodeWithStyleIdx(self: *CssTree, parent_id: u32, sidx: u16) u32 {
+        if (self.node_count >= MAX_NODES) {
+            style_safety.safetyRecordFault(@intFromEnum(style_safety.SafetyFaultKind.bounds_guard));
+            return INVALID;
+        }
+        if (parent_id != INVALID and parent_id >= self.node_count) {
+            style_safety.safetyRecordFault(@intFromEnum(style_safety.SafetyFaultKind.bounds_guard));
+            return INVALID;
+        }
+        if (sidx >= MAX_STYLE_POOL or self.style_refcnt[sidx] == 0) return INVALID;
+        const id: u32 = self.node_count;
+        if (!self.ensureLayoutSlab(id)) return INVALID;
+
+        self.style_refcnt[sidx] +|= 2; // One for `style_idx`, one for initial `computed_idx`
+        self.node_count += 1;
+        self.style_idx[id] = sidx;
+        self.computed_idx[id] = sidx;
+        self.layoutMut(id).* = .{};
+        self.text_ptrs[id] = null;
+        self.text_lens[id] = 0;
+        self.scroll_x[id] = 0.0;
+        self.scroll_y[id] = 0.0;
+        self.content_size_w[id] = 0.0;
+        self.content_size_h[id] = 0.0;
+        self.intrinsic_min_w[id] = 0.0;
+        self.intrinsic_max_w[id] = 0.0;
+        self.intrinsic_h[id] = 0.0;
+        self.parent[id] = if (parent_id == INVALID) NO_NODE else @intCast(parent_id);
+        self.first_child[id] = NO_NODE;
+        self.last_child[id] = NO_NODE;
+        self.next_sibling[id] = NO_NODE;
+        self.child_count[id] = 0;
+
+        if (parent_id != INVALID) {
+            const pid: usize = parent_id;
+            const id16: u16 = @intCast(id);
+            if (self.first_child[pid] == NO_NODE) {
+                self.first_child[pid] = id16;
+                self.last_child[pid] = id16;
+            } else {
+                self.next_sibling[self.last_child[pid]] = id16;
+                self.last_child[pid] = id16;
+            }
+            self.child_count[pid] += 1;
+        }
+        return id;
+    }
+
     pub fn addNode(self: *CssTree, parent_id: u32, style_in: ?*const T.CssStyle) u32 {
         if (self.node_count >= MAX_NODES) {
             style_safety.safetyRecordFault(@intFromEnum(style_safety.SafetyFaultKind.bounds_guard));
@@ -379,8 +449,7 @@ pub const CssTree = struct {
         const id: u32 = self.node_count;
         if (!self.ensureLayoutSlab(id)) return INVALID;
 
-        const def = T.styleDefault();
-        const st_ptr = style_in orelse &def;
+        const st_ptr = style_in orelse &DEFAULT_STYLE;
         const sidx = self.internStyle(st_ptr);
         if (sidx == HT_EMPTY) return INVALID;
         self.incStyleRef(sidx); // Second reference for initial `computed_idx`
@@ -472,16 +541,16 @@ pub const CssTree = struct {
         return null;
     }
 
-    fn storeSubgrid(self: *CssTree, container_id: u16, cols: ResolvedAxis, rows: ResolvedAxis) void {
+    fn storeSubgrid(self: *CssTree, container_id: u16, cols: *const ResolvedAxis, rows: *const ResolvedAxis) void {
         for (0..self.subgrid_count) |i| {
             if (self.subgrids[i].container_id == container_id) {
-                self.subgrids[i].cols = cols;
-                self.subgrids[i].rows = rows;
+                self.subgrids[i].cols = cols.*;
+                self.subgrids[i].rows = rows.*;
                 return;
             }
         }
         if (self.subgrid_count < MAX_SUBGRID_CACHE) {
-            self.subgrids[self.subgrid_count] = .{ .container_id = container_id, .cols = cols, .rows = rows };
+            self.subgrids[self.subgrid_count] = .{ .container_id = container_id, .cols = cols.*, .rows = rows.* };
             self.subgrid_count += 1;
         }
     }
@@ -501,37 +570,56 @@ pub const CssTree = struct {
     // ---------------------------------------------------------------------
     // Pass 0: Top-down Inheritance (Memoized O(1) Deduplication!), Font & Opacity
     // ---------------------------------------------------------------------
-    fn passInherit(self: *CssTree, id: usize, parent_id: ?usize, order_counter: *u32, memo: *[128]InheritMemoEntry) void {
+    fn passInherit(self: *CssTree, id: usize, parent_id: ?usize, order_counter: *u16, memo: *[128]InheritMemoEntry) void {
         if (self.visited_epoch[id] == self.solve_epoch) return;
         self.visited_epoch[id] = self.solve_epoch;
         self.tree_order[id] = order_counter.*;
         order_counter.* += 1;
 
         const own_idx = self.style_idx[id];
+        const old_comp = self.computed_idx[id];
         var new_comp_idx: u16 = own_idx;
         var parent_fs = self.env.root_font_size;
         var parent_op: f32 = 1.0;
 
         if (parent_id) |pid| {
             const pcomp_idx = self.computed_idx[pid];
-            parent_fs = self.layoutAt(pid).resolved_font_size;
-            parent_op = self.layoutAt(pid).resolved_opacity;
+            const play = self.layoutAt(pid);
+            parent_fs = play.resolved_font_size;
+            parent_op = play.resolved_opacity;
 
             const mslot = (@as(usize, own_idx) *% 31 +% @as(usize, pcomp_idx)) & 127;
             if (memo[mslot].child_style == own_idx and memo[mslot].parent_comp == pcomp_idx and memo[mslot].result_comp != HT_EMPTY) {
                 new_comp_idx = memo[mslot].result_comp;
-                self.incStyleRef(new_comp_idx);
-            } else {
-                var tmp = self.styleSlotPtr(own_idx).*;
-                T.styleInherit(&tmp, self.styleSlotPtr(pcomp_idx));
-                if (std.mem.eql(u8, std.mem.asBytes(&tmp), std.mem.asBytes(self.styleSlotPtr(own_idx)))) {
-                    new_comp_idx = own_idx;
+                if (new_comp_idx != old_comp) {
                     self.incStyleRef(new_comp_idx);
+                    self.computed_idx[id] = new_comp_idx;
+                    self.decStyleRef(old_comp);
+                }
+            } else {
+                const own_ptr = self.styleSlotPtr(own_idx);
+                var tmp = own_ptr.*;
+                T.styleInherit(&tmp, self.styleSlotPtr(pcomp_idx));
+                if (std.mem.eql(u8, std.mem.asBytes(&tmp), std.mem.asBytes(own_ptr))) {
+                    new_comp_idx = own_idx;
+                    if (new_comp_idx != old_comp) {
+                        self.incStyleRef(new_comp_idx);
+                        self.computed_idx[id] = new_comp_idx;
+                        self.decStyleRef(old_comp);
+                    }
                 } else {
                     new_comp_idx = self.internStyle(&tmp);
                     if (new_comp_idx == HT_EMPTY) {
                         new_comp_idx = own_idx;
-                        self.incStyleRef(new_comp_idx);
+                        if (new_comp_idx != old_comp) {
+                            self.incStyleRef(new_comp_idx);
+                            self.computed_idx[id] = new_comp_idx;
+                            self.decStyleRef(old_comp);
+                        }
+                    } else {
+                        // internStyle already incremented refcnt for new_comp_idx
+                        self.computed_idx[id] = new_comp_idx;
+                        self.decStyleRef(old_comp);
                     }
                 }
                 memo[mslot] = .{ .child_style = own_idx, .parent_comp = pcomp_idx, .result_comp = new_comp_idx };
@@ -567,21 +655,30 @@ pub const CssTree = struct {
                 new_comp_idx = self.internStyle(&tmp);
                 if (new_comp_idx == HT_EMPTY) {
                     new_comp_idx = own_idx;
-                    self.incStyleRef(new_comp_idx);
+                    if (new_comp_idx != old_comp) {
+                        self.incStyleRef(new_comp_idx);
+                        self.computed_idx[id] = new_comp_idx;
+                        self.decStyleRef(old_comp);
+                    }
+                } else {
+                    self.computed_idx[id] = new_comp_idx;
+                    self.decStyleRef(old_comp);
                 }
-            } else {
+            } else if (own_idx != old_comp) {
                 self.incStyleRef(own_idx);
+                self.computed_idx[id] = own_idx;
+                self.decStyleRef(old_comp);
             }
         }
 
-        const old_comp = self.computed_idx[id];
-        self.computed_idx[id] = new_comp_idx;
-        self.decStyleRef(old_comp);
-
         const comp = self.styleSlotPtr(new_comp_idx);
-        var fs_env = self.env;
-        fs_env.font_size = parent_fs;
-        const resolved_fs = @max(1.0, T.resolveLength(comp.typo.font_size, parent_fs, fs_env, parent_fs));
+        const resolved_fs: f32 = if (comp.typo.font_size.unit == @intFromEnum(T.Unit.px))
+            @max(1.0, T.finiteOr(comp.typo.font_size.value, parent_fs))
+        else blk: {
+            var fs_env = self.env;
+            fs_env.font_size = parent_fs;
+            break :blk @max(1.0, T.resolveLength(comp.typo.font_size, parent_fs, fs_env, parent_fs));
+        };
         const lay = self.layoutMut(id);
         lay.resolved_font_size = resolved_fs;
         lay.resolved_opacity = T.clamp01(parent_op * T.clamp01(comp.opacity));
@@ -593,11 +690,9 @@ pub const CssTree = struct {
     }
 
     // ---------------------------------------------------------------------
-    // Box Edge Helpers
+    // Box Edge Helpers (pointer-based, zero redundant lookups!)
     // ---------------------------------------------------------------------
-    fn padEdges(self: *const CssTree, id: usize, basis_w: f32) [4]f32 {
-        const s = self.computedAt(id);
-        const env = self.nodeEnv(id);
+    inline fn padEdgesOf(s: *const T.CssStyle, env: T.CssEnv, basis_w: f32) [4]f32 {
         return .{
             @max(0.0, T.resolveLength(s.padding[0], basis_w, env, 0.0)),
             @max(0.0, T.resolveLength(s.padding[1], basis_w, env, 0.0)),
@@ -606,8 +701,7 @@ pub const CssTree = struct {
         };
     }
 
-    fn borderEdges(self: *const CssTree, id: usize) [4]f32 {
-        const s = self.computedAt(id);
+    inline fn borderEdgesOf(s: *const T.CssStyle) [4]f32 {
         return .{
             if (s.border_style[0] == 0) 0.0 else @max(0.0, T.finiteOr(s.border_width[0], 0.0)),
             if (s.border_style[1] == 0) 0.0 else @max(0.0, T.finiteOr(s.border_width[1], 0.0)),
@@ -616,9 +710,7 @@ pub const CssTree = struct {
         };
     }
 
-    fn marginEdges(self: *const CssTree, id: usize, basis_w: f32) [4]f32 {
-        const s = self.computedAt(id);
-        const env = self.nodeEnv(id);
+    inline fn marginEdgesOf(s: *const T.CssStyle, env: T.CssEnv, basis_w: f32) [4]f32 {
         return .{
             T.resolveLength(s.margin[0], basis_w, env, 0.0),
             T.resolveLength(s.margin[1], basis_w, env, 0.0),
@@ -627,11 +719,7 @@ pub const CssTree = struct {
         };
     }
 
-    fn clampBoxSize(self: *const CssTree, id: usize, w_in: f32, h_in: f32, basis_w: f32, basis_h: f32) [2]f32 {
-        const s = self.computedAt(id);
-        const env = self.nodeEnv(id);
-        const pad = self.padEdges(id, basis_w);
-        const brd = self.borderEdges(id);
+    inline fn clampBoxSizeWith(s: *const T.CssStyle, env: T.CssEnv, pad: [4]f32, brd: [4]f32, w_in: f32, h_in: f32, basis_w: f32, basis_h: f32) [2]f32 {
         const extra_w: f32 = if (s.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[1] + pad[3] + brd[1] + brd[3] else 0.0;
         const extra_h: f32 = if (s.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[0] + pad[2] + brd[0] + brd[2] else 0.0;
 
@@ -646,15 +734,15 @@ pub const CssTree = struct {
         };
     }
 
-    fn clampWidthOnly(self: *const CssTree, id: usize, w_in: f32, basis_w: f32) f32 {
-        const s = self.computedAt(id);
-        const env = self.nodeEnv(id);
-        const pad = self.padEdges(id, basis_w);
-        const brd = self.borderEdges(id);
+    inline fn clampWidthOnlyWith(s: *const T.CssStyle, env: T.CssEnv, pad: [4]f32, brd: [4]f32, w_in: f32, basis_w: f32) f32 {
         const extra_w: f32 = if (s.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[1] + pad[3] + brd[1] + brd[3] else 0.0;
         const min_w = @max(0.0, T.resolveLength(s.min_width, basis_w, env, 0.0)) + extra_w;
         const max_w = if (T.isDefiniteLength(s.max_width)) @max(min_w, T.resolveLength(s.max_width, basis_w, env, math.inf(f32)) + extra_w) else math.inf(f32);
         return @max(min_w, @min(max_w, @max(0.0, w_in)));
+    }
+
+    inline fn marginEdges(self: *const CssTree, id: usize, basis_w: f32) [4]f32 {
+        return marginEdgesOf(self.computedAt(id), self.nodeEnv(id), basis_w);
     }
 
     fn markSubtreeHidden(self: *CssTree, id: usize) void {
@@ -685,8 +773,8 @@ pub const CssTree = struct {
         const env = self.nodeEnv(id);
         const bw_basis = if (avail_w >= 0.0) avail_w else env.viewport_w;
         const bh_basis = if (avail_h >= 0.0) avail_h else env.viewport_h;
-        const pad = self.padEdges(id, bw_basis);
-        const brd = self.borderEdges(id);
+        const pad = padEdgesOf(s, env, bw_basis);
+        const brd = borderEdgesOf(s);
         const h_chrome = pad[1] + pad[3] + brd[1] + brd[3];
         const v_chrome = pad[0] + pad[2] + brd[0] + brd[2];
 
@@ -725,21 +813,24 @@ pub const CssTree = struct {
             const tslice = self.text_ptrs[id].?[0..self.text_lens[id]];
             var typo_eff = s.typo;
             typo_eff.font_size = .{ .unit = @intFromEnum(T.Unit.px), .value = self.layoutAt(id).resolved_font_size };
-            const max_res = css_text.breakLines(tslice, 1e6, &typo_eff, null, null);
-            const min_res = css_text.breakLines(tslice, 1.0, &typo_eff, null, null);
-            const wrap_w = if (inner_avail_w > 0.5) inner_avail_w else max_res.max_line_width;
-            const wrap_res = css_text.breakLines(tslice, wrap_w, &typo_eff, null, null);
-            min_w = min_res.max_line_width + h_chrome;
-            max_w = @max(min_w, max_res.max_line_width + h_chrome);
-            h = wrap_res.total_height + v_chrome;
+            const tm = css_text.measureIntrinsicText(tslice, inner_avail_w, &typo_eff);
+            min_w = tm[0] + h_chrome;
+            max_w = @max(min_w, tm[1] + h_chrome);
+            h = tm[2] + v_chrome;
+        } else if (self.first_child[id] == NO_NODE) {
+            // Fast path: empty leaf box (no children, text, image, or measure_fn) -> pure chrome!
         } else if (s.display == @intFromEnum(T.Display.grid)) {
             const col_gap = @max(0.0, T.resolveLength(s.col_gap, bw_basis, env, 0.0));
             const row_gap = @max(0.0, T.resolveLength(s.row_gap, bh_basis, env, 0.0));
-            var tmp_cols: [MAX_RESOLVED_TRACKS]TrackWork = @splat(.{});
+            var tmp_cols: [MAX_RESOLVED_TRACKS]TrackWork = undefined;
             var col_cnt = expandTemplate(&s.grid_cols, if (inner_avail_w > 0.0) inner_avail_w else -1.0, col_gap, env, &tmp_cols);
-            if (col_cnt == 0) col_cnt = 1;
+            if (col_cnt == 0) {
+                col_cnt = 1;
+                tmp_cols[0] = .{};
+            }
 
-            var col_est_w: [MAX_RESOLVED_TRACKS]f32 = @splat(-1.0);
+            var col_est_w: [MAX_RESOLVED_TRACKS]f32 = undefined;
+            @memset(col_est_w[0..col_cnt], -1.0);
             if (inner_avail_w > 0.0) {
                 var fixed_sum: f32 = if (col_cnt > 1) col_gap * @as(f32, @floatFromInt(col_cnt - 1)) else 0.0;
                 var flex_sum: f32 = 0.0;
@@ -770,8 +861,10 @@ pub const CssTree = struct {
                 }
             }
 
-            var col_min_w: [MAX_RESOLVED_TRACKS]f32 = @splat(0.0);
-            var col_max_w: [MAX_RESOLVED_TRACKS]f32 = @splat(0.0);
+            var col_min_w: [MAX_RESOLVED_TRACKS]f32 = undefined;
+            var col_max_w: [MAX_RESOLVED_TRACKS]f32 = undefined;
+            @memset(col_min_w[0..col_cnt], 0.0);
+            @memset(col_max_w[0..col_cnt], 0.0);
             for (0..col_cnt) |c| {
                 const tk = T.enumFromU32(T.TrackKind, tmp_cols[c].spec.kind, .auto);
                 if (tk == .fixed) {
@@ -920,8 +1013,8 @@ pub const CssTree = struct {
             }
         }
 
-        const clamped_min = self.clampBoxSize(id, min_w, h, bw_basis, bh_basis);
-        const clamped_max = self.clampBoxSize(id, max_w, h, bw_basis, bh_basis);
+        const clamped_min = clampBoxSizeWith(s, env, pad, brd, min_w, h, bw_basis, bh_basis);
+        const clamped_max = clampBoxSizeWith(s, env, pad, brd, max_w, h, bw_basis, bh_basis);
         self.intrinsic_min_w[id] = clamped_min[0];
         self.intrinsic_max_w[id] = @max(clamped_min[0], clamped_max[0]);
         self.intrinsic_h[id] = clamped_max[1];
@@ -985,6 +1078,7 @@ pub const CssTree = struct {
         tw.max_cap = math.inf(f32);
         tw.frozen = false;
         tw.is_auto = false;
+        tw.has_item = false;
 
         switch (tk) {
             .fixed => {
@@ -1080,11 +1174,13 @@ pub const CssTree = struct {
         origin: f32,
         backing_scale: f32,
     ) ResolvedAxis {
-        var res = ResolvedAxis{ .count = count, .gap = gap };
+        var res: ResolvedAxis = undefined;
+        res.count = count;
+        res.gap = gap;
         if (count == 0) return res;
 
         // Collapse empty tracks for repeat(auto-fit, ...), suppressing their adjacent gutters!
-        var collapsed: [MAX_RESOLVED_TRACKS]bool = @splat(false);
+        var collapsed_mask: u64 = 0;
         var active_track_count: usize = count;
         if (auto_fit_collapse) {
             active_track_count = 0;
@@ -1094,7 +1190,7 @@ pub const CssTree = struct {
                     tracks[i].limit = 0.0;
                     tracks[i].fr = 0.0;
                     tracks[i].frozen = true;
-                    collapsed[i] = true;
+                    collapsed_mask |= @as(u64, 1) << @intCast(i);
                 } else {
                     active_track_count += 1;
                 }
@@ -1115,7 +1211,8 @@ pub const CssTree = struct {
             while (free > 1e-3 and iter < count) : (iter += 1) {
                 var grow_cnt: usize = 0;
                 for (0..count) |i| {
-                    if (!collapsed[i] and tracks[i].fr == 0.0 and tracks[i].limit < math.inf(f32) and tracks[i].base + 1e-3 < tracks[i].limit) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if ((collapsed_mask & bit) == 0 and tracks[i].fr == 0.0 and tracks[i].limit < math.inf(f32) and tracks[i].base + 1e-3 < tracks[i].limit) {
                         grow_cnt += 1;
                     }
                 }
@@ -1123,7 +1220,8 @@ pub const CssTree = struct {
                 const share = free / @as(f32, @floatFromInt(grow_cnt));
                 var used: f32 = 0.0;
                 for (0..count) |i| {
-                    if (!collapsed[i] and tracks[i].fr == 0.0 and tracks[i].limit < math.inf(f32) and tracks[i].base + 1e-3 < tracks[i].limit) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if ((collapsed_mask & bit) == 0 and tracks[i].fr == 0.0 and tracks[i].limit < math.inf(f32) and tracks[i].base + 1e-3 < tracks[i].limit) {
                         const add = @min(share, tracks[i].limit - tracks[i].base);
                         tracks[i].base += add;
                         used += add;
@@ -1144,13 +1242,14 @@ pub const CssTree = struct {
             }
         }
         if (fr_count > 0 and eff_avail >= 0.0) {
-            var frozen_fr: [MAX_RESOLVED_TRACKS]bool = @splat(false);
+            var frozen_fr_mask: u64 = 0;
             var iter: usize = 0;
             while (iter <= fr_count) : (iter += 1) {
                 var fixed_sum: f32 = 0.0;
                 var active_fr: f32 = 0.0;
                 for (0..count) |i| {
-                    if (tracks[i].fr > 0.0 and !frozen_fr[i]) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if (tracks[i].fr > 0.0 and (frozen_fr_mask & bit) == 0) {
                         active_fr += tracks[i].fr;
                     } else {
                         fixed_sum += tracks[i].base;
@@ -1164,21 +1263,23 @@ pub const CssTree = struct {
 
                 var newly_frozen = false;
                 for (0..count) |i| {
-                    if (tracks[i].fr > 0.0 and !frozen_fr[i]) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if (tracks[i].fr > 0.0 and (frozen_fr_mask & bit) == 0) {
                         const hyp = tracks[i].fr * px_per_fr;
                         if (hyp < tracks[i].base - 1e-4) {
-                            frozen_fr[i] = true;
+                            frozen_fr_mask |= bit;
                             newly_frozen = true;
                         } else if (tracks[i].max_cap < math.inf(f32) and hyp > tracks[i].max_cap + 1e-4) {
                             tracks[i].base = tracks[i].max_cap;
-                            frozen_fr[i] = true;
+                            frozen_fr_mask |= bit;
                             newly_frozen = true;
                         }
                     }
                 }
                 if (!newly_frozen) {
                     for (0..count) |i| {
-                        if (tracks[i].fr > 0.0 and !frozen_fr[i]) {
+                        const bit = @as(u64, 1) << @intCast(i);
+                        if (tracks[i].fr > 0.0 and (frozen_fr_mask & bit) == 0) {
                             tracks[i].base = @max(tracks[i].base, tracks[i].fr * px_per_fr);
                         }
                     }
@@ -1193,14 +1294,16 @@ pub const CssTree = struct {
             var used_sum: f32 = 0.0;
             var auto_cnt: usize = 0;
             for (0..count) |i| {
+                const bit = @as(u64, 1) << @intCast(i);
                 used_sum += tracks[i].base;
-                if (!collapsed[i] and tracks[i].is_auto and tracks[i].fr == 0.0) auto_cnt += 1;
+                if ((collapsed_mask & bit) == 0 and tracks[i].is_auto and tracks[i].fr == 0.0) auto_cnt += 1;
             }
             const extra = eff_avail - used_sum;
             if (extra > 1e-3 and auto_cnt > 0) {
                 const add = extra / @as(f32, @floatFromInt(auto_cnt));
                 for (0..count) |i| {
-                    if (!collapsed[i] and tracks[i].is_auto and tracks[i].fr == 0.0) {
+                    const bit = @as(u64, 1) << @intCast(i);
+                    if ((collapsed_mask & bit) == 0 and tracks[i].is_auto and tracks[i].fr == 0.0) {
                         tracks[i].base = @min(tracks[i].max_cap, tracks[i].base + add);
                     }
                 }
@@ -1235,23 +1338,26 @@ pub const CssTree = struct {
         // Step E: Cumulative Retina Physical-Pixel Snapping (suppressing gaps on collapsed auto-fit tracks!)
         var cursor: f32 = origin + start_off;
         var seen_active: usize = 0;
+        const has_scale = backing_scale > 0.0;
+        const inv_scale: f32 = if (has_scale) 1.0 / backing_scale else 0.0;
         for (0..count) |i| {
-            if (collapsed[i]) {
-                const p0 = if (backing_scale > 0.0) @round(cursor * backing_scale) / backing_scale else cursor;
+            const bit = @as(u64, 1) << @intCast(i);
+            if ((collapsed_mask & bit) != 0) {
+                const p0 = if (has_scale) @round(cursor * backing_scale) * inv_scale else cursor;
                 res.pos[i] = p0;
                 res.size[i] = 0.0;
             } else {
                 if (seen_active > 0) cursor += res.gap;
-                const p0 = if (backing_scale > 0.0) @round(cursor * backing_scale) / backing_scale else cursor;
+                const p0 = if (has_scale) @round(cursor * backing_scale) * inv_scale else cursor;
                 const next_c = cursor + tracks[i].base;
-                const p1 = if (backing_scale > 0.0) @round(next_c * backing_scale) / backing_scale else next_c;
+                const p1 = if (has_scale) @round(next_c * backing_scale) * inv_scale else next_c;
                 res.pos[i] = p0;
                 res.size[i] = @max(0.0, p1 - p0);
                 cursor = next_c;
                 seen_active += 1;
             }
         }
-        res.pos[count] = if (backing_scale > 0.0) @round(cursor * backing_scale) / backing_scale else cursor;
+        res.pos[count] = if (has_scale) @round(cursor * backing_scale) * inv_scale else cursor;
         return res;
     }
 
@@ -1270,8 +1376,8 @@ pub const CssTree = struct {
             return;
         }
 
-        const pad = self.padEdges(id, border_box.w);
-        const brd = self.borderEdges(id);
+        const pad = padEdgesOf(s, self.nodeEnv(id), border_box.w);
+        const brd = borderEdgesOf(s);
 
         const pad_box = Rect{
             .x = border_box.x + brd[3],
@@ -1308,38 +1414,59 @@ pub const CssTree = struct {
         self.layoutOutOfFlowChildren(id, next_cb_abs);
     }
 
-    fn collectInFlowItems(self: *const CssTree, container_id: usize, out_items: []PlacedItem) usize {
+    fn collectInFlowItems(self: *CssTree, container_id: usize, out_items: []PlacedItem, has_subgrid_child: *bool) usize {
         var count: usize = 0;
+        var has_order = false;
         var ch = self.first_child[container_id];
         while (ch != NO_NODE) : (ch = self.next_sibling[ch]) {
             const cs = self.computedAt(ch);
-            if (cs.display == @intFromEnum(T.Display.none)) continue;
+            if (cs.display == @intFromEnum(T.Display.none)) {
+                self.markSubtreeHidden(ch);
+                continue;
+            }
             if (cs.position == @intFromEnum(T.Position.absolute) or cs.position == @intFromEnum(T.Position.fixed)) continue;
             if (cs.display == @intFromEnum(T.Display.contents)) {
                 var gc = self.first_child[ch];
                 while (gc != NO_NODE and count < out_items.len) : (gc = self.next_sibling[gc]) {
                     const gcs = self.computedAt(gc);
-                    if (gcs.display == @intFromEnum(T.Display.none)) continue;
+                    if (gcs.display == @intFromEnum(T.Display.none)) {
+                        self.markSubtreeHidden(gc);
+                        continue;
+                    }
                     if (gcs.position == @intFromEnum(T.Position.absolute) or gcs.position == @intFromEnum(T.Position.fixed)) continue;
+                    if (gcs.grid_cols.repeat_mode == @intFromEnum(T.RepeatMode.subgrid) or
+                        gcs.grid_rows.repeat_mode == @intFromEnum(T.RepeatMode.subgrid))
+                    {
+                        has_subgrid_child.* = true;
+                    }
+                    if (gcs.order != 0) has_order = true;
                     out_items[count] = .{ .node_id = gc, .order = gcs.order, .tree_idx = @intCast(count) };
                     count += 1;
                 }
                 continue;
             }
+            if (cs.grid_cols.repeat_mode == @intFromEnum(T.RepeatMode.subgrid) or
+                cs.grid_rows.repeat_mode == @intFromEnum(T.RepeatMode.subgrid))
+            {
+                has_subgrid_child.* = true;
+            }
+            if (cs.order != 0) has_order = true;
             if (count < out_items.len) {
                 out_items[count] = .{ .node_id = ch, .order = cs.order, .tree_idx = @intCast(count) };
                 count += 1;
             }
         }
-        // Stable insertion sort by `order` (O(N) fast path when all order == 0)
-        var i: usize = 1;
-        while (i < count) : (i += 1) {
-            const key = out_items[i];
-            var j = i;
-            while (j > 0 and out_items[j - 1].order > key.order) : (j -= 1) {
-                out_items[j] = out_items[j - 1];
+        // Stable insertion sort by `order` (skip completely when all order == 0)
+        if (has_order and count > 1) {
+            var i: usize = 1;
+            while (i < count) : (i += 1) {
+                const key = out_items[i];
+                var j = i;
+                while (j > 0 and out_items[j - 1].order > key.order) : (j -= 1) {
+                    out_items[j] = out_items[j - 1];
+                }
+                out_items[j] = key;
             }
-            out_items[j] = key;
         }
         return count;
     }
@@ -1348,20 +1475,11 @@ pub const CssTree = struct {
         const s = self.computedAt(id);
         const env = self.nodeEnv(id);
 
-        // Mark `display: none` direct children hidden cleanly
-        {
-            var ch = self.first_child[id];
-            while (ch != NO_NODE) : (ch = self.next_sibling[ch]) {
-                if (self.computedAt(ch).display == @intFromEnum(T.Display.none)) {
-                    self.markSubtreeHidden(ch);
-                }
-            }
-        }
-
         // Borrow slice from tree-owned `item_scratch` (zero 16 KB stack frame explosion!)
         const scratch_base = self.item_scratch_top;
         const avail_scratch = self.item_scratch[scratch_base..];
-        const item_count = self.collectInFlowItems(id, avail_scratch);
+        var has_subgrid_child = false;
+        const item_count = self.collectInFlowItems(id, avail_scratch, &has_subgrid_child);
         self.item_scratch_top = scratch_base + item_count;
         defer self.item_scratch_top = scratch_base;
         const items = self.item_scratch[scratch_base .. scratch_base + item_count];
@@ -1373,14 +1491,18 @@ pub const CssTree = struct {
         var subgrid_cols_axis: ?ResolvedAxis = null;
         var subgrid_rows_axis: ?ResolvedAxis = null;
         const pid = self.parent[id];
-        if (pid != NO_NODE) {
+        if (pid != NO_NODE and (s.grid_cols.repeat_mode == @intFromEnum(T.RepeatMode.subgrid) or
+            s.grid_rows.repeat_mode == @intFromEnum(T.RepeatMode.subgrid)))
+        {
             if (self.findSubgrid(pid)) |psg| {
                 const self_lay = self.layoutAt(id);
                 if (s.grid_cols.repeat_mode == @intFromEnum(T.RepeatMode.subgrid)) {
                     const c0 = self_lay.grid_col_start;
                     const c1 = self_lay.grid_col_end;
                     if (c1 > c0 and c1 <= psg.cols.count) {
-                        var sub = ResolvedAxis{ .count = c1 - c0, .gap = psg.cols.gap };
+                        var sub: ResolvedAxis = undefined;
+                        sub.count = c1 - c0;
+                        sub.gap = psg.cols.gap;
                         for (0..sub.count) |k| {
                             sub.pos[k] = psg.cols.pos[c0 + k];
                             sub.size[k] = psg.cols.size[c0 + k];
@@ -1394,7 +1516,9 @@ pub const CssTree = struct {
                     const r0 = self_lay.grid_row_start;
                     const r1 = self_lay.grid_row_end;
                     if (r1 > r0 and r1 <= psg.rows.count) {
-                        var sub = ResolvedAxis{ .count = r1 - r0, .gap = psg.rows.gap };
+                        var sub: ResolvedAxis = undefined;
+                        sub.count = r1 - r0;
+                        sub.gap = psg.rows.gap;
                         for (0..sub.count) |k| {
                             sub.pos[k] = psg.rows.pos[r0 + k];
                             sub.size[k] = psg.rows.size[r0 + k];
@@ -1407,14 +1531,20 @@ pub const CssTree = struct {
             }
         }
 
-        // Expand explicit column & row templates
-        var col_tracks: [MAX_RESOLVED_TRACKS]TrackWork = @splat(.{});
-        var row_tracks: [MAX_RESOLVED_TRACKS]TrackWork = @splat(.{});
+        // Expand explicit column & row templates (avoid zero-filling unused track slots!)
+        var col_tracks: [MAX_RESOLVED_TRACKS]TrackWork = undefined;
+        var row_tracks: [MAX_RESOLVED_TRACKS]TrackWork = undefined;
         var explicit_cols: usize = if (subgrid_cols_axis) |sg| sg.count else expandTemplate(&s.grid_cols, content_box.w, col_gap, env, &col_tracks);
         const explicit_rows: usize = if (subgrid_rows_axis) |sg| sg.count else expandTemplate(&s.grid_rows, content_box.h, row_gap, env, &row_tracks);
         if (explicit_cols == 0) {
             explicit_cols = 1;
             col_tracks[0] = .{ .spec = s.grid_auto_cols };
+        }
+        if (subgrid_cols_axis != null) {
+            for (0..explicit_cols) |c| col_tracks[c] = .{ .spec = s.grid_auto_cols };
+        }
+        if (subgrid_rows_axis != null) {
+            for (0..explicit_rows) |r| row_tracks[r] = .{ .spec = s.grid_auto_rows };
         }
         var total_cols: usize = explicit_cols;
         var total_rows: usize = explicit_rows;
@@ -1626,19 +1756,20 @@ pub const CssTree = struct {
         }
 
         // Step 3: Intrinsic width contributions for column tracks
-        for (0..item_count) |idx| {
-            const nid = items[idx].node_id;
-            const c0 = items[idx].col_start;
-            const c1 = items[idx].col_end;
-            const span = c1 - c0;
-            const cmarg = self.marginEdges(nid, content_box.w);
-            const im = self.measureIntrinsic(nid, -1.0, -1.0);
-            const need_min = im[0] + cmarg[1] + cmarg[3];
-            const need_max = im[1] + cmarg[1] + cmarg[3];
-
-            if (span == 1) {
-                const tk = T.enumFromU32(T.TrackKind, col_tracks[c0].spec.kind, .auto);
-                if (!col_tracks[c0].frozen) {
+        if (subgrid_cols_axis == null) {
+            for (0..item_count) |idx| {
+                const c0 = items[idx].col_start;
+                const c1 = items[idx].col_end;
+                const span = c1 - c0;
+                if (span == 1) {
+                    const tk_raw = col_tracks[c0].spec.kind;
+                    if (col_tracks[c0].frozen or tk_raw == @intFromEnum(T.TrackKind.fr)) continue;
+                    const nid = items[idx].node_id;
+                    const cmarg = marginEdgesOf(self.computedAt(nid), self.nodeEnv(nid), content_box.w);
+                    const im = self.measureIntrinsic(nid, -1.0, -1.0);
+                    const need_min = im[0] + cmarg[1] + cmarg[3];
+                    const need_max = im[1] + cmarg[1] + cmarg[3];
+                    const tk = T.enumFromU32(T.TrackKind, tk_raw, .auto);
                     if (tk == .min_content) {
                         col_tracks[c0].base = @max(col_tracks[c0].base, need_min);
                         col_tracks[c0].limit = col_tracks[c0].base;
@@ -1671,20 +1802,26 @@ pub const CssTree = struct {
                             col_tracks[c0].limit = if (col_tracks[c0].limit == math.inf(f32)) lim_cand else @max(col_tracks[c0].limit, lim_cand);
                         }
                     }
-                }
-            } else {
-                // Distribute spanning item minimum across spanned non-frozen tracks
-                var cur_sum: f32 = col_gap * @as(f32, @floatFromInt(span - 1));
-                var flex_cnt: usize = 0;
-                for (c0..c1) |c| {
-                    cur_sum += col_tracks[c].base;
-                    if (!col_tracks[c].frozen) flex_cnt += 1;
-                }
-                if (need_min > cur_sum and flex_cnt > 0) {
-                    const extra = (need_min - cur_sum) / @as(f32, @floatFromInt(flex_cnt));
+                } else {
+                    // Distribute spanning item minimum across spanned non-frozen tracks
+                    var cur_sum: f32 = col_gap * @as(f32, @floatFromInt(span - 1));
+                    var flex_cnt: usize = 0;
                     for (c0..c1) |c| {
-                        if (!col_tracks[c].frozen) {
-                            col_tracks[c].base = @min(col_tracks[c].max_cap, col_tracks[c].base + extra);
+                        cur_sum += col_tracks[c].base;
+                        if (!col_tracks[c].frozen) flex_cnt += 1;
+                    }
+                    if (flex_cnt > 0) {
+                        const nid = items[idx].node_id;
+                        const cmarg = marginEdgesOf(self.computedAt(nid), self.nodeEnv(nid), content_box.w);
+                        const im = self.measureIntrinsic(nid, -1.0, -1.0);
+                        const need_min = im[0] + cmarg[1] + cmarg[3];
+                        if (need_min > cur_sum) {
+                            const extra = (need_min - cur_sum) / @as(f32, @floatFromInt(flex_cnt));
+                            for (c0..c1) |c| {
+                                if (!col_tracks[c].frozen) {
+                                    col_tracks[c].base = @min(col_tracks[c].max_cap, col_tracks[c].base + extra);
+                                }
+                            }
                         }
                     }
                 }
@@ -1707,21 +1844,23 @@ pub const CssTree = struct {
             );
 
         // Step 4: Intrinsic height contributions for row tracks using KNOWN column widths!
-        for (0..item_count) |idx| {
-            const nid = items[idx].node_id;
-            const c0 = items[idx].col_start;
-            const c1 = items[idx].col_end;
-            const r0 = items[idx].row_start;
-            const r1 = items[idx].row_end;
-            const cell_w = @max(0.0, (resolved_cols.pos[c1 - 1] + resolved_cols.size[c1 - 1]) - resolved_cols.pos[c0]);
-            const cmarg = self.marginEdges(nid, cell_w);
-            const item_avail_w = @max(0.0, cell_w - cmarg[1] - cmarg[3]);
-            const im = self.measureIntrinsic(nid, item_avail_w, -1.0);
-            const need_h = im[2] + cmarg[0] + cmarg[2];
+        const skip_step4_all = (subgrid_rows_axis != null);
+        if (!skip_step4_all) {
+            for (0..item_count) |idx| {
+                const r0 = items[idx].row_start;
+                const r1 = items[idx].row_end;
+                const rspan = r1 - r0;
+                if (rspan == 1) {
+                    if (row_tracks[r0].frozen) continue;
+                    const nid = items[idx].node_id;
+                    const c0 = items[idx].col_start;
+                    const c1 = items[idx].col_end;
+                    const cell_w = @max(0.0, (resolved_cols.pos[c1 - 1] + resolved_cols.size[c1 - 1]) - resolved_cols.pos[c0]);
+                    const cmarg = marginEdgesOf(self.computedAt(nid), self.nodeEnv(nid), cell_w);
+                    const item_avail_w = @max(0.0, cell_w - cmarg[1] - cmarg[3]);
+                    const im = self.measureIntrinsic(nid, item_avail_w, -1.0);
+                    const need_h = im[2] + cmarg[0] + cmarg[2];
 
-            const rspan = r1 - r0;
-            if (rspan == 1) {
-                if (!row_tracks[r0].frozen) {
                     const tk = T.enumFromU32(T.TrackKind, row_tracks[r0].spec.kind, .auto);
                     if (tk == .min_content or tk == .max_content or tk == .auto) {
                         row_tracks[r0].base = @max(row_tracks[r0].base, need_h);
@@ -1731,19 +1870,29 @@ pub const CssTree = struct {
                     } else if (tk == .fr) {
                         row_tracks[r0].base = @max(row_tracks[r0].base, need_h);
                     }
-                }
-            } else {
-                var cur_sum: f32 = row_gap * @as(f32, @floatFromInt(rspan - 1));
-                var flex_cnt: usize = 0;
-                for (r0..r1) |r| {
-                    cur_sum += row_tracks[r].base;
-                    if (!row_tracks[r].frozen) flex_cnt += 1;
-                }
-                if (need_h > cur_sum and flex_cnt > 0) {
-                    const extra = (need_h - cur_sum) / @as(f32, @floatFromInt(flex_cnt));
+                } else {
+                    var cur_sum: f32 = row_gap * @as(f32, @floatFromInt(rspan - 1));
+                    var flex_cnt: usize = 0;
                     for (r0..r1) |r| {
-                        if (!row_tracks[r].frozen) {
-                            row_tracks[r].base = @min(row_tracks[r].max_cap, row_tracks[r].base + extra);
+                        cur_sum += row_tracks[r].base;
+                        if (!row_tracks[r].frozen) flex_cnt += 1;
+                    }
+                    if (flex_cnt > 0) {
+                        const nid = items[idx].node_id;
+                        const c0 = items[idx].col_start;
+                        const c1 = items[idx].col_end;
+                        const cell_w = @max(0.0, (resolved_cols.pos[c1 - 1] + resolved_cols.size[c1 - 1]) - resolved_cols.pos[c0]);
+                        const cmarg = marginEdgesOf(self.computedAt(nid), self.nodeEnv(nid), cell_w);
+                        const item_avail_w = @max(0.0, cell_w - cmarg[1] - cmarg[3]);
+                        const im = self.measureIntrinsic(nid, item_avail_w, -1.0);
+                        const need_h = im[2] + cmarg[0] + cmarg[2];
+                        if (need_h > cur_sum) {
+                            const extra = (need_h - cur_sum) / @as(f32, @floatFromInt(flex_cnt));
+                            for (r0..r1) |r| {
+                                if (!row_tracks[r].frozen) {
+                                    row_tracks[r].base = @min(row_tracks[r].max_cap, row_tracks[r].base + extra);
+                                }
+                            }
                         }
                     }
                 }
@@ -1765,8 +1914,10 @@ pub const CssTree = struct {
                 self.env.backing_scale,
             );
 
-        // Publish resolved tracks for any direct Subgrid children & record content scroll bounds
-        self.storeSubgrid(@intCast(id), resolved_cols, resolved_rows);
+        // Publish resolved tracks ONLY when a direct child requests Subgrid
+        if (has_subgrid_child) {
+            self.storeSubgrid(@intCast(id), &resolved_cols, &resolved_rows);
+        }
         if (resolved_cols.count > 0) {
             const c_end = resolved_cols.pos[resolved_cols.count - 1] + resolved_cols.size[resolved_cols.count - 1];
             self.content_size_w[id] = @max(content_box.w, c_end - content_box.x);
@@ -1807,9 +1958,9 @@ pub const CssTree = struct {
             const m_auto_r = cs.margin[1].unit == @intFromEnum(T.Unit.auto);
             const m_auto_t = cs.margin[0].unit == @intFromEnum(T.Unit.auto);
             const m_auto_b = cs.margin[2].unit == @intFromEnum(T.Unit.auto);
-            const marg = self.marginEdges(nid, cell_w);
-            const pad = self.padEdges(nid, cell_w);
-            const brd = self.borderEdges(nid);
+            const marg = marginEdgesOf(cs, cenv, cell_w);
+            const pad = padEdgesOf(cs, cenv, cell_w);
+            const brd = borderEdgesOf(cs);
             const add_w: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[1] + pad[3] + brd[1] + brd[3] else 0.0;
             const add_h: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[0] + pad[2] + brd[0] + brd[2] else 0.0;
 
@@ -1826,6 +1977,29 @@ pub const CssTree = struct {
             const avail_h = @max(0.0, cell_h - marg[0] - marg[2]);
             const has_w = T.isDefiniteLength(cs.width);
             const has_h = T.isDefiniteLength(cs.height);
+
+            const need_intr_w = !has_w and !(j_self == .stretch and !m_auto_l and !m_auto_r);
+            const need_intr_h = !has_h and !(a_self == .stretch and !m_auto_t and !m_auto_b and cs.aspect_ratio <= 0.0);
+            if (need_intr_w or need_intr_h) {
+                var was_skipped = skip_step4_all;
+                if (!was_skipped) {
+                    if (r1 - r0 == 1) {
+                        was_skipped = row_tracks[r0].frozen;
+                    } else {
+                        var all_frozen = true;
+                        for (r0..r1) |r| {
+                            if (!row_tracks[r].frozen) {
+                                all_frozen = false;
+                                break;
+                            }
+                        }
+                        was_skipped = all_frozen;
+                    }
+                }
+                if (was_skipped) {
+                    _ = self.measureIntrinsic(nid, avail_w, -1.0);
+                }
+            }
 
             var item_w: f32 = if (has_w)
                 T.resolveLength(cs.width, cell_w, cenv, avail_w) + add_w
@@ -1851,7 +2025,7 @@ pub const CssTree = struct {
                 }
             }
 
-            const clamped = self.clampBoxSize(nid, item_w, item_h, cell_w, cell_h);
+            const clamped = clampBoxSizeWith(cs, cenv, pad, brd, item_w, item_h, cell_w, cell_h);
             item_w = clamped[0];
             item_h = clamped[1];
 
@@ -1908,9 +2082,9 @@ pub const CssTree = struct {
             const cenv = self.nodeEnv(ch);
             const m_auto_l = cs.margin[3].unit == @intFromEnum(T.Unit.auto);
             const m_auto_r = cs.margin[1].unit == @intFromEnum(T.Unit.auto);
-            const marg = self.marginEdges(ch, content_box.w);
-            const pad = self.padEdges(ch, content_box.w);
-            const brd = self.borderEdges(ch);
+            const marg = marginEdgesOf(cs, cenv, content_box.w);
+            const pad = padEdgesOf(cs, cenv, content_box.w);
+            const brd = borderEdgesOf(cs);
             const add_w: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[1] + pad[3] + brd[1] + brd[3] else 0.0;
             const add_h: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[0] + pad[2] + brd[0] + brd[2] else 0.0;
 
@@ -1927,17 +2101,20 @@ pub const CssTree = struct {
                 avail_w;
 
             // Clamp width against min-width/max-width BEFORE measuring wrapped height!
-            w = self.clampWidthOnly(ch, w, content_box.w);
+            w = clampWidthOnlyWith(cs, cenv, pad, brd, w, content_box.w);
 
-            const im = self.measureIntrinsic(ch, w, -1.0);
-            var h = if (has_h)
-                T.resolveLength(cs.height, content_box.h, cenv, im[2]) + add_h
-            else if (cs.aspect_ratio > 0.0 and math.isFinite(cs.aspect_ratio))
+            const definite_h_no_fallback = has_h and (cs.height.unit != @intFromEnum(T.Unit.percent) or content_box.h >= 0.0);
+            const has_aspect = cs.aspect_ratio > 0.0 and math.isFinite(cs.aspect_ratio);
+            var h = if (definite_h_no_fallback)
+                T.resolveLength(cs.height, content_box.h, cenv, 0.0) + add_h
+            else if (has_h)
+                T.resolveLength(cs.height, content_box.h, cenv, self.measureIntrinsic(ch, w, -1.0)[2]) + add_h
+            else if (has_aspect)
                 w / cs.aspect_ratio
             else
-                im[2];
+                self.measureIntrinsic(ch, w, -1.0)[2];
 
-            const clamped = self.clampBoxSize(ch, w, h, content_box.w, content_box.h);
+            const clamped = clampBoxSizeWith(cs, cenv, pad, brd, w, h, content_box.w, content_box.h);
             w = clamped[0];
             h = clamped[1];
 
@@ -2048,9 +2225,9 @@ pub const CssTree = struct {
                 cb_abs;
 
             const cenv = self.nodeEnv(ch);
-            const marg = self.marginEdges(ch, cb.w);
-            const pad = self.padEdges(ch, cb.w);
-            const brd = self.borderEdges(ch);
+            const marg = marginEdgesOf(cs, cenv, cb.w);
+            const pad = padEdgesOf(cs, cenv, cb.w);
+            const brd = borderEdgesOf(cs);
             const add_w: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[1] + pad[3] + brd[1] + brd[3] else 0.0;
             const add_h: f32 = if (cs.box_sizing == @intFromEnum(T.BoxSizing.content_box)) pad[0] + pad[2] + brd[0] + brd[2] else 0.0;
 
@@ -2066,12 +2243,13 @@ pub const CssTree = struct {
             const has_w = T.isDefiniteLength(cs.width);
             const has_h = T.isDefiniteLength(cs.height);
             const probe_w = if (has_w)
-                self.clampWidthOnly(ch, T.resolveLength(cs.width, cb.w, cenv, cb.w) + add_w, cb.w)
+                clampWidthOnlyWith(cs, cenv, pad, brd, T.resolveLength(cs.width, cb.w, cenv, cb.w) + add_w, cb.w)
             else if (has_l and has_r)
-                self.clampWidthOnly(ch, @max(0.0, cb.w - l - r - marg[1] - marg[3]), cb.w)
+                clampWidthOnlyWith(cs, cenv, pad, brd, @max(0.0, cb.w - l - r - marg[1] - marg[3]), cb.w)
             else
                 cb.w;
-            const im = self.measureIntrinsic(ch, probe_w, -1.0);
+            const need_im = (!has_w and !(has_l and has_r)) or (!has_h and !(has_t and has_b) and !(cs.aspect_ratio > 0.0 and math.isFinite(cs.aspect_ratio)));
+            const im = if (need_im) self.measureIntrinsic(ch, probe_w, -1.0) else [3]f32{ 0.0, 0.0, 0.0 };
 
             var w: f32 = if (has_w)
                 T.resolveLength(cs.width, cb.w, cenv, im[1]) + add_w
@@ -2089,7 +2267,7 @@ pub const CssTree = struct {
             else
                 im[2];
 
-            const clamped = self.clampBoxSize(ch, w, h, cb.w, cb.h);
+            const clamped = clampBoxSizeWith(cs, cenv, pad, brd, w, h, cb.w, cb.h);
             w = clamped[0];
             h = clamped[1];
 
@@ -2123,39 +2301,80 @@ pub const CssTree = struct {
     // ---------------------------------------------------------------------
     // Pass 3: Border-Radius Overlap Scaling, 4x4 Transform & Stacking Order
     // ---------------------------------------------------------------------
-    fn passTransforms(self: *CssTree, id: usize, parent_world: T.CssMat4, parent_persp: T.CssMat4) void {
+    fn passTransforms(self: *CssTree, id: usize, parent_world: T.CssMat4, parent_persp: T.CssMat4, parent_is_identity: bool) void {
         const s = self.computedAt(id);
         if (s.display == @intFromEnum(T.Display.none)) return;
 
-        const env = self.nodeEnv(id);
         const lay = self.layoutMut(id);
         const bb = lay.border_box;
 
-        // W3C CSS Backgrounds & Borders §5.5 border-radius overlap scaling
-        var r: [4]f32 = undefined;
-        const min_dim = @min(bb.w, bb.h);
-        for (0..4) |i| {
-            const raw = if (s.border_radius[i].unit == @intFromEnum(T.Unit.percent))
-                min_dim * (T.finiteOr(s.border_radius[i].value, 0.0) * 0.01)
-            else
-                T.resolveLength(s.border_radius[i], min_dim, env, 0.0);
-            r[i] = @max(0.0, raw);
+        // W3C CSS Backgrounds & Borders §5.5 border-radius overlap scaling (fast-path zero radii)
+        if (s.border_radius[0].value == 0.0 and s.border_radius[1].value == 0.0 and
+            s.border_radius[2].value == 0.0 and s.border_radius[3].value == 0.0)
+        {
+            lay.resolved_radius = .{ 0.0, 0.0, 0.0, 0.0 };
+        } else {
+            const env = self.nodeEnv(id);
+            var r: [4]f32 = undefined;
+            const min_dim = @min(bb.w, bb.h);
+            for (0..4) |i| {
+                const raw = if (s.border_radius[i].unit == @intFromEnum(T.Unit.percent))
+                    min_dim * (T.finiteOr(s.border_radius[i].value, 0.0) * 0.01)
+                else
+                    T.resolveLength(s.border_radius[i], min_dim, env, 0.0);
+                r[i] = @max(0.0, raw);
+            }
+            var f_scale: f32 = 1.0;
+            if (r[0] + r[1] > bb.w and r[0] + r[1] > 1e-4) f_scale = @min(f_scale, bb.w / (r[0] + r[1]));
+            if (r[1] + r[2] > bb.h and r[1] + r[2] > 1e-4) f_scale = @min(f_scale, bb.h / (r[1] + r[2]));
+            if (r[2] + r[3] > bb.w and r[2] + r[3] > 1e-4) f_scale = @min(f_scale, bb.w / (r[2] + r[3]));
+            if (r[3] + r[0] > bb.h and r[3] + r[0] > 1e-4) f_scale = @min(f_scale, bb.h / (r[3] + r[0]));
+            for (0..4) |i| lay.resolved_radius[i] = r[i] * f_scale;
         }
-        var f_scale: f32 = 1.0;
-        if (r[0] + r[1] > bb.w and r[0] + r[1] > 1e-4) f_scale = @min(f_scale, bb.w / (r[0] + r[1]));
-        if (r[1] + r[2] > bb.h and r[1] + r[2] > 1e-4) f_scale = @min(f_scale, bb.h / (r[1] + r[2]));
-        if (r[2] + r[3] > bb.w and r[2] + r[3] > 1e-4) f_scale = @min(f_scale, bb.w / (r[2] + r[3]));
-        if (r[3] + r[0] > bb.h and r[3] + r[0] > 1e-4) f_scale = @min(f_scale, bb.h / (r[3] + r[0]));
-        for (0..4) |i| lay.resolved_radius[i] = r[i] * f_scale;
 
-        const local_m = T.transformToMat4(&s.transform, bb, env);
-        const world_m = T.mat4Mul(T.mat4Mul(parent_world, parent_persp), local_m);
+        const has_local_tf = (s.transform.op_count > 0) or s.transform.has_raw_matrix;
+        const has_persp = s.transform.perspective > 1.0 and math.isFinite(s.transform.perspective);
+
+        if (parent_is_identity and !has_local_tf) {
+            lay.world_matrix = IDENTITY_MAT4;
+            lay.inv_matrix = IDENTITY_MAT4;
+            lay.has_inv_matrix = true;
+            lay.visual_aabb = bb;
+
+            if (!has_persp) {
+                var ch = self.first_child[id];
+                while (ch != NO_NODE) : (ch = self.next_sibling[ch]) {
+                    self.passTransforms(ch, IDENTITY_MAT4, IDENTITY_MAT4, true);
+                }
+                return;
+            }
+            const env = self.nodeEnv(id);
+            const pox = bb.x + T.resolveLength(s.transform.perspective_ox, bb.w, env, bb.w * 0.5);
+            const poy = bb.y + T.resolveLength(s.transform.perspective_oy, bb.h, env, bb.h * 0.5);
+            const child_persp = T.mat4Mul(T.mat4Mul(T.mat4Translate(pox, poy, 0), T.mat4Perspective(s.transform.perspective)), T.mat4Translate(-pox, -poy, 0));
+            var ch = self.first_child[id];
+            while (ch != NO_NODE) : (ch = self.next_sibling[ch]) {
+                self.passTransforms(ch, IDENTITY_MAT4, child_persp, false);
+            }
+            return;
+        }
+
+        const env = self.nodeEnv(id);
+        const world_m = if (parent_is_identity)
+            T.transformToMat4(&s.transform, bb, env)
+        else blk: {
+            const parent_comb = T.mat4Mul(parent_world, parent_persp);
+            break :blk if (has_local_tf)
+                T.mat4Mul(parent_comb, T.transformToMat4(&s.transform, bb, env))
+            else
+                parent_comb;
+        };
         lay.world_matrix = world_m;
         if (T.mat4Invert(world_m)) |inv_m| {
             lay.inv_matrix = inv_m;
             lay.has_inv_matrix = true;
         } else {
-            lay.inv_matrix = T.mat4Identity();
+            lay.inv_matrix = IDENTITY_MAT4;
             lay.has_inv_matrix = false;
         }
 
@@ -2186,8 +2405,8 @@ pub const CssTree = struct {
             bb;
 
         // Container perspective matrix for children
-        var child_persp = T.mat4Identity();
-        if (s.transform.perspective > 1.0 and math.isFinite(s.transform.perspective)) {
+        var child_persp = IDENTITY_MAT4;
+        if (has_persp) {
             const pox = bb.x + T.resolveLength(s.transform.perspective_ox, bb.w, env, bb.w * 0.5);
             const poy = bb.y + T.resolveLength(s.transform.perspective_oy, bb.h, env, bb.h * 0.5);
             child_persp = T.mat4Mul(T.mat4Mul(T.mat4Translate(pox, poy, 0), T.mat4Perspective(s.transform.perspective)), T.mat4Translate(-pox, -poy, 0));
@@ -2195,7 +2414,7 @@ pub const CssTree = struct {
 
         var ch = self.first_child[id];
         while (ch != NO_NODE) : (ch = self.next_sibling[ch]) {
-            self.passTransforms(ch, world_m, child_persp);
+            self.passTransforms(ch, world_m, child_persp, false);
         }
     }
 
@@ -2288,19 +2507,16 @@ pub const CssTree = struct {
         const oy = T.finiteOr(origin_y, 0.0);
 
         // Pass 0: Memoized Inheritance & font-size resolution
-        var order_counter: u32 = 0;
+        var order_counter: u16 = 0;
         var inherit_memo: [128]InheritMemoEntry = @splat(.{});
         self.passInherit(root_id, null, &order_counter, &inherit_memo);
 
-        // Pass 1: Intrinsic sizing
-        _ = self.measureIntrinsic(root_id, w, h);
-
-        // Pass 2: Top-down Grid + Block + Positioning
+        // Pass 1: Top-down Grid + Block + Positioning (measures intrinsics lazily on demand)
         const root_rect = Rect{ .x = ox, .y = oy, .w = w, .h = h };
         self.layoutNode(root_id, root_rect, root_rect);
 
-        // Pass 3: 4x4 Transforms, Border-Radius Overlap Scaling & Stacking Context Order
-        self.passTransforms(root_id, T.mat4Identity(), T.mat4Identity());
+        // Pass 2: 4x4 Transforms, Border-Radius Overlap Scaling & Stacking Context Order
+        self.passTransforms(root_id, IDENTITY_MAT4, IDENTITY_MAT4, true);
         self.collectStackingChildren(root_id, 0);
     }
 

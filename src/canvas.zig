@@ -1177,12 +1177,27 @@ const MeshBuilder = struct {
         self.icount += 6;
     }
 
+    const HALF_CAP_STEP_COS = blk: {
+        var t: [15]f32 = @splat(1.0);
+        for (1..15) |s| t[s] = @cos(math.pi / @as(f32, @floatFromInt(s)));
+        break :blk t;
+    };
+    const HALF_CAP_STEP_SIN = blk: {
+        var t: [15]f32 = @splat(0.0);
+        for (1..15) |s| t[s] = @sin(math.pi / @as(f32, @floatFromInt(s)));
+        break :blk t;
+    };
+
     fn emitDisc(self: *MeshBuilder, cx: f32, cy: f32, r_in: f32, feather: f32, col: [4]f32) void {
         const r = @max(0.5, r_in);
         const segs: u32 = @intFromFloat(clampF32(@ceil(r * 1.4), 12.0, 36.0));
         const center = self.addVert(cx, cy, 1.0, col) orelse return;
         const r_out = r + feather;
-        const two_pi: f32 = 2.0 * math.pi;
+        const step_ang: f32 = (2.0 * math.pi) / @as(f32, @floatFromInt(segs));
+        const rot_c = @cos(step_ang);
+        const rot_s = @sin(step_ang);
+        var ca: f32 = 1.0;
+        var sa: f32 = 0.0;
 
         var first_in: u32 = 0;
         var first_out: u32 = 0;
@@ -1190,9 +1205,6 @@ const MeshBuilder = struct {
         var prev_out: u32 = 0;
 
         for (0..segs) |i| {
-            const ang = two_pi * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(segs));
-            const ca = @cos(ang);
-            const sa = @sin(ang);
             const vi = self.addVert(cx + ca * r, cy + sa * r, 1.0, col) orelse return;
             const vo = self.addVert(cx + ca * r_out, cy + sa * r_out, 0.0, col) orelse return;
             if (i == 0) {
@@ -1204,6 +1216,10 @@ const MeshBuilder = struct {
             }
             prev_in = vi;
             prev_out = vo;
+            const nca = ca * rot_c - sa * rot_s;
+            const nsa = sa * rot_c + ca * rot_s;
+            ca = nca;
+            sa = nsa;
         }
         self.addTri(center, prev_in, first_in);
         self.addQuad(prev_in, prev_out, first_out, first_in);
@@ -1223,28 +1239,81 @@ const MeshBuilder = struct {
     ) void {
         const r = @max(0.4, hw);
         const steps: u32 = @intFromFloat(clampF32(@ceil(r * 0.7), 5.0, 14.0));
-        const center = self.addVert(cx, cy, 1.0, col) orelse return;
         const r_out = r + feather;
+        const need_v: usize = 1 + 2 * (@as(usize, steps) + 1);
+        const need_i: usize = 9 * @as(usize, steps);
 
-        const a0 = math.atan2(ny, nx);
         const cross = nx * ty - ny * tx;
-        const da: f32 = if (cross >= 0.0) math.pi else -math.pi;
+        const rot_c = HALF_CAP_STEP_COS[steps];
+        const rot_s = if (cross >= 0.0) HALF_CAP_STEP_SIN[steps] else -HALF_CAP_STEP_SIN[steps];
+        var ca = nx;
+        var sa = ny;
 
+        // Fast unchecked batch path when buffers have headroom and inputs are finite
+        if (self.vcount + need_v <= self.verts.len and self.icount + need_i <= self.indices.len and
+            math.isFinite(cx) and math.isFinite(cy) and math.isFinite(r_out) and
+            math.isFinite(nx) and math.isFinite(ny))
+        {
+            const verts = self.verts;
+            const indices = self.indices;
+            var vc = self.vcount;
+            var ic = self.icount;
+            const center = vc;
+            verts[vc] = .{ .pos = .{ cx, cy }, .edge_aa = 1.0, ._pad = 0.0, .color = col };
+            vc += 1;
+
+            var prev_in: u32 = 0;
+            var prev_out: u32 = 0;
+            for (0..steps + 1) |i| {
+                const vx_c = if (i == steps) -nx else ca;
+                const vy_c = if (i == steps) -ny else sa;
+                const vi = vc;
+                const vo = vc + 1;
+                verts[vi] = .{ .pos = .{ cx + vx_c * r, cy + vy_c * r }, .edge_aa = 1.0, ._pad = 0.0, .color = col };
+                verts[vo] = .{ .pos = .{ cx + vx_c * r_out, cy + vy_c * r_out }, .edge_aa = 0.0, ._pad = 0.0, .color = col };
+                vc += 2;
+                if (i > 0) {
+                    indices[ic] = center;
+                    indices[ic + 1] = prev_in;
+                    indices[ic + 2] = vi;
+                    indices[ic + 3] = prev_in;
+                    indices[ic + 4] = prev_out;
+                    indices[ic + 5] = vo;
+                    indices[ic + 6] = prev_in;
+                    indices[ic + 7] = vo;
+                    indices[ic + 8] = vi;
+                    ic += 9;
+                }
+                prev_in = vi;
+                prev_out = vo;
+                const nca = ca * rot_c - sa * rot_s;
+                const nsa = sa * rot_c + ca * rot_s;
+                ca = nca;
+                sa = nsa;
+            }
+            self.vcount = vc;
+            self.icount = ic;
+            return;
+        }
+
+        const center = self.addVert(cx, cy, 1.0, col) orelse return;
         var prev_in: u32 = 0;
         var prev_out: u32 = 0;
         for (0..steps + 1) |i| {
-            const t = @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(steps));
-            const ang = a0 + da * t;
-            const ca = @cos(ang);
-            const sa = @sin(ang);
-            const vi = self.addVert(cx + ca * r, cy + sa * r, 1.0, col) orelse return;
-            const vo = self.addVert(cx + ca * r_out, cy + sa * r_out, 0.0, col) orelse return;
+            const vx_c = if (i == steps) -nx else ca;
+            const vy_c = if (i == steps) -ny else sa;
+            const vi = self.addVert(cx + vx_c * r, cy + vy_c * r, 1.0, col) orelse return;
+            const vo = self.addVert(cx + vx_c * r_out, cy + vy_c * r_out, 0.0, col) orelse return;
             if (i > 0) {
                 self.addTri(center, prev_in, vi);
                 self.addQuad(prev_in, prev_out, vo, vi);
             }
             prev_in = vi;
             prev_out = vo;
+            const nca = ca * rot_c - sa * rot_s;
+            const nsa = sa * rot_c + ca * rot_s;
+            ca = nca;
+            sa = nsa;
         }
     }
 
@@ -1258,6 +1327,9 @@ const MeshBuilder = struct {
         last_pushed: ScreenPt = undefined,
         has_p0: bool = false,
         has_p1: bool = false,
+        has_prev_t: bool = false,
+        prev_tx: f32 = 1.0,
+        prev_ty: f32 = 0.0,
         prev_ol: u32 = 0,
         prev_il: u32 = 0,
         prev_ir: u32 = 0,
@@ -1268,7 +1340,7 @@ const MeshBuilder = struct {
         end_nx: f32 = 0.0,
         end_ny: f32 = 1.0,
 
-        fn emitRing(self: *RibbonStreamer, p: ScreenPt, tx: f32, ty: f32, miter_scale: f32) void {
+        inline fn emitRing(self: *RibbonStreamer, p: ScreenPt, tx: f32, ty: f32, miter_scale: f32) void {
             const nx = -ty;
             const ny = tx;
             self.end_tx = tx;
@@ -1278,16 +1350,71 @@ const MeshBuilder = struct {
 
             const hw_in = @max(0.35, p.hw) * miter_scale;
             const hw_out = hw_in + self.feather * miter_scale;
+            const nx_out = nx * hw_out;
+            const ny_out = ny * hw_out;
+            const nx_in = nx * hw_in;
+            const ny_in = ny * hw_in;
 
-            const ol = self.mb.addVert(p.x + nx * hw_out, p.y + ny * hw_out, 0.0, self.col) orelse return;
-            const il = self.mb.addVert(p.x + nx * hw_in, p.y + ny * hw_in, 1.0, self.col) orelse return;
-            const ir = self.mb.addVert(p.x - nx * hw_in, p.y - ny * hw_in, 1.0, self.col) orelse return;
-            const or_ = self.mb.addVert(p.x - nx * hw_out, p.y - ny * hw_out, 0.0, self.col) orelse return;
+            const mb = self.mb;
+            const need_i: usize = if (self.has_prev_ring) 18 else 0;
+            if (mb.vcount + 4 <= mb.verts.len and mb.icount + need_i <= mb.indices.len and
+                math.isFinite(p.x) and math.isFinite(p.y) and math.isFinite(nx_out) and math.isFinite(ny_out))
+            {
+                const ol = mb.vcount;
+                const il = ol + 1;
+                const ir = ol + 2;
+                const or_ = ol + 3;
+                const col = self.col;
+                mb.verts[ol] = .{ .pos = .{ p.x + nx_out, p.y + ny_out }, .edge_aa = 0.0, ._pad = 0.0, .color = col };
+                mb.verts[il] = .{ .pos = .{ p.x + nx_in, p.y + ny_in }, .edge_aa = 1.0, ._pad = 0.0, .color = col };
+                mb.verts[ir] = .{ .pos = .{ p.x - nx_in, p.y - ny_in }, .edge_aa = 1.0, ._pad = 0.0, .color = col };
+                mb.verts[or_] = .{ .pos = .{ p.x - nx_out, p.y - ny_out }, .edge_aa = 0.0, ._pad = 0.0, .color = col };
+                mb.vcount = ol + 4;
+
+                if (self.has_prev_ring) {
+                    const ic = mb.icount;
+                    const idx = mb.indices;
+                    const p_ol = self.prev_ol;
+                    const p_il = self.prev_il;
+                    const p_ir = self.prev_ir;
+                    const p_or = self.prev_or;
+                    idx[ic] = p_ol;
+                    idx[ic + 1] = p_il;
+                    idx[ic + 2] = il;
+                    idx[ic + 3] = p_ol;
+                    idx[ic + 4] = il;
+                    idx[ic + 5] = ol;
+                    idx[ic + 6] = p_il;
+                    idx[ic + 7] = p_ir;
+                    idx[ic + 8] = ir;
+                    idx[ic + 9] = p_il;
+                    idx[ic + 10] = ir;
+                    idx[ic + 11] = il;
+                    idx[ic + 12] = p_ir;
+                    idx[ic + 13] = p_or;
+                    idx[ic + 14] = or_;
+                    idx[ic + 15] = p_ir;
+                    idx[ic + 16] = or_;
+                    idx[ic + 17] = ir;
+                    mb.icount = ic + 18;
+                }
+                self.prev_ol = ol;
+                self.prev_il = il;
+                self.prev_ir = ir;
+                self.prev_or = or_;
+                self.has_prev_ring = true;
+                return;
+            }
+
+            const ol = mb.addVert(p.x + nx_out, p.y + ny_out, 0.0, self.col) orelse return;
+            const il = mb.addVert(p.x + nx_in, p.y + ny_in, 1.0, self.col) orelse return;
+            const ir = mb.addVert(p.x - nx_in, p.y - ny_in, 1.0, self.col) orelse return;
+            const or_ = mb.addVert(p.x - nx_out, p.y - ny_out, 0.0, self.col) orelse return;
 
             if (self.has_prev_ring) {
-                self.mb.addQuad(self.prev_ol, self.prev_il, il, ol);
-                self.mb.addQuad(self.prev_il, self.prev_ir, ir, il);
-                self.mb.addQuad(self.prev_ir, self.prev_or, or_, ir);
+                mb.addQuad(self.prev_ol, self.prev_il, il, ol);
+                mb.addQuad(self.prev_il, self.prev_ir, ir, il);
+                mb.addQuad(self.prev_ir, self.prev_or, or_, ir);
             }
             self.prev_ol = ol;
             self.prev_il = il;
@@ -1317,54 +1444,63 @@ const MeshBuilder = struct {
             if (!self.has_p1) {
                 const dx = pt.x - self.p0.x;
                 const dy = pt.y - self.p0.y;
-                const d = @sqrt(dx * dx + dy * dy);
-                if (d <= 1e-4) return;
-                const stx = dx / d;
-                const sty = dy / d;
+                const d2 = dx * dx + dy * dy;
+                if (d2 <= 1e-8) return;
+                const inv_d = 1.0 / @sqrt(d2);
+                const stx = dx * inv_d;
+                const sty = dy * inv_d;
                 const snx = -sty;
                 const sny = stx;
                 self.mb.emitHalfCap(self.p0.x, self.p0.y, snx, sny, -stx, -sty, self.p0.hw, self.feather, self.col);
                 if (self.mb.truncated) return;
                 self.emitRing(self.p0, stx, sty, 1.0);
                 self.p1 = pt;
+                self.prev_tx = stx;
+                self.prev_ty = sty;
+                self.has_prev_t = true;
                 self.has_p1 = true;
                 return;
             }
 
-            // Emit interior join ring at self.p1 using (self.p0, self.p1, pt)
-            const dx0 = self.p1.x - self.p0.x;
-            const dy0 = self.p1.y - self.p0.y;
-            const l0 = @sqrt(dx0 * dx0 + dy0 * dy0);
+            // Emit interior join ring at self.p1 using cached prev tangent + single sqrt for next segment!
             const dx1 = pt.x - self.p1.x;
             const dy1 = pt.y - self.p1.y;
-            const l1 = @sqrt(dx1 * dx1 + dy1 * dy1);
+            const l1_sq = dx1 * dx1 + dy1 * dy1;
+            const has_l1 = l1_sq > 1e-8;
 
             var tx = self.end_tx;
             var ty = self.end_ty;
             var miter_scale: f32 = 1.0;
-            if (l0 > 1e-4 and l1 > 1e-4) {
-                const t0x = dx0 / l0;
-                const t0y = dy0 / l0;
-                const t1x = dx1 / l1;
-                const t1y = dy1 / l1;
-                const bx = t0x + t1x;
-                const by = t0y + t1y;
-                const bl = @sqrt(bx * bx + by * by);
-                if (bl > 1e-3) {
-                    tx = bx / bl;
-                    ty = by / bl;
-                    const dot = clampF32(t0x * tx + t0y * ty, 0.45, 1.0);
-                    miter_scale = @min(1.65, 1.0 / dot);
+            if (has_l1) {
+                const inv_l1 = 1.0 / @sqrt(l1_sq);
+                const t1x = dx1 * inv_l1;
+                const t1y = dy1 * inv_l1;
+                if (self.has_prev_t) {
+                    const t0x = self.prev_tx;
+                    const t0y = self.prev_ty;
+                    const bx = t0x + t1x;
+                    const by = t0y + t1y;
+                    const bl_sq = bx * bx + by * by;
+                    if (bl_sq > 1e-6) {
+                        const inv_bl = 1.0 / @sqrt(bl_sq);
+                        tx = bx * inv_bl;
+                        ty = by * inv_bl;
+                        const dot = @min(@as(f32, 1.0), @max(@as(f32, 0.45), t0x * tx + t0y * ty));
+                        miter_scale = @min(@as(f32, 1.65), 1.0 / dot);
+                    } else {
+                        tx = t1x;
+                        ty = t1y;
+                    }
                 } else {
                     tx = t1x;
                     ty = t1y;
                 }
-            } else if (l1 > 1e-4) {
-                tx = dx1 / l1;
-                ty = dy1 / l1;
-            } else if (l0 > 1e-4) {
-                tx = dx0 / l0;
-                ty = dy0 / l0;
+                self.prev_tx = t1x;
+                self.prev_ty = t1y;
+                self.has_prev_t = true;
+            } else if (self.has_prev_t) {
+                tx = self.prev_tx;
+                ty = self.prev_ty;
             }
 
             self.emitRing(self.p1, tx, ty, miter_scale);
@@ -1378,15 +1514,8 @@ const MeshBuilder = struct {
                 self.mb.emitDisc(self.p0.x, self.p0.y, self.p0.hw, self.feather, self.col);
                 return;
             }
-            const dx = self.p1.x - self.p0.x;
-            const dy = self.p1.y - self.p0.y;
-            const d = @sqrt(dx * dx + dy * dy);
-            var tx = self.end_tx;
-            var ty = self.end_ty;
-            if (d > 1e-4) {
-                tx = dx / d;
-                ty = dy / d;
-            }
+            const tx = if (self.has_prev_t) self.prev_tx else self.end_tx;
+            const ty = if (self.has_prev_t) self.prev_ty else self.end_ty;
             self.emitRing(self.p1, tx, ty, 1.0);
             if (!self.mb.truncated) {
                 self.mb.emitHalfCap(self.p1.x, self.p1.y, self.end_nx, self.end_ny, self.end_tx, self.end_ty, self.p1.hw, self.feather, self.col);
@@ -1729,47 +1858,77 @@ fn tessellateStrokeGeometry(
         ribbon_feather = @max(3.5, avg_hw * 1.45);
     }
 
+    const hw_scale = 0.5 * zoom * core_mul;
     var rs = MeshBuilder.RibbonStreamer{
         .mb = mb,
         .feather = ribbon_feather,
         .col = col,
     };
-    rs.push(.{ .x = p0x, .y = p0y, .hw = @max(0.45, hw0 * core_mul) }, true);
+    var hw_b = @max(0.45, pts[0].width * hw_scale);
+    rs.push(.{ .x = p0x, .y = p0y, .hw = hw_b }, true);
+
+    // Sliding window of screen-space points (transforms each input point once instead of 4x!)
+    var ax = p0x;
+    var ay = p0y;
+    var bx = p0x;
+    var by = p0y;
+    var cx_ = vp_cx + (pts[1].x - cam.pan_x) * zoom;
+    var cy_ = vp_cy + (pts[1].y - cam.pan_y) * zoom;
+    var hw_c = @max(0.45, pts[1].width * hw_scale);
+    const inv_sub_tbl = [7]f32{ 1.0, 1.0, 0.5, 1.0 / 3.0, 0.25, 0.2, 1.0 / 6.0 };
 
     for (0..n - 1) |i| {
-        const a = pts[if (i == 0) 0 else i - 1];
-        const b = pts[i];
-        const c = pts[i + 1];
-        const d = pts[if (i + 2 < n) i + 2 else n - 1];
+        const dx_ = if (i + 2 < n) vp_cx + (pts[i + 2].x - cam.pan_x) * zoom else cx_;
+        const dy_ = if (i + 2 < n) vp_cy + (pts[i + 2].y - cam.pan_y) * zoom else cy_;
 
-        const ax = vp_cx + (a.x - cam.pan_x) * zoom;
-        const ay = vp_cy + (a.y - cam.pan_y) * zoom;
-        const bx = vp_cx + (b.x - cam.pan_x) * zoom;
-        const by = vp_cy + (b.y - cam.pan_y) * zoom;
-        const cx_ = vp_cx + (c.x - cam.pan_x) * zoom;
-        const cy_ = vp_cy + (c.y - cam.pan_y) * zoom;
-        const dx_ = vp_cx + (d.x - cam.pan_x) * zoom;
-        const dy_ = vp_cy + (d.y - cam.pan_y) * zoom;
+        const sdx = cx_ - bx;
+        const sdy = cy_ - by;
+        const seg_len_sq = sdx * sdx + sdy * sdy;
+        if (seg_len_sq >= 0.0625 or i + 2 == n) {
+            const subs: u32 = if (n >= 3) blk: {
+                const seg_len = @sqrt(seg_len_sq);
+                break :blk @intFromFloat(@min(@as(f32, 6.0), @max(@as(f32, 1.0), @ceil(seg_len * (1.0 / 7.0)))));
+            } else 1;
 
-        const hw_b = @max(0.45, b.width * 0.5 * zoom * core_mul);
-        const hw_c = @max(0.45, c.width * 0.5 * zoom * core_mul);
+            if (subs == 1) {
+                rs.push(.{ .x = cx_, .y = cy_, .hw = hw_c }, i + 2 == n);
+                if (mb.truncated) return;
+            } else {
+                // Hoist Catmull-Rom polynomial coefficients once per segment & evaluate via Horner!
+                const c0x = bx;
+                const c1x = 0.5 * (cx_ - ax);
+                const c2x = 0.5 * (2.0 * ax - 5.0 * bx + 4.0 * cx_ - dx_);
+                const c3x = 0.5 * (-ax + 3.0 * bx - 3.0 * cx_ + dx_);
 
-        const seg_len = @sqrt((cx_ - bx) * (cx_ - bx) + (cy_ - by) * (cy_ - by));
-        if (seg_len < 0.25 and i + 2 < n) continue;
+                const c0y = by;
+                const c1y = 0.5 * (cy_ - ay);
+                const c2y = 0.5 * (2.0 * ay - 5.0 * by + 4.0 * cy_ - dy_);
+                const c3y = 0.5 * (-ay + 3.0 * by - 3.0 * cy_ + dy_);
 
-        const subs: u32 = if (n >= 3)
-            @intFromFloat(clampF32(@ceil(seg_len / 7.0), 1.0, 6.0))
-        else
-            1;
+                const dt = inv_sub_tbl[subs];
+                const dhw = hw_c - hw_b;
+                var t: f32 = dt;
+                for (1..subs) |_| {
+                    const sx = ((c3x * t + c2x) * t + c1x) * t + c0x;
+                    const sy = ((c3y * t + c2y) * t + c1y) * t + c0y;
+                    rs.push(.{ .x = sx, .y = sy, .hw = hw_b + dhw * t }, false);
+                    if (mb.truncated) return;
+                    t += dt;
+                }
+                rs.push(.{ .x = cx_, .y = cy_, .hw = hw_c }, i + 2 == n);
+                if (mb.truncated) return;
+            }
+        }
 
-        for (1..subs + 1) |s_step| {
-            const t = @as(f32, @floatFromInt(s_step)) / @as(f32, @floatFromInt(subs));
-            const sx = if (subs == 1) cx_ else catmullRom(ax, bx, cx_, dx_, t);
-            const sy = if (subs == 1) cy_ else catmullRom(ay, by, cy_, dy_, t);
-            const shw = lerpF32(hw_b, hw_c, t);
-            const is_final = (i + 2 == n and s_step == subs);
-            rs.push(.{ .x = sx, .y = sy, .hw = shw }, is_final);
-            if (mb.truncated) return;
+        ax = bx;
+        ay = by;
+        bx = cx_;
+        by = cy_;
+        cx_ = dx_;
+        cy_ = dy_;
+        hw_b = hw_c;
+        if (i + 2 < n) {
+            hw_c = @max(0.45, pts[i + 2].width * hw_scale);
         }
     }
 
@@ -1811,8 +1970,8 @@ pub fn tessellateVisible(
     const vp_min_y = cam.pan_y - half_world_h - margin_world;
     const vp_max_y = cam.pan_y + half_world_h + margin_world;
 
-    // 4-wide NEON SIMD AABB frustum culling across all stored strokes
-    var in_frustum: [MAX_STROKES]u8 = @splat(0);
+    // 4-wide NEON SIMD AABB frustum culling across all stored strokes (no wasted 4 KB zero-fill!)
+    var in_frustum: [MAX_STROKES]u8 = undefined;
     const sc: usize = @min(@as(usize, canvas.stroke_count), MAX_STROKES);
 
     const Vec4f = @Vector(4, f32);
@@ -1852,8 +2011,18 @@ pub fn tessellateVisible(
 
     var culled: u32 = 0;
 
-    // Render layers back-to-front (0 .. MAX_LAYERS-1)
+    // Discover populated layers on first pass to skip empty layers in O(1)
+    var populated_layers: u8 = 0;
+    for (0..sc) |i| {
+        const s = &canvas.strokes[i];
+        if (s.visible and s.layer_idx < MAX_LAYERS) {
+            populated_layers |= @as(u8, 1) << @intCast(s.layer_idx);
+        }
+    }
+
+    // Render populated visible layers back-to-front (0 .. MAX_LAYERS-1)
     for (0..MAX_LAYERS) |layer_idx| {
+        if ((populated_layers & (@as(u8, 1) << @intCast(layer_idx))) == 0) continue;
         const layer = canvas.layers[layer_idx];
         if (!layer.visible or layer.opacity <= 0.002) continue;
 

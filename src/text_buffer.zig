@@ -472,10 +472,23 @@ pub const TextBuffer = struct {
     fn scanNewlinesSimd(self: *TextBuffer, slice: []const u8, base_logical: usize) void {
         const nl_vec: Vec16 = @splat('\n');
         var i: usize = 0;
+        // 64-byte unrolled NEON newline scan (skips 64 non-newline bytes in ~3 cycles)
+        while (i + 64 <= slice.len) : (i += 64) {
+            const m0: u16 = @bitCast(@as(Vec16, slice[i..][0..16].*) == nl_vec);
+            const m1: u16 = @bitCast(@as(Vec16, slice[i + 16 ..][0..16].*) == nl_vec);
+            const m2: u16 = @bitCast(@as(Vec16, slice[i + 32 ..][0..16].*) == nl_vec);
+            const m3: u16 = @bitCast(@as(Vec16, slice[i + 48 ..][0..16].*) == nl_vec);
+            if ((m0 | m1 | m2 | m3) == 0) continue;
+            var mask: u64 = @as(u64, m0) | (@as(u64, m1) << 16) | (@as(u64, m2) << 32) | (@as(u64, m3) << 48);
+            while (mask != 0) {
+                const bit: usize = @ctz(mask);
+                self.pushLineStart(@intCast(base_logical + i + bit + 1));
+                mask &= mask - 1;
+            }
+        }
         while (i + 16 <= slice.len) : (i += 16) {
             const chunk: Vec16 = slice[i..][0..16].*;
-            const eq_mask: u16 = @bitCast(chunk == nl_vec);
-            var m = eq_mask;
+            var m: u16 = @bitCast(chunk == nl_vec);
             while (m != 0) {
                 const bit: usize = @ctz(m);
                 self.pushLineStart(@intCast(base_logical + i + bit + 1));
@@ -1553,35 +1566,92 @@ const TokenEmitter = struct {
     }
 };
 
+// 256-entry comptime character-class & bitflag LUTs (single L1 table load replaces chained branches!)
+const LexClass = enum(u8) {
+    other = 0,
+    space = 1,
+    ident = 2,
+    digit = 3,
+    quote = 4,
+    slash = 5,
+    backslash = 6,
+    at = 7,
+    hash = 8,
+    operator = 9,
+    punct = 10,
+};
+
+const F_IDENT_CONT: u8 = 1 << 0;
+const F_DIGIT: u8 = 1 << 1;
+const F_HEX: u8 = 1 << 2;
+const F_OP: u8 = 1 << 3;
+const F_SPACE: u8 = 1 << 4;
+const F_NUM_SUFFIX: u8 = 1 << 5;
+
+const LEX_CLASS_LUT: [256]LexClass = blk: {
+    var t: [256]LexClass = @splat(.other);
+    t[' '] = .space;
+    t['\t'] = .space;
+    t['\r'] = .space;
+    for ('a'..'z' + 1) |c| t[c] = .ident;
+    for ('A'..'Z' + 1) |c| t[c] = .ident;
+    t['_'] = .ident;
+    for ('0'..'9' + 1) |c| t[c] = .digit;
+    t['"'] = .quote;
+    t['\''] = .quote;
+    t['/'] = .slash;
+    t['\\'] = .backslash;
+    t['@'] = .at;
+    t['#'] = .hash;
+    for ("+-*%=!<>&|^~?") |c| t[c] = .operator;
+    for ("(){}[],;:.") |c| t[c] = .punct;
+    break :blk t;
+};
+
+const LEX_FLAGS_LUT: [256]u8 = blk: {
+    var t: [256]u8 = @splat(0);
+    t[' '] |= F_SPACE;
+    t['\t'] |= F_SPACE;
+    t['\r'] |= F_SPACE;
+    for ('a'..'z' + 1) |c| t[c] |= F_IDENT_CONT;
+    for ('A'..'Z' + 1) |c| t[c] |= F_IDENT_CONT;
+    t['_'] |= F_IDENT_CONT;
+    for ('0'..'9' + 1) |c| t[c] |= F_IDENT_CONT | F_DIGIT | F_HEX;
+    for ('a'..'f' + 1) |c| t[c] |= F_HEX;
+    for ('A'..'F' + 1) |c| t[c] |= F_HEX;
+    for ("+-*/%=!<>&|^~?") |c| t[c] |= F_OP;
+    for ("uUlLfF") |c| t[c] |= F_NUM_SUFFIX;
+    break :blk t;
+};
+
 inline fn isIdentStart(b: u8) bool {
-    return (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or b == '_';
+    return LEX_CLASS_LUT[b] == .ident;
 }
 
 inline fn isIdentCont(b: u8) bool {
-    return isIdentStart(b) or (b >= '0' and b <= '9');
+    return (LEX_FLAGS_LUT[b] & F_IDENT_CONT) != 0;
 }
 
 inline fn isDigit(b: u8) bool {
-    return b >= '0' and b <= '9';
+    return (LEX_FLAGS_LUT[b] & F_DIGIT) != 0;
 }
 
 inline fn isHexDigit(b: u8) bool {
-    return isDigit(b) or (b >= 'a' and b <= 'f') or (b >= 'A' and b <= 'F');
+    return (LEX_FLAGS_LUT[b] & F_HEX) != 0;
 }
 
 inline fn isSpace(b: u8) bool {
-    return b == ' ' or b == '\t' or b == '\r';
+    return (LEX_FLAGS_LUT[b] & F_SPACE) != 0;
 }
 
 fn scanQuoted(line: []const u8, start: usize, quote: u8) usize {
     var i = start + 1;
     while (i < line.len) {
-        if (line[i] == '\\' and i + 1 < line.len) {
+        const c = line[i];
+        if (c == quote) return i + 1;
+        if (c == '\\' and i + 1 < line.len) {
             i += 2;
             continue;
-        }
-        if (line[i] == quote) {
-            return i + 1;
         }
         i += 1;
     }
@@ -1594,17 +1664,17 @@ fn scanNumber(line: []const u8, start: usize) usize {
         const next = line[i + 1];
         if (next == 'x' or next == 'X') {
             i += 2;
-            while (i < line.len and (isHexDigit(line[i]) or line[i] == '_')) : (i += 1) {}
+            while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_HEX) != 0 or line[i] == '_')) : (i += 1) {}
             if (i < line.len and line[i] == '.') {
                 i += 1;
-                while (i < line.len and (isHexDigit(line[i]) or line[i] == '_')) : (i += 1) {}
+                while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_HEX) != 0 or line[i] == '_')) : (i += 1) {}
             }
             if (i < line.len and (line[i] == 'p' or line[i] == 'P')) {
                 i += 1;
                 if (i < line.len and (line[i] == '+' or line[i] == '-')) i += 1;
-                while (i < line.len and (isDigit(line[i]) or line[i] == '_')) : (i += 1) {}
+                while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_DIGIT) != 0 or line[i] == '_')) : (i += 1) {}
             }
-            while (i < line.len and (line[i] == 'u' or line[i] == 'U' or line[i] == 'l' or line[i] == 'L' or line[i] == 'f' or line[i] == 'F')) : (i += 1) {}
+            while (i < line.len and (LEX_FLAGS_LUT[line[i]] & F_NUM_SUFFIX) != 0) : (i += 1) {}
             return i;
         }
         if (next == 'b' or next == 'B') {
@@ -1618,214 +1688,229 @@ fn scanNumber(line: []const u8, start: usize) usize {
             return i;
         }
     }
-    while (i < line.len and (isDigit(line[i]) or line[i] == '_')) : (i += 1) {}
-    if (i + 1 < line.len and line[i] == '.' and isDigit(line[i + 1])) {
+    while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_DIGIT) != 0 or line[i] == '_')) : (i += 1) {}
+    if (i + 1 < line.len and line[i] == '.' and (LEX_FLAGS_LUT[line[i + 1]] & F_DIGIT) != 0) {
         i += 1;
-        while (i < line.len and (isDigit(line[i]) or line[i] == '_')) : (i += 1) {}
+        while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_DIGIT) != 0 or line[i] == '_')) : (i += 1) {}
     }
     if (i < line.len and (line[i] == 'e' or line[i] == 'E')) {
         var j = i + 1;
         if (j < line.len and (line[j] == '+' or line[j] == '-')) j += 1;
-        if (j < line.len and isDigit(line[j])) {
+        if (j < line.len and (LEX_FLAGS_LUT[line[j]] & F_DIGIT) != 0) {
             i = j;
-            while (i < line.len and (isDigit(line[i]) or line[i] == '_')) : (i += 1) {}
+            while (i < line.len and ((LEX_FLAGS_LUT[line[i]] & F_DIGIT) != 0 or line[i] == '_')) : (i += 1) {}
         }
     }
-    while (i < line.len and (line[i] == 'u' or line[i] == 'U' or line[i] == 'l' or line[i] == 'L' or line[i] == 'f' or line[i] == 'F')) : (i += 1) {}
+    while (i < line.len and (LEX_FLAGS_LUT[line[i]] & F_NUM_SUFFIX) != 0) : (i += 1) {}
     return i;
 }
 
-fn isZigIntType(word: []const u8) bool {
+inline fn isZigIntType(word: []const u8) bool {
     if (word.len < 2 or word.len > 6) return false;
     if (word[0] != 'u' and word[0] != 'i') return false;
     if (word[1] == '0' and word.len > 2) return false;
     for (word[1..]) |c| {
-        if (!isDigit(c)) return false;
+        if ((LEX_FLAGS_LUT[c] & F_DIGIT) == 0) return false;
     }
     return true;
 }
 
-fn isZigKeyword(word: []const u8) bool {
-    const kws = [_][]const u8{
-        "const",    "var",       "fn",        "pub",       "return",    "if",
-        "else",     "while",     "for",       "switch",    "break",     "continue",
-        "defer",    "errdefer",  "try",       "catch",     "orelse",    "and",
-        "or",       "struct",    "enum",      "union",     "extern",    "packed",
-        "export",   "inline",    "comptime",  "test",      "unreachable", "undefined",
-        "null",     "true",      "false",     "async",     "await",     "suspend",
-        "resume",   "threadlocal", "volatile", "align",    "allowzero", "linksection",
-        "callconv", "noalias",   "nosuspend", "opaque",    "error",     "asm",
-    };
+// Comptime 256-slot open-addressed O(1) keyword+type hash tables (eliminates 75+ linear strcmp calls/ident!)
+const WordEntry = struct {
+    word: []const u8 = "",
+    kind: TokenKind = .plain,
+};
+
+inline fn hashWord(word: []const u8) u32 {
+    var h: u32 = 2166136261 ^ @as(u32, @intCast(word.len));
+    for (word) |c| {
+        h = (h ^ c) *% 16777619;
+    }
+    return h;
+}
+
+fn buildWordTable(comptime kws: []const []const u8, comptime types: []const []const u8) [256]WordEntry {
+    @setEvalBranchQuota(50000);
+    var tbl: [256]WordEntry = @splat(.{});
     for (kws) |kw| {
-        if (std.mem.eql(u8, word, kw)) return true;
+        var slot: usize = hashWord(kw) & 255;
+        while (tbl[slot].word.len != 0) slot = (slot + 1) & 255;
+        tbl[slot] = .{ .word = kw, .kind = .keyword };
     }
-    return false;
+    for (types) |ty| {
+        var slot: usize = hashWord(ty) & 255;
+        while (tbl[slot].word.len != 0) slot = (slot + 1) & 255;
+        tbl[slot] = .{ .word = ty, .kind = .type };
+    }
+    return tbl;
 }
 
-fn isZigType(word: []const u8) bool {
-    if (isZigIntType(word)) return true;
-    const types = [_][]const u8{
-        "void",         "bool",        "noreturn",  "type",      "anytype",
-        "anyerror",     "anyopaque",   "anyframe",  "usize",     "isize",
-        "f16",          "f32",         "f64",       "f80",       "f128",
-        "comptime_int", "comptime_float", "c_char", "c_short",   "c_ushort",
-        "c_int",        "c_uint",      "c_long",    "c_ulong",   "c_longlong",
-        "c_ulonglong",  "c_longdouble",
-    };
-    for (types) |t| {
-        if (std.mem.eql(u8, word, t)) return true;
-    }
-    return false;
-}
+const ZIG_WORD_TABLE = buildWordTable(&[_][]const u8{
+    "const",    "var",       "fn",        "pub",       "return",    "if",
+    "else",     "while",     "for",       "switch",    "break",     "continue",
+    "defer",    "errdefer",  "try",       "catch",     "orelse",    "and",
+    "or",       "struct",    "enum",      "union",     "extern",    "packed",
+    "export",   "inline",    "comptime",  "test",      "unreachable", "undefined",
+    "null",     "true",      "false",     "async",     "await",     "suspend",
+    "resume",   "threadlocal", "volatile", "align",    "allowzero", "linksection",
+    "callconv", "noalias",   "nosuspend", "opaque",    "error",     "asm",
+}, &[_][]const u8{
+    "void",         "bool",        "noreturn",  "type",      "anytype",
+    "anyerror",     "anyopaque",   "anyframe",  "usize",     "isize",
+    "f16",          "f32",         "f64",       "f80",       "f128",
+    "comptime_int", "comptime_float", "c_char", "c_short",   "c_ushort",
+    "c_int",        "c_uint",      "c_long",    "c_ulong",   "c_longlong",
+    "c_ulonglong",  "c_longdouble",
+});
 
-fn isCObjCKeyword(word: []const u8) bool {
-    const kws = [_][]const u8{
-        "auto",         "break",      "case",      "const",     "continue",
-        "default",      "do",         "else",      "enum",      "extern",
-        "for",          "goto",       "if",        "inline",    "register",
-        "restrict",     "return",     "sizeof",    "static",    "struct",
-        "switch",       "typedef",    "union",     "volatile",  "while",
-        "true",         "false",      "NULL",      "nil",       "Nil",
-        "YES",          "NO",         "self",      "super",     "instancetype",
-        "nonatomic",    "atomic",     "strong",    "weak",      "copy",
-        "assign",       "readonly",   "readwrite", "nullable",  "nonnull",
-        "_Alignas",     "_Alignof",   "_Atomic",   "_Bool",     "_Generic",
-        "_Noreturn",    "_Static_assert", "_Thread_local",
-    };
-    for (kws) |kw| {
-        if (std.mem.eql(u8, word, kw)) return true;
-    }
-    return false;
-}
+const COBJC_WORD_TABLE = buildWordTable(&[_][]const u8{
+    "auto",         "break",      "case",      "const",     "continue",
+    "default",      "do",         "else",      "enum",      "extern",
+    "for",          "goto",       "if",        "inline",    "register",
+    "restrict",     "return",     "sizeof",    "static",    "struct",
+    "switch",       "typedef",    "union",     "volatile",  "while",
+    "true",         "false",      "NULL",      "nil",       "Nil",
+    "YES",          "NO",         "self",      "super",     "instancetype",
+    "nonatomic",    "atomic",     "strong",    "weak",      "copy",
+    "assign",       "readonly",   "readwrite", "nullable",  "nonnull",
+    "_Alignas",     "_Alignof",   "_Atomic",   "_Bool",     "_Generic",
+    "_Noreturn",    "_Static_assert", "_Thread_local",
+}, &[_][]const u8{
+    "void",        "bool",       "char",      "short",     "int",
+    "long",        "float",      "double",    "signed",    "unsigned",
+    "size_t",      "ssize_t",    "ptrdiff_t", "intptr_t",  "uintptr_t",
+    "int8_t",      "uint8_t",    "int16_t",   "uint16_t",  "int32_t",
+    "uint32_t",    "int64_t",    "uint64_t",  "id",        "Class",
+    "SEL",         "IMP",        "BOOL",      "NSInteger", "NSUInteger",
+    "CGFloat",     "NSString",   "NSArray",   "NSDictionary", "NSObject",
+    "NSView",      "NSWindow",   "CAMetalLayer",
+});
 
-fn isCObjCType(word: []const u8) bool {
-    const types = [_][]const u8{
-        "void",        "bool",       "char",      "short",     "int",
-        "long",        "float",      "double",    "signed",    "unsigned",
-        "size_t",      "ssize_t",    "ptrdiff_t", "intptr_t",  "uintptr_t",
-        "int8_t",      "uint8_t",    "int16_t",   "uint16_t",  "int32_t",
-        "uint32_t",    "int64_t",    "uint64_t",  "id",        "Class",
-        "SEL",         "IMP",        "BOOL",      "NSInteger", "NSUInteger",
-        "CGFloat",     "NSString",   "NSArray",   "NSDictionary", "NSObject",
-        "NSView",      "NSWindow",   "CAMetalLayer",
-    };
-    for (types) |t| {
-        if (std.mem.eql(u8, word, t)) return true;
+inline fn lookupWordTable(comptime tbl: *const [256]WordEntry, word: []const u8) ?TokenKind {
+    if (word.len < 2 or word.len > 14) return null;
+    var slot: usize = hashWord(word) & 255;
+    while (true) {
+        const e = tbl[slot];
+        if (e.word.len == 0) return null;
+        if (e.word.len == word.len and std.mem.eql(u8, e.word, word)) return e.kind;
+        slot = (slot + 1) & 255;
     }
-    return false;
 }
 
 inline fn isOperatorByte(b: u8) bool {
-    return switch (b) {
-        '+', '-', '*', '/', '%', '=', '!', '<', '>', '&', '|', '^', '~', '?' => true,
-        else => false,
-    };
+    return (LEX_FLAGS_LUT[b] & F_OP) != 0;
 }
 
 inline fn isPunctByte(b: u8) bool {
-    return switch (b) {
-        '(', ')', '{', '}', '[', ']', ',', ';', ':', '.' => true,
-        else => false,
-    };
+    return LEX_CLASS_LUT[b] == .punct;
 }
 
-fn followedByLParen(line: []const u8, pos: usize) bool {
+inline fn followedByLParen(line: []const u8, pos: usize) bool {
     var i = pos;
-    while (i < line.len and isSpace(line[i])) : (i += 1) {}
+    while (i < line.len and (LEX_FLAGS_LUT[line[i]] & F_SPACE) != 0) : (i += 1) {}
     return i < line.len and line[i] == '(';
 }
 
 fn tokenizeZig(line: []const u8, em: *TokenEmitter) void {
     var i: usize = 0;
-    while (i < line.len) {
+    const len = line.len;
+    while (i < len) {
         const b = line[i];
-        if (isSpace(b)) {
-            i += 1;
-            continue;
-        }
-        // Line comment `//`
-        if (b == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            em.emit(i, line.len - i, .comment);
-            return;
-        }
-        // Multiline string literal `\\`
-        if (b == '\\' and i + 1 < line.len and line[i + 1] == '\\') {
-            em.emit(i, line.len - i, .string);
-            return;
-        }
-        // String / char literal
-        if (b == '"' or b == '\'') {
-            const end = scanQuoted(line, i, b);
-            em.emit(i, end - i, .string);
-            i = end;
-            continue;
-        }
-        // Zig @"escaped" identifier or @builtin (e.g. @import, @Vector, @intCast)
-        if (b == '@' and i + 1 < line.len) {
-            if (line[i + 1] == '"') {
-                const end = scanQuoted(line, i + 1, '"');
-                const kind: TokenKind = if (followedByLParen(line, end)) .function else .plain;
-                em.emit(i, end - i, kind);
-                i = end;
-                continue;
-            }
-            if (isIdentStart(line[i + 1])) {
-                var j = i + 2;
-                while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-                em.emit(i, j - i, .preproc);
+        switch (LEX_CLASS_LUT[b]) {
+            .space => {
+                i += 1;
+                while (i < len and (LEX_FLAGS_LUT[line[i]] & F_SPACE) != 0) : (i += 1) {}
+            },
+            .ident => {
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_IDENT_CONT) != 0) : (j += 1) {}
+                const word = line[i..j];
+                const kind: TokenKind = if (lookupWordTable(&ZIG_WORD_TABLE, word)) |k|
+                    k
+                else if (isZigIntType(word))
+                    .type
+                else if (followedByLParen(line, j))
+                    .function
+                else
+                    .plain;
+                em.emit(i, j - i, kind);
                 i = j;
-                continue;
-            }
+            },
+            .punct => {
+                em.emit(i, 1, .punctuation);
+                i += 1;
+            },
+            .operator => {
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_OP) != 0 and
+                    !(line[j] == '/' and j + 1 < len and line[j + 1] == '/')) : (j += 1)
+                {}
+                em.emit(i, j - i, .operator);
+                i = j;
+            },
+            .digit => {
+                const end = scanNumber(line, i);
+                em.emit(i, end - i, .number);
+                i = end;
+            },
+            .quote => {
+                const end = scanQuoted(line, i, b);
+                em.emit(i, end - i, .string);
+                i = end;
+            },
+            .slash => {
+                if (i + 1 < len and line[i + 1] == '/') {
+                    em.emit(i, len - i, .comment);
+                    return;
+                }
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_OP) != 0 and
+                    !(line[j] == '/' and j + 1 < len and line[j + 1] == '/')) : (j += 1)
+                {}
+                em.emit(i, j - i, .operator);
+                i = j;
+            },
+            .at => {
+                if (i + 1 < len) {
+                    if (line[i + 1] == '"') {
+                        const end = scanQuoted(line, i + 1, '"');
+                        const kind: TokenKind = if (followedByLParen(line, end)) .function else .plain;
+                        em.emit(i, end - i, kind);
+                        i = end;
+                        continue;
+                    }
+                    if (LEX_CLASS_LUT[line[i + 1]] == .ident) {
+                        var j = i + 2;
+                        while (j < len and (LEX_FLAGS_LUT[line[j]] & F_IDENT_CONT) != 0) : (j += 1) {}
+                        em.emit(i, j - i, .preproc);
+                        i = j;
+                        continue;
+                    }
+                }
+                em.emit(i, 1, .plain);
+                i += 1;
+            },
+            .backslash => {
+                if (i + 1 < len and line[i + 1] == '\\') {
+                    em.emit(i, len - i, .string);
+                    return;
+                }
+                em.emit(i, 1, .plain);
+                i += 1;
+            },
+            .hash, .other => {
+                var j = i + 1;
+                while (j < len and line[j] >= 0x80) : (j += 1) {}
+                em.emit(i, j - i, .plain);
+                i = j;
+            },
         }
-        // Number
-        if (isDigit(b)) {
-            const end = scanNumber(line, i);
-            em.emit(i, end - i, .number);
-            i = end;
-            continue;
-        }
-        // Identifier / keyword / type / function
-        if (isIdentStart(b)) {
-            var j = i + 1;
-            while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-            const word = line[i..j];
-            const kind: TokenKind = if (isZigKeyword(word))
-                .keyword
-            else if (isZigType(word))
-                .type
-            else if (followedByLParen(line, j))
-                .function
-            else
-                .plain;
-            em.emit(i, j - i, kind);
-            i = j;
-            continue;
-        }
-        // Operators (group contiguous operator bytes like ==, !=, +%, <=, =>)
-        if (isOperatorByte(b)) {
-            var j = i + 1;
-            while (j < line.len and isOperatorByte(line[j]) and
-                !(line[j] == '/' and j + 1 < line.len and line[j + 1] == '/')) : (j += 1)
-            {}
-            em.emit(i, j - i, .operator);
-            i = j;
-            continue;
-        }
-        if (isPunctByte(b)) {
-            em.emit(i, 1, .punctuation);
-            i += 1;
-            continue;
-        }
-        // UTF-8 / other byte run
-        var j = i + 1;
-        while (j < line.len and line[j] >= 0x80) : (j += 1) {}
-        em.emit(i, j - i, .plain);
-        i = j;
     }
 }
 
 fn tokenizeCObjC(line: []const u8, in_block_comment: bool, em: *TokenEmitter) bool {
     var i: usize = 0;
+    const len = line.len;
     var in_bc = in_block_comment;
     var seen_code = false;
 
@@ -1835,128 +1920,136 @@ fn tokenizeCObjC(line: []const u8, in_block_comment: bool, em: *TokenEmitter) bo
             i = close_pos + 2;
             in_bc = false;
         } else {
-            em.emit(0, line.len, .comment);
+            em.emit(0, len, .comment);
             return true;
         }
     }
 
-    while (i < line.len) {
+    while (i < len) {
         const b = line[i];
-        if (isSpace(b)) {
-            i += 1;
-            continue;
-        }
-        // Line comment `//`
-        if (b == '/' and i + 1 < line.len and line[i + 1] == '/') {
-            em.emit(i, line.len - i, .comment);
-            return false;
-        }
-        // Block comment `/* ... */`
-        if (b == '/' and i + 1 < line.len and line[i + 1] == '*') {
-            if (std.mem.indexOfPos(u8, line, i + 2, "*/")) |close_pos| {
-                em.emit(i, close_pos + 2 - i, .comment);
-                i = close_pos + 2;
-                continue;
-            } else {
-                em.emit(i, line.len - i, .comment);
-                return true;
-            }
-        }
-        // Preprocessor `#directive` allowed at start of line or after leading /* ... */ comments
-        if (!seen_code and b == '#') {
-            seen_code = true;
-            var j = i + 1;
-            while (j < line.len and isSpace(line[j])) : (j += 1) {}
-            const dir_start = j;
-            while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-            const dir_name = line[dir_start..j];
-            em.emit(i, j - i, .preproc);
-            i = j;
-            // Only highlight `<header.h>` angle-bracket strings for #include / #import / #include_next
-            if (std.mem.eql(u8, dir_name, "include") or
-                std.mem.eql(u8, dir_name, "import") or
-                std.mem.eql(u8, dir_name, "include_next"))
-            {
-                var k = i;
-                while (k < line.len and isSpace(line[k])) : (k += 1) {}
-                if (k < line.len and line[k] == '<') {
-                    if (std.mem.indexOfScalarPos(u8, line, k + 1, '>')) |gt| {
-                        em.emit(k, gt - k + 1, .string);
-                        i = gt + 1;
+        switch (LEX_CLASS_LUT[b]) {
+            .space => {
+                i += 1;
+                while (i < len and (LEX_FLAGS_LUT[line[i]] & F_SPACE) != 0) : (i += 1) {}
+            },
+            .slash => {
+                if (i + 1 < len and line[i + 1] == '/') {
+                    em.emit(i, len - i, .comment);
+                    return false;
+                }
+                if (i + 1 < len and line[i + 1] == '*') {
+                    if (std.mem.indexOfPos(u8, line, i + 2, "*/")) |close_pos| {
+                        em.emit(i, close_pos + 2 - i, .comment);
+                        i = close_pos + 2;
+                        continue;
+                    } else {
+                        em.emit(i, len - i, .comment);
+                        return true;
                     }
                 }
-            }
-            continue;
-        }
-        seen_code = true;
-        // Objective-C `@"..."` NSString literal or `@interface` / `@property` / `@end`
-        if (b == '@') {
-            if (i + 1 < line.len and line[i + 1] == '"') {
-                const end = scanQuoted(line, i + 1, '"');
+                seen_code = true;
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_OP) != 0 and
+                    !(line[j] == '/' and j + 1 < len and (line[j + 1] == '/' or line[j + 1] == '*'))) : (j += 1)
+                {}
+                em.emit(i, j - i, .operator);
+                i = j;
+            },
+            .hash => {
+                if (!seen_code) {
+                    seen_code = true;
+                    var j = i + 1;
+                    while (j < len and (LEX_FLAGS_LUT[line[j]] & F_SPACE) != 0) : (j += 1) {}
+                    const dir_start = j;
+                    while (j < len and (LEX_FLAGS_LUT[line[j]] & F_IDENT_CONT) != 0) : (j += 1) {}
+                    const dir_name = line[dir_start..j];
+                    em.emit(i, j - i, .preproc);
+                    i = j;
+                    if (std.mem.eql(u8, dir_name, "include") or
+                        std.mem.eql(u8, dir_name, "import") or
+                        std.mem.eql(u8, dir_name, "include_next"))
+                    {
+                        var k = i;
+                        while (k < len and (LEX_FLAGS_LUT[line[k]] & F_SPACE) != 0) : (k += 1) {}
+                        if (k < len and line[k] == '<') {
+                            if (std.mem.indexOfScalarPos(u8, line, k + 1, '>')) |gt| {
+                                em.emit(k, gt - k + 1, .string);
+                                i = gt + 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                seen_code = true;
+                em.emit(i, 1, .plain);
+                i += 1;
+            },
+            .ident => {
+                seen_code = true;
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_IDENT_CONT) != 0) : (j += 1) {}
+                const word = line[i..j];
+                const kind: TokenKind = if (lookupWordTable(&COBJC_WORD_TABLE, word)) |k|
+                    k
+                else if (followedByLParen(line, j))
+                    .function
+                else
+                    .plain;
+                em.emit(i, j - i, kind);
+                i = j;
+            },
+            .punct => {
+                seen_code = true;
+                em.emit(i, 1, .punctuation);
+                i += 1;
+            },
+            .operator => {
+                seen_code = true;
+                var j = i + 1;
+                while (j < len and (LEX_FLAGS_LUT[line[j]] & F_OP) != 0 and
+                    !(line[j] == '/' and j + 1 < len and (line[j + 1] == '/' or line[j + 1] == '*'))) : (j += 1)
+                {}
+                em.emit(i, j - i, .operator);
+                i = j;
+            },
+            .digit => {
+                seen_code = true;
+                const end = scanNumber(line, i);
+                em.emit(i, end - i, .number);
+                i = end;
+            },
+            .quote => {
+                seen_code = true;
+                const end = scanQuoted(line, i, b);
                 em.emit(i, end - i, .string);
                 i = end;
-                continue;
-            }
-            if (i + 1 < line.len and isIdentStart(line[i + 1])) {
-                var j = i + 2;
-                while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-                em.emit(i, j - i, .keyword);
+            },
+            .at => {
+                seen_code = true;
+                if (i + 1 < len and line[i + 1] == '"') {
+                    const end = scanQuoted(line, i + 1, '"');
+                    em.emit(i, end - i, .string);
+                    i = end;
+                    continue;
+                }
+                if (i + 1 < len and LEX_CLASS_LUT[line[i + 1]] == .ident) {
+                    var j = i + 2;
+                    while (j < len and (LEX_FLAGS_LUT[line[j]] & F_IDENT_CONT) != 0) : (j += 1) {}
+                    em.emit(i, j - i, .keyword);
+                    i = j;
+                    continue;
+                }
+                em.emit(i, 1, .operator);
+                i += 1;
+            },
+            .backslash, .other => {
+                seen_code = true;
+                var j = i + 1;
+                while (j < len and line[j] >= 0x80) : (j += 1) {}
+                em.emit(i, j - i, .plain);
                 i = j;
-                continue;
-            }
-            em.emit(i, 1, .operator);
-            i += 1;
-            continue;
+            },
         }
-        // String / char literal
-        if (b == '"' or b == '\'') {
-            const end = scanQuoted(line, i, b);
-            em.emit(i, end - i, .string);
-            i = end;
-            continue;
-        }
-        // Number
-        if (isDigit(b)) {
-            const end = scanNumber(line, i);
-            em.emit(i, end - i, .number);
-            i = end;
-            continue;
-        }
-        // Identifier / keyword / type / function
-        if (isIdentStart(b)) {
-            var j = i + 1;
-            while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-            const word = line[i..j];
-            const kind: TokenKind = if (isCObjCKeyword(word))
-                .keyword
-            else if (isCObjCType(word))
-                .type
-            else if (followedByLParen(line, j))
-                .function
-            else
-                .plain;
-            em.emit(i, j - i, kind);
-            i = j;
-            continue;
-        }
-        if (isOperatorByte(b)) {
-            var j = i + 1;
-            while (j < line.len and isOperatorByte(line[j]) and
-                !(line[j] == '/' and j + 1 < line.len and (line[j + 1] == '/' or line[j + 1] == '*'))) : (j += 1)
-            {}
-            em.emit(i, j - i, .operator);
-            i = j;
-            continue;
-        }
-        if (isPunctByte(b)) {
-            em.emit(i, 1, .punctuation);
-            i += 1;
-            continue;
-        }
-        var j = i + 1;
-        while (j < line.len and line[j] >= 0x80) : (j += 1) {}
-        em.emit(i, j - i, .plain);
-        i = j;
     }
     return false;
 }
