@@ -34,6 +34,7 @@ pub const SignalKind = enum(c_int) {
     f64_val = 4,
     bool_val = 5,
     bytes = 6,
+    _,
 };
 
 pub const SignalData = extern union {
@@ -88,9 +89,35 @@ pub const SignalValue = extern struct {
         return r;
     }
 
+    pub inline fn sanitizeKind(k: SignalKind) SignalKind {
+        return switch (@intFromEnum(k)) {
+            0 => .none,
+            1 => .i64_val,
+            2 => .u64_val,
+            3 => .f32_val,
+            4 => .f64_val,
+            5 => .bool_val,
+            6 => .bytes,
+            else => .none,
+        };
+    }
+
+    pub fn sanitize(v: SignalValue) SignalValue {
+        var out = v;
+        out.kind = sanitizeKind(v.kind);
+        if (out.kind == .bytes) {
+            out.byte_len = @min(out.byte_len, @as(u32, SIGNAL_BYTES_CAP));
+        } else if (out.kind == .none) {
+            out.byte_len = 0;
+        }
+        return out;
+    }
+
     pub fn eql(a: SignalValue, b: SignalValue) bool {
-        if (a.kind != b.kind) return false;
-        return switch (a.kind) {
+        const ka = sanitizeKind(a.kind);
+        const kb = sanitizeKind(b.kind);
+        if (ka != kb) return false;
+        return switch (ka) {
             .none => true,
             .i64_val => a.data.i64_val == b.data.i64_val,
             .u64_val => a.data.u64_val == b.data.u64_val,
@@ -103,6 +130,7 @@ pub const SignalValue = extern struct {
                 if (la != lb) break :blk false;
                 break :blk std.mem.eql(u8, a.data.bytes[0..la], b.data.bytes[0..lb]);
             },
+            _ => true,
         };
     }
 };
@@ -170,11 +198,12 @@ pub const SignalStore = extern struct {
     }
 
     pub fn create(self: *SignalStore, initial: SignalValue) SignalId {
+        const clean = SignalValue.sanitize(initial);
         for (0..SIGNAL_MAX) |i| {
             if (self.alive[i] == 0) {
                 if (self.gens[i] == 0) self.gens[i] = 1;
                 self.alive[i] = 1;
-                self.values[i] = initial;
+                self.values[i] = clean;
                 self.versions[i] = 1;
                 self.compute_fns[i] = null;
                 self.compute_ctxs[i] = null;
@@ -193,7 +222,7 @@ pub const SignalStore = extern struct {
         const idx: usize = id.index;
         self.compute_fns[idx] = compute_fn;
         self.compute_ctxs[idx] = ctx;
-        self.values[idx] = compute_fn(self, id, ctx);
+        self.values[idx] = SignalValue.sanitize(compute_fn(self, id, ctx));
         return id;
     }
 
@@ -218,6 +247,8 @@ pub const SignalStore = extern struct {
             if (self.observers[i].active and SignalId.eql(self.observers[i].target, id)) {
                 self.observers[i].active = false;
                 self.observers[i].callback = null;
+                self.observers[i].handle = OBSERVER_INVALID;
+                self.observers[i].target = SignalId.INVALID;
                 if (self.observer_count > 0) self.observer_count -= 1;
             }
         }
@@ -263,9 +294,10 @@ pub const SignalStore = extern struct {
 
     pub fn set(self: *SignalStore, id: SignalId, value: SignalValue) bool {
         if (!self.isValid(id)) return false;
+        const clean = SignalValue.sanitize(value);
         const idx: usize = id.index;
-        if (SignalValue.eql(self.values[idx], value)) return false;
-        self.values[idx] = value;
+        if (SignalValue.eql(self.values[idx], clean)) return false;
+        self.values[idx] = clean;
         self.versions[idx] +%= 1;
         self.propagateDirty(idx);
         return true;
@@ -447,7 +479,7 @@ pub const SignalStore = extern struct {
 
             if (self.compute_fns[u]) |cfn| {
                 const self_id = SignalId{ .index = @intCast(u), .gen = self.gens[u] };
-                const new_val = cfn(self, self_id, self.compute_ctxs[u]);
+                const new_val = SignalValue.sanitize(cfn(self, self_id, self.compute_ctxs[u]));
                 if (!SignalValue.eql(self.values[u], new_val)) {
                     self.values[u] = new_val;
                     self.versions[u] +%= 1;
@@ -769,14 +801,17 @@ pub const Keymap = extern struct {
     }
 };
 
-fn appendBytes(dst: []u8, pos: *usize, src: []const u8) void {
-    if (dst.len == 0 or pos.* >= dst.len - 1) return;
+/// Atomically appends an entire UTF-8 symbol/token if it fits (plus NUL).
+/// Returns false when truncated so callers never emit split/invalid UTF-8 sequences.
+fn appendBytes(dst: []u8, pos: *usize, src: []const u8) bool {
+    if (dst.len == 0 or pos.* >= dst.len - 1) return false;
     const avail = (dst.len - 1) - pos.*;
-    const n = @min(avail, src.len);
-    if (n > 0) {
-        @memcpy(dst[pos.* .. pos.* + n], src[0..n]);
-        pos.* += n;
+    if (src.len > avail) return false;
+    if (src.len > 0) {
+        @memcpy(dst[pos.* .. pos.* + src.len], src);
+        pos.* += src.len;
     }
+    return true;
 }
 
 pub fn formatStroke(stroke_in: KeyStroke, out: []u8) usize {
@@ -785,41 +820,44 @@ pub fn formatStroke(stroke_in: KeyStroke, out: []u8) usize {
     var pos: usize = 0;
 
     // Apple HIG canonical modifier order: ⌃ ⌥ ⇧ ⌘
-    if ((s.modifiers & MOD_CTRL) != 0) appendBytes(out, &pos, "⌃");
-    if ((s.modifiers & MOD_ALT) != 0) appendBytes(out, &pos, "⌥");
-    if ((s.modifiers & MOD_SHIFT) != 0) appendBytes(out, &pos, "⇧");
-    if ((s.modifiers & MOD_CMD) != 0) appendBytes(out, &pos, "⌘");
+    var ok = true;
+    if (ok and (s.modifiers & MOD_CTRL) != 0) ok = appendBytes(out, &pos, "⌃");
+    if (ok and (s.modifiers & MOD_ALT) != 0) ok = appendBytes(out, &pos, "⌥");
+    if (ok and (s.modifiers & MOD_SHIFT) != 0) ok = appendBytes(out, &pos, "⇧");
+    if (ok and (s.modifiers & MOD_CMD) != 0) ok = appendBytes(out, &pos, "⌘");
 
-    switch (s.keycode) {
-        KEY_NONE => {},
-        KEY_ENTER => appendBytes(out, &pos, "↩"),
-        KEY_ESCAPE => appendBytes(out, &pos, "⎋"),
-        KEY_TAB => appendBytes(out, &pos, "⇥"),
-        KEY_BACKSPACE => appendBytes(out, &pos, "⌫"),
-        KEY_DELETE => appendBytes(out, &pos, "⌦"),
-        KEY_SPACE => appendBytes(out, &pos, "Space"),
-        KEY_UP => appendBytes(out, &pos, "↑"),
-        KEY_DOWN => appendBytes(out, &pos, "↓"),
-        KEY_LEFT => appendBytes(out, &pos, "←"),
-        KEY_RIGHT => appendBytes(out, &pos, "→"),
-        KEY_HOME => appendBytes(out, &pos, "↖"),
-        KEY_END => appendBytes(out, &pos, "↘"),
-        KEY_PAGE_UP => appendBytes(out, &pos, "⇞"),
-        KEY_PAGE_DOWN => appendBytes(out, &pos, "⇟"),
-        KEY_F1...KEY_F12 => {
-            const fnum: u8 = @intCast((s.keycode - KEY_F1) + 1);
-            var tmp: [4]u8 = undefined;
-            const rendered = std.fmt.bufPrint(&tmp, "F{d}", .{fnum}) catch "F?";
-            appendBytes(out, &pos, rendered);
-        },
-        else => {
-            if (s.keycode >= 0x21 and s.keycode <= 0x7E) {
-                const ch = [_]u8{@intCast(s.keycode)};
-                appendBytes(out, &pos, &ch);
-            } else {
-                appendBytes(out, &pos, "?");
-            }
-        },
+    if (ok) {
+        switch (s.keycode) {
+            KEY_NONE => {},
+            KEY_ENTER => _ = appendBytes(out, &pos, "↩"),
+            KEY_ESCAPE => _ = appendBytes(out, &pos, "⎋"),
+            KEY_TAB => _ = appendBytes(out, &pos, "⇥"),
+            KEY_BACKSPACE => _ = appendBytes(out, &pos, "⌫"),
+            KEY_DELETE => _ = appendBytes(out, &pos, "⌦"),
+            KEY_SPACE => _ = appendBytes(out, &pos, "Space"),
+            KEY_UP => _ = appendBytes(out, &pos, "↑"),
+            KEY_DOWN => _ = appendBytes(out, &pos, "↓"),
+            KEY_LEFT => _ = appendBytes(out, &pos, "←"),
+            KEY_RIGHT => _ = appendBytes(out, &pos, "→"),
+            KEY_HOME => _ = appendBytes(out, &pos, "↖"),
+            KEY_END => _ = appendBytes(out, &pos, "↘"),
+            KEY_PAGE_UP => _ = appendBytes(out, &pos, "⇞"),
+            KEY_PAGE_DOWN => _ = appendBytes(out, &pos, "⇟"),
+            KEY_F1...KEY_F12 => {
+                const fnum: u8 = @intCast((s.keycode - KEY_F1) + 1);
+                var tmp: [4]u8 = undefined;
+                const rendered = std.fmt.bufPrint(&tmp, "F{d}", .{fnum}) catch "F?";
+                _ = appendBytes(out, &pos, rendered);
+            },
+            else => {
+                if (s.keycode >= 0x21 and s.keycode <= 0x7E) {
+                    const ch = [_]u8{@intCast(s.keycode)};
+                    _ = appendBytes(out, &pos, &ch);
+                } else {
+                    _ = appendBytes(out, &pos, "?");
+                }
+            },
+        }
     }
 
     out[pos] = 0;
@@ -830,10 +868,13 @@ pub fn formatChord(first: KeyStroke, second: KeyStroke, has_second: bool, out: [
     if (out.len == 0) return 0;
     var pos = formatStroke(first, out);
     if (has_second and second.normalize().keycode != KEY_NONE) {
-        appendBytes(out, &pos, " ");
-        if (pos < out.len) {
-            const rem_written = formatStroke(second, out[pos..]);
-            pos += rem_written;
+        var sec_buf: [32]u8 = undefined;
+        const sec_len = formatStroke(second, &sec_buf);
+        if (sec_len > 0 and pos + 1 + sec_len < out.len) {
+            out[pos] = ' ';
+            pos += 1;
+            @memcpy(out[pos .. pos + sec_len], sec_buf[0..sec_len]);
+            pos += sec_len;
         }
     }
     out[pos] = 0;
@@ -1311,4 +1352,50 @@ test "Context-Scoped Chord Keymap: chords, timeouts, scope precedence & formatte
 
     const len2 = formatStroke(.{ .keycode = 'p', .modifiers = MOD_CTRL | MOD_SHIFT }, &buf);
     try std.testing.expectEqualStrings("⌃⇧P", buf[0..len2]);
+}
+
+test "Regression: invalid SignalKind sanitization, destroy observer handle reset & UTF-8 atomic format truncation" {
+    var store: SignalStore = undefined;
+    store.init();
+
+    // Out-of-range C-ABI enum value must sanitize to .none without UB
+    var bad_val: SignalValue = .{};
+    bad_val.kind = @enumFromInt(999);
+    const sid = store.create(bad_val);
+    try std.testing.expect(store.isValid(sid));
+    try std.testing.expectEqual(SignalKind.none, store.get(sid).?.kind);
+    try std.testing.expect(!store.set(sid, bad_val)); // equal to .none -> no-op
+
+    // Destroying a signal clears observer handle to OBSERVER_INVALID
+    const dummyObs = struct {
+        fn cb(_: *SignalStore, _: SignalId, _: *const SignalValue, _: ?*anyopaque) callconv(.c) void {}
+    }.cb;
+    const h = store.subscribe(sid, dummyObs, null);
+    try std.testing.expect(h != OBSERVER_INVALID);
+    try std.testing.expect(store.destroy(sid));
+    try std.testing.expectEqual(OBSERVER_INVALID, store.observers[0].handle);
+
+    // formatStroke & formatChord must emit valid UTF-8 and no trailing space across ALL small capacities 1..16
+    const cmd_k = KeyStroke{ .keycode = 'K', .modifiers = MOD_CMD };
+    const cmd_s = KeyStroke{ .keycode = 'S', .modifiers = MOD_CMD };
+    var small: [16]u8 = undefined;
+    for (1..16) |cap| {
+        const n1 = formatStroke(cmd_k, small[0..cap]);
+        try std.testing.expect(n1 < cap);
+        try std.testing.expectEqual(@as(u8, 0), small[n1]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(small[0..n1]));
+
+        const n2 = formatChord(cmd_k, cmd_s, true, small[0..cap]);
+        try std.testing.expect(n2 < cap);
+        try std.testing.expectEqual(@as(u8, 0), small[n2]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(small[0..n2]));
+        if (n2 > 0) try std.testing.expect(small[n2 - 1] != ' ');
+    }
+
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_flex_reactive.c)
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(SignalId));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(SignalValue));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(SignalObserver));
+    try std.testing.expectEqual(@as(usize, 4), @sizeOf(KeyStroke));
+    try std.testing.expectEqual(@as(usize, 112), @sizeOf(KeyBinding));
 }

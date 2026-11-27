@@ -204,6 +204,25 @@ int main(void) {
     mf_safety_record_fault(MF_FAULT_NULL_GUARD);
     CHECK(fctx.count == 1, "fault callback stops firing after NULL unregister");
 
+    /* C-ABI struct parity, AA/AAA inline helpers & corrupted style stack depth guard */
+    _Static_assert(sizeof(MfOklch) == 16, "MfOklch ABI size");
+    _Static_assert(sizeof(MfOklchPalette) == 240, "MfOklchPalette ABI size");
+    _Static_assert(sizeof(MfThemeSpec) == 300, "MfThemeSpec ABI size");
+    _Static_assert(sizeof(MfStyleStack) == 4812, "MfStyleStack ABI size");
+    _Static_assert(sizeof(MfSafetyStats) == 64, "MfSafetyStats ABI size");
+
+    CHECK(mf_oklch_meets_aa(black, white) && mf_oklch_meets_aaa(black, white), "black/white meets AA & AAA");
+    CHECK(!mf_oklch_meets_aa(white, white) && !mf_oklch_meets_aaa(white, white), "white/white fails AA & AAA");
+
+    MfOklch near_wrap = mf_oklch_lerp((MfOklch){ 0.6f, 0.15f, 359.9999f, 1.0f },
+                                      (MfOklch){ 0.6f, 0.15f, 0.0f, 1.0f }, 0.5f, MF_HUE_SHORTEST);
+    CHECK(near_wrap.h >= 0.0f && near_wrap.h < 360.0f, "oklch_lerp hue strictly < 360.0f");
+
+    MfStyleStack stk;
+    mf_style_stack_init(&stk, NULL);
+    stk.depth = MF_STYLE_STACK_MAX_DEPTH + 5;
+    CHECK(!mf_style_stack_pop(&stk) && stk.underflow_count == 1, "style_stack_pop guards corrupted depth");
+
     /* =====================================================================
      * 7. Microbenchmark: OKLCH Gamut-Clipped sRGB Conversion Latency
      * ===================================================================== */

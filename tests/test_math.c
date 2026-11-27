@@ -77,6 +77,39 @@ int main(void) {
     CHECK(mf_fnv1a("MetalForge", 10, 0) == mf_fnv1a("MetalForge", 10, 0), "FNV-1a deterministic");
     CHECK(mf_fnv1a("MetalForge", 10, 0) != mf_fnv1a("MetalForgF", 10, 0), "FNV-1a avalanche");
 
+    /* 8. C-ABI struct parity, new inline helpers & numerical regression guards */
+    _Static_assert(sizeof(MfArena) == 24, "MfArena ABI size");
+    _Static_assert(sizeof(MfKalman1D) == 32, "MfKalman1D ABI size");
+    _Static_assert(sizeof(MfBetaBinomial) == 16, "MfBetaBinomial ABI size");
+    _Static_assert(sizeof(MfLinearFit) == 16, "MfLinearFit ABI size");
+    _Static_assert(sizeof(MfRingBuf) == 280, "MfRingBuf ABI size");
+
+    MfArena a2;
+    CHECK(mf_arena_init(&a2, 128), "arena2 init");
+    CHECK(mf_arena_used(&a2) == 0 && mf_arena_remaining(&a2) == 128, "arena used/remaining helpers at init");
+    CHECK(mf_arena_alloc(&a2, 32, 16) != NULL, "arena2 alloc 32");
+    CHECK(mf_arena_used(&a2) == 32 && mf_arena_remaining(&a2) == 96, "arena used/remaining helpers after alloc");
+    CHECK(mf_arena_used(NULL) == 0 && mf_arena_remaining(NULL) == 0, "arena helpers NULL safe");
+    mf_arena_destroy(&a2);
+
+    /* Centered WLS regression at 1e7 x-offset (catastrophic cancellation guard) */
+    float bx[5] = { 1.0e7f, 1.0e7f + 1.0f, 1.0e7f + 2.0f, 1.0e7f + 3.0f, 1.0e7f + 4.0f };
+    float by[5] = { 10.0f, 13.0f, 16.0f, 19.0f, 22.0f };
+    MfLinearFit bfit = mf_wls_fit(bx, by, NULL, 5);
+    CHECK(bfit.valid && fabsf(bfit.slope - 3.0f) < 1e-3f && fabsf(bfit.r_squared - 1.0f) < 1e-4f,
+          "WLS centered 2-pass exact at 1e7 offset");
+
+    /* BetaBinomial negative beta & huge-count variance overflow guard */
+    MfBetaBinomial bneg = { .alpha = 2.0f, .beta = -1.0f, .hits = 0, .misses = 0 };
+    CHECK(fabsf(mf_beta_mean(&bneg) - 0.5f) < 1e-6f, "Beta mean guards negative beta");
+    MfBetaBinomial bhuge = { .alpha = 1.0e20f, .beta = 1.0e20f, .hits = 0, .misses = 0 };
+    CHECK(isfinite(mf_beta_lower_bound(&bhuge, 1.96f)), "Beta variance/lower_bound guards huge counts");
+
+    /* RingBuf reset helper */
+    mf_ring_reset(&rb);
+    CHECK(rb.count == 0 && rb.head == 0 && rb.ewma == 0.0f, "mf_ring_reset clears state");
+    mf_ring_reset(NULL);
+
     printf("test_math: %d checks PASSED\n", g_pass);
     return 0;
 }

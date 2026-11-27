@@ -29,7 +29,7 @@ pub fn easeFast(kind: anim.EaseKind, t_in: f32) f32 {
     const idx: usize = @intFromFloat(scaled);
     if (idx >= LUT_STEPS) return EASING_LUT[k][LUT_STEPS];
     const frac = scaled - @as(f32, @floatFromInt(idx));
-    return EASING_LUT[k][idx] + (EASING_LUT[k][idx + 1] - EASING_LUT[k][idx]) * frac;
+    return @mulAdd(f32, EASING_LUT[k][idx + 1] - EASING_LUT[k][idx], frac, EASING_LUT[k][idx]);
 }
 
 /// =========================================================================
@@ -83,7 +83,9 @@ pub fn stepSpringBatch(xs: []f32, vs: []f32, targets: []const f32, omega: f32, d
     const wdt = omega * dt;
 
     if (wdt > 40.0 or omega <= 0.001) {
-        @memcpy(xs[0..n], targets[0..n]);
+        if (xs.ptr != targets.ptr) {
+            @memcpy(xs[0..n], targets[0..n]);
+        }
         @memset(vs[0..n], 0.0);
         return;
     }
@@ -100,12 +102,23 @@ pub fn stepSpringBatch(xs: []f32, vs: []f32, targets: []const f32, omega: f32, d
         const vel: Vec4 = vs[i..][0..4].*;
         const tgt: Vec4 = targets[i..][0..4].*;
         const dx = pos - tgt;
-        const c2 = vel + wv * dx;
-        xs[i..][0..4].* = tgt + ev * (dx + c2 * dtv);
-        vs[i..][0..4].* = ev * (vel - wv * c2 * dtv);
+        const c2 = @mulAdd(Vec4, wv, dx, vel);
+        const c2dt = c2 * dtv;
+        xs[i..][0..4].* = @mulAdd(Vec4, ev, dx + c2dt, tgt);
+        vs[i..][0..4].* = ev * @mulAdd(Vec4, -wv, c2dt, vel);
     }
     while (i < n) : (i += 1) {
-        anim.springCriticalStep(&xs[i], &vs[i], targets[i], omega, dt);
+        const tgt = targets[i];
+        const pos = xs[i];
+        const vel = vs[i];
+        if (!std.math.isFinite(tgt)) continue;
+        const s_pos = if (std.math.isFinite(pos)) pos else tgt;
+        const s_vel = if (std.math.isFinite(vel)) vel else 0.0;
+        const dx = s_pos - tgt;
+        const c2 = @mulAdd(f32, omega, dx, s_vel);
+        const c2dt = c2 * dt;
+        xs[i] = @mulAdd(f32, e_s, dx + c2dt, tgt);
+        vs[i] = e_s * @mulAdd(f32, -omega, c2dt, s_vel);
     }
 }
 
@@ -168,4 +181,11 @@ test "Regression: easeFast and stepSpringBatch reject NaN/Inf cleanly" {
     for (xs, vs) |x, v| {
         try std.testing.expect(std.math.isFinite(x) and std.math.isFinite(v));
     }
+
+    // Snap path (omega*dt > 40) with in-place aliased xs == targets must not UB or zero xs
+    var aliased = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0 };
+    var av = [_]f32{ 9.0, 9.0, 9.0, 9.0, 9.0 };
+    stepSpringBatch(&aliased, &av, &aliased, 1000.0, 0.1);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0 }, &aliased);
+    try std.testing.expectEqualSlices(f32, &[_]f32{ 0.0, 0.0, 0.0, 0.0, 0.0 }, &av);
 }

@@ -84,6 +84,12 @@ inline fn wrapHueDegF64(h_in: f64) f64 {
     return h;
 }
 
+/// Converts a wrapped f64 hue in `[0, 360)` to f32, preventing 359.9999999 from rounding up to 360.0f.
+inline fn f64HueToF32(h_in: f64) f32 {
+    const out: f32 = @floatCast(h_in);
+    return if (!math.isFinite(out) or out < 0.0 or out >= 360.0 or out == 0.0) 0.0 else out;
+}
+
 inline fn srgbChanToLinearF64(c: f32) f64 {
     const x = sanitizeUnitF64(@as(f64, c));
     return if (x <= 0.04045) x / 12.92 else math.pow(f64, (x + 0.055) / 1.055, 2.4);
@@ -91,7 +97,9 @@ inline fn srgbChanToLinearF64(c: f32) f64 {
 
 inline fn linearChanToSrgbF32(c: f64) f32 {
     const x = sanitizeUnitF64(c);
-    const s = if (x <= 0.0031308) x * 12.92 else 1.055 * math.pow(f64, x, 1.0 / 2.4) - 0.055;
+    if (x <= 0.0031308) return @floatCast(x * 12.92);
+    if (x >= 1.0 - 1e-12) return 1.0;
+    const s = 1.055 * math.pow(f64, x, 1.0 / 2.4) - 0.055;
     return sanitizeUnitF32(@floatCast(s));
 }
 
@@ -217,23 +225,27 @@ fn findCusp(a_: f64, b_: f64) Cusp {
     return .{ .l = L_cusp, .c = C_cusp, .s = S_cusp };
 }
 
-/// Finds exact maximum in-gamut chroma C_max(L, a_, b_) at constant lightness L
-/// and unit hue vector (a_, b_).
-fn findMaxChromaConstantL(L: f64, a_: f64, b_: f64) f64 {
-    if (L <= 0.0 or L >= 1.0) return 0.0;
+const MaxChromaRes = struct { c_max: f64, rgb: LinRgb };
 
-    const cusp = findCusp(a_, b_);
+/// Finds exact maximum in-gamut chroma C_max(L, a_, b_) and its linear RGB at constant
+/// lightness L using a precomputed gamut cusp (eliminates duplicate trig/cusp/matrix work).
+fn findMaxChromaAndRgbWithCusp(L: f64, a_: f64, b_: f64, cusp: Cusp) MaxChromaRes {
+    if (L <= 0.0) return .{ .c_max = 0.0, .rgb = .{ .r = 0.0, .g = 0.0, .b = 0.0 } };
+    if (L >= 1.0) return .{ .c_max = 0.0, .rgb = .{ .r = 1.0, .g = 1.0, .b = 1.0 } };
 
     // Lower gamut boundary: min(r,g,b) = 0 is scale-invariant (exact straight ray!)
     if (L <= cusp.l) {
-        const c_exact = L * cusp.s;
-        return @max(0.0, c_exact);
+        const c_exact = @max(0.0, L * cusp.s);
+        return .{ .c_max = c_exact, .rgb = oklabToLinearRaw(L, c_exact * a_, c_exact * b_) };
     }
 
     // Upper gamut boundary: max(r,g,b) = 1.0 (curved cubic surface)
     // Start from the linear chord connecting (L_cusp, C_cusp) to (1.0, 0.0)
     const denom_l = 1.0 - cusp.l;
-    if (denom_l <= 1e-12) return 0.0;
+    if (denom_l <= 1e-12) {
+        const y = L * L * L;
+        return .{ .c_max = 0.0, .rgb = .{ .r = y, .g = y, .b = y } };
+    }
     var t = cusp.c * (1.0 - L) / denom_l;
 
     const k_l = 0.3963377774 * a_ + 0.2158037573 * b_;
@@ -302,10 +314,32 @@ fn findMaxChromaConstantL(L: f64, a_: f64, b_: f64) f64 {
                 hi = mid;
             }
         }
-        return lo;
+        return .{ .c_max = lo, .rgb = oklabToLinearRaw(L, lo * a_, lo * b_) };
     }
 
-    return @max(0.0, t);
+    const c_out = @max(0.0, t);
+    return .{ .c_max = c_out, .rgb = check };
+}
+
+/// Finds exact maximum in-gamut chroma C_max(L, a_, b_) at constant lightness L
+/// and unit hue vector (a_, b_).
+inline fn findMaxChromaConstantL(L: f64, a_: f64, b_: f64) f64 {
+    if (L <= 0.0 or L >= 1.0) return 0.0;
+    return findMaxChromaAndRgbWithCusp(L, a_, b_, findCusp(a_, b_)).c_max;
+}
+
+inline fn clipToLinearRawWithHue(L: f64, C: f64, a_: f64, b_: f64, cusp: Cusp) LinRgb {
+    if (L <= 0.0) return .{ .r = 0.0, .g = 0.0, .b = 0.0 };
+    if (L >= 1.0) return .{ .r = 1.0, .g = 1.0, .b = 1.0 };
+    if (C <= 0.0) {
+        const y = L * L * L;
+        return .{ .r = y, .g = y, .b = y };
+    }
+    const raw = oklabToLinearRaw(L, C * a_, C * b_);
+    if (inSrgbGamut(raw)) return raw;
+    const res = findMaxChromaAndRgbWithCusp(L, a_, b_, cusp);
+    if (C >= res.c_max) return res.rgb;
+    return oklabToLinearRaw(L, C * a_, C * b_);
 }
 
 // =========================================================================
@@ -369,9 +403,11 @@ inline fn clipToLinearRaw(oklch_in: Oklch) struct { rgb: LinRgb, a: f32 } {
         return .{ .rgb = raw, .a = A };
     }
 
-    const c_max = findMaxChromaConstantL(L, a_, b_);
-    const c_clamped = @min(C, c_max);
-    return .{ .rgb = oklabToLinearRaw(L, c_clamped * a_, c_clamped * b_), .a = A };
+    const res = findMaxChromaAndRgbWithCusp(L, a_, b_, findCusp(a_, b_));
+    if (C >= res.c_max) {
+        return .{ .rgb = res.rgb, .a = A };
+    }
+    return .{ .rgb = oklabToLinearRaw(L, C * a_, C * b_), .a = A };
 }
 
 /// Converts OKLCH to gamut-clipped linear-light sRGB RGBA in `[0.0, 1.0]`.
@@ -425,7 +461,7 @@ pub fn srgbToOklch(c: Color4) Oklch {
     return .{
         .l = @floatCast(L),
         .c = @floatCast(C),
-        .h = @floatCast(H),
+        .h = f64HueToF32(H),
         .a = alpha,
     };
 }
@@ -493,7 +529,7 @@ pub fn oklchLerp(a: Oklch, b: Oklch, t_in: f32, mode: HueInterp) Oklch {
     return .{
         .l = @floatCast(l_out),
         .c = if (c_out < ACHROMATIC_EPS) 0.0 else @floatCast(c_out),
-        .h = if (c_out < ACHROMATIC_EPS) 0.0 else @floatCast(h_out),
+        .h = if (c_out < ACHROMATIC_EPS) 0.0 else f64HueToF32(h_out),
         .a = @floatCast(alpha_out),
     };
 }
@@ -587,34 +623,60 @@ pub fn contrastApca(text: Color4, bg: Color4) f32 {
     }
 }
 
-fn searchLighter(fg: Oklch, bg: Color4, target: f32) Oklch {
+inline fn contrastFromLinearY(y1: f64, y2: f64) f64 {
+    const hi = @max(y1, y2);
+    const lo = @min(y1, y2);
+    return (hi + 0.05) / (lo + 0.05);
+}
+
+inline fn linearRgbLuminance(rgb: LinRgb) f64 {
+    return 0.2126 * sanitizeUnitF64(rgb.r) +
+        0.7152 * sanitizeUnitF64(rgb.g) +
+        0.0722 * sanitizeUnitF64(rgb.b);
+}
+
+fn searchLighter(fg: Oklch, y_bg: f64, target: f64, a_: f64, b_: f64, cusp: Cusp) Oklch {
+    const C: f64 = @as(f64, fg.c);
     var lo: f64 = @as(f64, fg.l);
     var hi: f64 = 1.0;
     for (0..26) |_| {
         const mid = 0.5 * (lo + hi);
-        const cand = gamutClip(.{ .l = @floatCast(mid), .c = fg.c, .h = fg.h, .a = fg.a });
-        if (contrastWcag(oklchToSrgb(cand), bg) >= target) {
+        const rgb = clipToLinearRawWithHue(mid, C, a_, b_, cusp);
+        if (contrastFromLinearY(linearRgbLuminance(rgb), y_bg) >= target) {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    return gamutClip(.{ .l = @floatCast(hi), .c = fg.c, .h = fg.h, .a = fg.a });
+    const res = findMaxChromaAndRgbWithCusp(hi, a_, b_, cusp);
+    return .{
+        .l = @floatCast(hi),
+        .c = @floatCast(@min(C, res.c_max)),
+        .h = fg.h,
+        .a = fg.a,
+    };
 }
 
-fn searchDarker(fg: Oklch, bg: Color4, target: f32) Oklch {
+fn searchDarker(fg: Oklch, y_bg: f64, target: f64, a_: f64, b_: f64, cusp: Cusp) Oklch {
+    const C: f64 = @as(f64, fg.c);
     var lo: f64 = 0.0;
     var hi: f64 = @as(f64, fg.l);
     for (0..26) |_| {
         const mid = 0.5 * (lo + hi);
-        const cand = gamutClip(.{ .l = @floatCast(mid), .c = fg.c, .h = fg.h, .a = fg.a });
-        if (contrastWcag(oklchToSrgb(cand), bg) >= target) {
+        const rgb = clipToLinearRawWithHue(mid, C, a_, b_, cusp);
+        if (contrastFromLinearY(linearRgbLuminance(rgb), y_bg) >= target) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    return gamutClip(.{ .l = @floatCast(lo), .c = fg.c, .h = fg.h, .a = fg.a });
+    const res = findMaxChromaAndRgbWithCusp(lo, a_, b_, cusp);
+    return .{
+        .l = @floatCast(lo),
+        .c = @floatCast(@min(C, res.c_max)),
+        .h = fg.h,
+        .a = fg.a,
+    };
 }
 
 /// Binary-searches lightness `L` along the OKLCH axis to guarantee WCAG contrast
@@ -622,27 +684,33 @@ fn searchDarker(fg: Oklch, bg: Color4, target: f32) Oklch {
 pub fn ensureContrast(fg_in: Oklch, bg: Color4, min_wcag_ratio: f32) Oklch {
     const fg = gamutClip(fg_in);
     if (!math.isFinite(min_wcag_ratio) or min_wcag_ratio <= 1.0) return fg;
-    const target: f32 = @min(21.0, min_wcag_ratio);
-
-    if (contrastWcag(oklchToSrgb(fg), bg) >= target) return fg;
+    const target_f64: f64 = @min(21.0, @as(f64, min_wcag_ratio));
 
     const y_bg = relativeLuminance(bg);
-    const max_light: f32 = @floatCast((1.0 + 0.05) / (y_bg + 0.05));
-    const max_dark: f32 = @floatCast((y_bg + 0.05) / 0.05);
+    const h_rad = @as(f64, fg.h) * DEG_TO_RAD;
+    const a_ = @cos(h_rad);
+    const b_ = @sin(h_rad);
+    const cusp = findCusp(a_, b_);
 
-    const can_light = max_light >= target;
-    const can_dark = max_dark >= target;
+    const init_rgb = clipToLinearRawWithHue(@as(f64, fg.l), @as(f64, fg.c), a_, b_, cusp);
+    if (contrastFromLinearY(linearRgbLuminance(init_rgb), y_bg) >= target_f64) return fg;
+
+    const max_light = (1.0 + 0.05) / (y_bg + 0.05);
+    const max_dark = (y_bg + 0.05) / 0.05;
+
+    const can_light = max_light >= target_f64;
+    const can_dark = max_dark >= target_f64;
 
     if (can_light and can_dark) {
-        const sol_light = searchLighter(fg, bg, target);
-        const sol_dark = searchDarker(fg, bg, target);
+        const sol_light = searchLighter(fg, y_bg, target_f64, a_, b_, cusp);
+        const sol_dark = searchDarker(fg, y_bg, target_f64, a_, b_, cusp);
         const d_light = @abs(sol_light.l - fg.l);
         const d_dark = @abs(sol_dark.l - fg.l);
         return if (d_light <= d_dark) sol_light else sol_dark;
     } else if (can_light) {
-        return searchLighter(fg, bg, target);
+        return searchLighter(fg, y_bg, target_f64, a_, b_, cusp);
     } else if (can_dark) {
-        return searchDarker(fg, bg, target);
+        return searchDarker(fg, y_bg, target_f64, a_, b_, cusp);
     } else {
         // Target exceeds physical gamut limit against mid-gray bg: return max-contrast endpoint
         return if (max_light >= max_dark)
@@ -688,14 +756,20 @@ const RAMP_C_SCALE = [11]f32{
 /// gamut-clipped vivid midtones and strictly monotonic perceptual lightness.
 pub fn tonalRamp(hue_deg: f32, chroma_in: f32, out_11: *[11]Color4) void {
     const h = wrapHueDeg(hue_deg);
-    const c: f32 = if (!math.isFinite(chroma_in)) 0.15 else @min(0.45, @max(0.0, chroma_in));
+    const c: f64 = if (!math.isFinite(chroma_in)) 0.15 else @min(0.45, @max(0.0, @as(f64, chroma_in)));
+    const h_rad = @as(f64, h) * DEG_TO_RAD;
+    const a_ = @cos(h_rad);
+    const b_ = @sin(h_rad);
+    const cusp = findCusp(a_, b_);
+
     for (0..11) |i| {
-        out_11[i] = oklchToSrgb(.{
-            .l = RAMP_L[i],
-            .c = c * RAMP_C_SCALE[i],
-            .h = h,
+        const rgb = clipToLinearRawWithHue(@as(f64, RAMP_L[i]), c * @as(f64, RAMP_C_SCALE[i]), a_, b_, cusp);
+        out_11[i] = .{
+            .r = linearChanToSrgbF32(rgb.r),
+            .g = linearChanToSrgbF32(rgb.g),
+            .b = linearChanToSrgbF32(rgb.b),
             .a = 1.0,
-        });
+        };
     }
 }
 
@@ -1123,4 +1197,23 @@ test "11-step tonalRamp monotonic lightness and paletteFromSeed WCAG AA/AAA guar
             try std.testing.expect(contrastWcag(pal.danger, pal.surface) >= 4.5 - 1e-3);
         }
     }
+}
+
+test "Regression: OKLCH hue boundary < 360.0f and impossible mid-gray contrast fallback" {
+    // f64 hue 359.9999999 must wrap to 0.0f, never 360.0f
+    try std.testing.expectEqual(@as(f32, 0.0), f64HueToF32(359.9999999));
+    try std.testing.expectEqual(@as(f32, 0.0), wrapHueDeg(-1e-8));
+    const near_zero = oklchLerp(
+        .{ .l = 0.6, .c = 0.15, .h = 359.9999, .a = 1.0 },
+        .{ .l = 0.6, .c = 0.15, .h = 0.0, .a = 1.0 },
+        0.5,
+        .shortest,
+    );
+    try std.testing.expect(near_zero.h >= 0.0 and near_zero.h < 360.0);
+
+    // Impossible 21:1 target against mid-gray falls back to white or black cleanly
+    const mid_gray = Color4{ .r = 0.5, .g = 0.5, .b = 0.5, .a = 1.0 };
+    const max_c = ensureContrast(.{ .l = 0.5, .c = 0.15, .h = 200.0, .a = 1.0 }, mid_gray, 21.0);
+    try std.testing.expect(max_c.l == 0.0 or max_c.l == 1.0);
+    try std.testing.expectEqual(@as(f32, 0.0), max_c.c);
 }

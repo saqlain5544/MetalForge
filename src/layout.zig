@@ -34,71 +34,113 @@ inline fn safeFinite(v: f32, fallback: f32) f32 {
 }
 
 pub fn inset(r: Rect, dx: f32, dy: f32) Rect {
+    const rx = safeFinite(r.x, 0.0);
+    const ry = safeFinite(r.y, 0.0);
+    const rw = @max(0.0, safeFinite(r.w, 0.0));
+    const rh = @max(0.0, safeFinite(r.h, 0.0));
+    const sdx = safeFinite(dx, 0.0);
+    const sdy = safeFinite(dy, 0.0);
     return .{
-        .x = r.x + dx,
-        .y = r.y + dy,
-        .w = @max(0.0, r.w - dx * 2.0),
-        .h = @max(0.0, r.h - dy * 2.0),
+        .x = rx + sdx,
+        .y = ry + sdy,
+        .w = @max(0.0, rw - sdx * 2.0),
+        .h = @max(0.0, rh - sdy * 2.0),
     };
 }
 
 pub fn pad(r: Rect, p: EdgeInsets) Rect {
+    const rx = safeFinite(r.x, 0.0);
+    const ry = safeFinite(r.y, 0.0);
+    const rw = @max(0.0, safeFinite(r.w, 0.0));
+    const rh = @max(0.0, safeFinite(r.h, 0.0));
+    const pt = safeFinite(p.top, 0.0);
+    const pr = safeFinite(p.right, 0.0);
+    const pb = safeFinite(p.bottom, 0.0);
+    const pl = safeFinite(p.left, 0.0);
     return .{
-        .x = r.x + p.left,
-        .y = r.y + p.top,
-        .w = @max(0.0, r.w - p.left - p.right),
-        .h = @max(0.0, r.h - p.top - p.bottom),
+        .x = rx + pl,
+        .y = ry + pt,
+        .w = @max(0.0, rw - pl - pr),
+        .h = @max(0.0, rh - pt - pb),
     };
 }
 
 pub fn splitTop(rem: *Rect, height: f32, gap: f32) Rect {
-    const rem_h = @max(0.0, rem.h);
+    const rx = safeFinite(rem.x, 0.0);
+    const ry = safeFinite(rem.y, 0.0);
+    const rem_w = @max(0.0, safeFinite(rem.w, 0.0));
+    const rem_h = @max(0.0, safeFinite(rem.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const h = @min(rem_h, if (math.isFinite(height)) @max(0.0, height) else 0.0);
-    const top = Rect{ .x = rem.x, .y = rem.y, .w = @max(0.0, rem.w), .h = h };
+    const top = Rect{ .x = rx, .y = ry, .w = rem_w, .h = h };
     const adv = @min(rem_h, h + safe_gap);
-    rem.y += adv;
+    rem.x = rx;
+    rem.y = ry + adv;
+    rem.w = rem_w;
     rem.h = rem_h - adv;
     return top;
 }
 
 pub fn splitBottom(rem: *Rect, height: f32, gap: f32) Rect {
-    const rem_h = @max(0.0, rem.h);
+    const rx = safeFinite(rem.x, 0.0);
+    const ry = safeFinite(rem.y, 0.0);
+    const rem_w = @max(0.0, safeFinite(rem.w, 0.0));
+    const rem_h = @max(0.0, safeFinite(rem.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const h = @min(rem_h, if (math.isFinite(height)) @max(0.0, height) else 0.0);
-    const bot = Rect{ .x = rem.x, .y = rem.y + rem_h - h, .w = @max(0.0, rem.w), .h = h };
+    const bot = Rect{ .x = rx, .y = ry + rem_h - h, .w = rem_w, .h = h };
     const adv = @min(rem_h, h + safe_gap);
+    rem.x = rx;
+    rem.y = ry;
+    rem.w = rem_w;
     rem.h = rem_h - adv;
     return bot;
 }
 
 pub fn splitLeft(rem: *Rect, width: f32, gap: f32) Rect {
-    const rem_w = @max(0.0, rem.w);
+    const rx = safeFinite(rem.x, 0.0);
+    const ry = safeFinite(rem.y, 0.0);
+    const rem_w = @max(0.0, safeFinite(rem.w, 0.0));
+    const rem_h = @max(0.0, safeFinite(rem.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const w = @min(rem_w, if (math.isFinite(width)) @max(0.0, width) else 0.0);
-    const left = Rect{ .x = rem.x, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
+    const left = Rect{ .x = rx, .y = ry, .w = w, .h = rem_h };
     const adv = @min(rem_w, w + safe_gap);
-    rem.x += adv;
+    rem.x = rx + adv;
+    rem.y = ry;
     rem.w = rem_w - adv;
+    rem.h = rem_h;
     return left;
 }
 
 pub fn splitRight(rem: *Rect, width: f32, gap: f32) Rect {
-    const rem_w = @max(0.0, rem.w);
+    const rx = safeFinite(rem.x, 0.0);
+    const ry = safeFinite(rem.y, 0.0);
+    const rem_w = @max(0.0, safeFinite(rem.w, 0.0));
+    const rem_h = @max(0.0, safeFinite(rem.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const w = @min(rem_w, if (math.isFinite(width)) @max(0.0, width) else 0.0);
-    const right = Rect{ .x = rem.x + rem_w - w, .y = rem.y, .w = w, .h = @max(0.0, rem.h) };
+    const right = Rect{ .x = rx + rem_w - w, .y = ry, .w = w, .h = rem_h };
     const adv = @min(rem_w, w + safe_gap);
+    rem.x = rx;
+    rem.y = ry;
     rem.w = rem_w - adv;
+    rem.h = rem_h;
     return right;
 }
 
 pub fn center(outer: Rect, w: f32, h: f32) Rect {
+    const ox = safeFinite(outer.x, 0.0);
+    const oy = safeFinite(outer.y, 0.0);
+    const ow = safeFinite(outer.w, 0.0);
+    const oh = safeFinite(outer.h, 0.0);
+    const sw = safeFinite(w, 0.0);
+    const sh = safeFinite(h, 0.0);
     return .{
-        .x = outer.x + (outer.w - w) * 0.5,
-        .y = outer.y + (outer.h - h) * 0.5,
-        .w = w,
-        .h = h,
+        .x = ox + (ow - sw) * 0.5,
+        .y = oy + (oh - sh) * 0.5,
+        .w = sw,
+        .h = sh,
     };
 }
 
@@ -273,20 +315,24 @@ pub fn splitPane(outer: Rect, ratio: f32, min_a: f32, min_b: f32, divider_thickn
 pub fn hstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
+    const bx = safeFinite(bounds.x, 0.0);
+    const by = safeFinite(bounds.y, 0.0);
+    const bw = @max(0.0, safeFinite(bounds.w, 0.0));
+    const bh = @max(0.0, safeFinite(bounds.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
-    const avail = @max(0.0, bounds.w - total_gap);
-    var sum_w: f32 = 0.0;
+    const avail: f64 = @max(0.0, @as(f64, bw) - @as(f64, total_gap));
+    var sum_w: f64 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w: f64 = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) @floatCast(ws[i]) else 1.0) else 1.0;
         sum_w += w;
     }
     if (!math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
-    var cur_x = bounds.x;
+    var cur_x = bx;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
-        const cw = avail * (w / sum_w);
-        out[i] = .{ .x = cur_x, .y = bounds.y, .w = cw, .h = bounds.h };
+        const w: f64 = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) @floatCast(ws[i]) else 1.0) else 1.0;
+        const cw: f32 = @floatCast(avail * (w / sum_w));
+        out[i] = .{ .x = cur_x, .y = by, .w = cw, .h = bh };
         cur_x += cw + safe_gap;
     }
 }
@@ -294,34 +340,44 @@ pub fn hstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: 
 pub fn vstack(bounds: Rect, weights: ?[]const f32, count: usize, gap: f32, out: []Rect) void {
     const n = @min(count, out.len);
     if (n == 0) return;
+    const bx = safeFinite(bounds.x, 0.0);
+    const by = safeFinite(bounds.y, 0.0);
+    const bw = @max(0.0, safeFinite(bounds.w, 0.0));
+    const bh = @max(0.0, safeFinite(bounds.h, 0.0));
     const safe_gap = if (math.isFinite(gap)) @max(0.0, gap) else 0.0;
     const total_gap = safe_gap * @as(f32, @floatFromInt(if (n > 1) n - 1 else 0));
-    const avail = @max(0.0, bounds.h - total_gap);
-    var sum_w: f32 = 0.0;
+    const avail: f64 = @max(0.0, @as(f64, bh) - @as(f64, total_gap));
+    var sum_w: f64 = 0.0;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
+        const w: f64 = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) @floatCast(ws[i]) else 1.0) else 1.0;
         sum_w += w;
     }
     if (!math.isFinite(sum_w) or sum_w <= 0.0) sum_w = @floatFromInt(n);
-    var cur_y = bounds.y;
+    var cur_y = by;
     for (0..n) |i| {
-        const w = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) ws[i] else 1.0) else 1.0;
-        const ch = avail * (w / sum_w);
-        out[i] = .{ .x = bounds.x, .y = cur_y, .w = bounds.w, .h = ch };
+        const w: f64 = if (weights) |ws| (if (i < ws.len and math.isFinite(ws[i]) and ws[i] > 0.0) @floatCast(ws[i]) else 1.0) else 1.0;
+        const ch: f32 = @floatCast(avail * (w / sum_w));
+        out[i] = .{ .x = bx, .y = cur_y, .w = bw, .h = ch };
         cur_y += ch + safe_gap;
     }
 }
 
 pub fn gridCell(bounds: Rect, cols_in: usize, index: usize, row_height: f32, gap_x: f32, gap_y: f32) Rect {
+    const bx = safeFinite(bounds.x, 0.0);
+    const by = safeFinite(bounds.y, 0.0);
+    const bw = @max(0.0, safeFinite(bounds.w, 0.0));
+    const rh = @max(0.0, safeFinite(row_height, 0.0));
+    const gx = @max(0.0, safeFinite(gap_x, 0.0));
+    const gy = @max(0.0, safeFinite(gap_y, 0.0));
     const cols = @max(1, cols_in);
     const col = index % cols;
     const row = index / cols;
-    const cell_w = @max(0.0, (bounds.w - gap_x * @as(f32, @floatFromInt(cols - 1))) / @as(f32, @floatFromInt(cols)));
+    const cell_w = @max(0.0, (bw - gx * @as(f32, @floatFromInt(cols - 1))) / @as(f32, @floatFromInt(cols)));
     return .{
-        .x = bounds.x + @as(f32, @floatFromInt(col)) * (cell_w + gap_x),
-        .y = bounds.y + @as(f32, @floatFromInt(row)) * (row_height + gap_y),
+        .x = bx + @as(f32, @floatFromInt(col)) * (cell_w + gx),
+        .y = by + @as(f32, @floatFromInt(row)) * (rh + gy),
         .w = cell_w,
-        .h = row_height,
+        .h = rh,
     };
 }
 
@@ -565,4 +621,34 @@ test "Regression: split negative gap and hstack/vstack Inf weights" {
     hstack(.{ .x = 0, .y = 0, .w = 200, .h = 50 }, &w_inf, 2, 0, &cols);
     try std.testing.expect(math.isFinite(cols[0].w) and math.isFinite(cols[1].w));
     try std.testing.expectApproxEqAbs(@as(f32, 100), cols[0].w, 1e-3);
+}
+
+test "Regression: NaN/Inf sanitization in inset/pad/center/split/grid and f64 hstack weights" {
+    const nan = math.nan(f32);
+    const inf = math.inf(f32);
+
+    const r_in = inset(.{ .x = nan, .y = inf, .w = 100, .h = 50 }, nan, 5);
+    try std.testing.expect(math.isFinite(r_in.x) and math.isFinite(r_in.y) and math.isFinite(r_in.w) and math.isFinite(r_in.h));
+
+    const r_pad = pad(.{ .x = 0, .y = 0, .w = 100, .h = 100 }, .{ .top = nan, .right = 10, .bottom = inf, .left = 10 });
+    try std.testing.expect(math.isFinite(r_pad.x) and math.isFinite(r_pad.w) and math.isFinite(r_pad.h));
+
+    const r_ctr = center(.{ .x = nan, .y = 0, .w = 200, .h = 100 }, nan, 40);
+    try std.testing.expect(math.isFinite(r_ctr.x) and math.isFinite(r_ctr.y) and math.isFinite(r_ctr.w));
+
+    const r_gc = gridCell(.{ .x = 0, .y = 0, .w = 300, .h = 200 }, 3, 2, nan, inf, -5);
+    try std.testing.expect(math.isFinite(r_gc.x) and math.isFinite(r_gc.y) and math.isFinite(r_gc.w) and math.isFinite(r_gc.h));
+
+    // Huge finite weights [3e38, 3e38] would overflow f32 sum to Inf; f64 sum splits exact 50/50
+    var cols: [2]Rect = undefined;
+    const huge_w = [_]f32{ 3.0e38, 3.0e38 };
+    hstack(.{ .x = 0, .y = 0, .w = 200, .h = 50 }, &huge_w, 2, 0, &cols);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), cols[0].w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 100.0), cols[1].w, 1e-3);
+
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_a11y_layout.c)
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(Rect));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(EdgeInsets));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(VirtualRange));
+    try std.testing.expectEqual(@as(usize, 52), @sizeOf(SplitPaneResult));
 }

@@ -93,9 +93,9 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
                 const lower = v | bit5;
                 const is_alpha = (lower >= ch_a) & (lower <= ch_z);
                 const alpha_count: u32 = @reduce(.Add, @select(u8, is_alpha, ones, zeros));
-                ltr_strong += alpha_count;
-                info.codepoint_count += 16;
-                info.cluster_count += if (prev_zwj and info.cluster_count > 0) 15 else 16;
+                ltr_strong +|= alpha_count;
+                info.codepoint_count +|= 16;
+                info.cluster_count +|= if (prev_zwj and info.cluster_count > 0) 15 else 16;
                 prev_zwj = false;
                 i += 16;
                 continue;
@@ -106,10 +106,10 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
         const b0 = bytes[i];
         if (b0 < 0x80) {
             i += 1;
-            info.codepoint_count += 1;
+            info.codepoint_count +|= 1;
             const lo = b0 | 0x20;
-            if (lo >= 'a' and lo <= 'z') ltr_strong += 1;
-            if (!prev_zwj or info.cluster_count == 0) info.cluster_count += 1;
+            if (lo >= 'a' and lo <= 'z') ltr_strong +|= 1;
+            if (!prev_zwj or info.cluster_count == 0) info.cluster_count +|= 1;
             prev_zwj = false;
             continue;
         }
@@ -117,21 +117,22 @@ pub fn analyze(bytes: []const u8) ScriptInfo {
         const d = decodeOne(bytes[i..]);
         if (d.len == 0) break;
         i += d.len;
-        info.codepoint_count += 1;
+        info.codepoint_count +|= 1;
 
+        const combining = isCombining(d.cp);
         if (isArabic(d.cp)) info.has_arabic = true;
         if (isRtl(d.cp)) {
             info.has_rtl = true;
-            if (!isArabicMark(d.cp)) rtl_strong += 1;
+            if (!combining) rtl_strong +|= 1;
         } else if (isLtrStrong(d.cp)) {
-            ltr_strong += 1;
+            ltr_strong +|= 1;
         }
-        if (isCombining(d.cp)) info.has_combining_marks = true;
+        if (combining) info.has_combining_marks = true;
         if (isEmoji(d.cp)) info.has_emoji = true;
 
-        const is_ext = isCombining(d.cp) or prev_zwj;
+        const is_ext = combining or prev_zwj;
         if (!is_ext or info.cluster_count == 0) {
-            info.cluster_count += 1;
+            info.cluster_count +|= 1;
         }
         prev_zwj = (d.cp == 0x200D);
     }
@@ -150,6 +151,15 @@ pub fn prevCluster(bytes: []const u8, byte_index: usize) usize {
     var prev_zwj = false;
 
     while (i < limit) {
+        if (bytes[i] < 0x80) {
+            if (!prev_zwj) {
+                last_start = cur_start;
+                cur_start = i;
+            }
+            prev_zwj = false;
+            i += 1;
+            continue;
+        }
         const d = decodeOne(bytes[i..]);
         if (d.len == 0) break;
         const is_ext = (i > 0) and (isCombining(d.cp) or prev_zwj);
@@ -374,16 +384,17 @@ fn analyzeScalarRef(bytes: []const u8) ScriptInfo {
         if (d.len == 0) break;
         i += d.len;
         info.codepoint_count += 1;
+        const combining = isCombining(d.cp);
         if (isArabic(d.cp)) info.has_arabic = true;
         if (isRtl(d.cp)) {
             info.has_rtl = true;
-            if (!isArabicMark(d.cp)) rtl_strong += 1;
+            if (!combining) rtl_strong +|= 1;
         } else if (isLtrStrong(d.cp)) {
-            ltr_strong += 1;
+            ltr_strong +|= 1;
         }
-        if (isCombining(d.cp)) info.has_combining_marks = true;
+        if (combining) info.has_combining_marks = true;
         if (isEmoji(d.cp)) info.has_emoji = true;
-        const is_ext = isCombining(d.cp) or prev_zwj;
+        const is_ext = combining or prev_zwj;
         if (!is_ext or info.cluster_count == 0) info.cluster_count += 1;
         prev_zwj = (d.cp == 0x200D);
     }
@@ -420,4 +431,31 @@ test "NEON 16-byte UTF-8 analyze matches scalar reference across ASCII, Arabic, 
         try std.testing.expectEqual(analyzeScalarRef(all_ascii[off..]), analyze(all_ascii[off..]));
     }
     try std.testing.expect(!isAsciiFast("hello 🚀 world"));
+}
+
+test "Regression: Hebrew Niqqud combining marks excluded from strong RTL count & prevCluster ASCII fast path" {
+    // 1 Hebrew letter (Alef U+05D0) + 4 Hebrew Niqqud combining marks (U+05B0..U+05B3) + 2 Latin letters "AB"
+    // Strong RTL = 1, Strong LTR = 2 -> rtl_dominant MUST be false!
+    const s = "\xD7\x90\xD6\xB0\xD6\xB1\xD6\xB2\xD6\xB3AB";
+    const info = analyze(s);
+    try std.testing.expect(info.has_rtl);
+    try std.testing.expect(info.has_combining_marks);
+    try std.testing.expect(!info.rtl_dominant);
+    try std.testing.expectEqual(@as(u32, 3), info.cluster_count);
+    try std.testing.expectEqual(analyzeScalarRef(s), info);
+
+    // prevCluster stepping backwards across ASCII + combining + ASCII
+    const mixed = "abc\xCC\x81xyz";
+    var pos: usize = mixed.len;
+    pos = prevCluster(mixed, pos);
+    try std.testing.expectEqual(@as(usize, mixed.len - 1), pos); // 'z'
+    pos = prevCluster(mixed, pos);
+    try std.testing.expectEqual(@as(usize, mixed.len - 2), pos); // 'y'
+    pos = prevCluster(mixed, pos);
+    try std.testing.expectEqual(@as(usize, mixed.len - 3), pos); // 'x'
+    pos = prevCluster(mixed, pos);
+    try std.testing.expectEqual(@as(usize, 2), pos); // "c\u0301" cluster
+
+    // C-ABI struct layout parity check (must match _Static_assert in tests/test_simd_telemetry.c)
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(ScriptInfo));
 }

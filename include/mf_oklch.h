@@ -67,6 +67,14 @@ MfColor4 mf_color_oklch_lerp(MfColor4 a, MfColor4 b, float t);
 /* Exact WCAG 2.1 contrast ratio in [1.0, 21.0]. */
 float    mf_oklch_contrast_wcag(MfColor4 fg, MfColor4 bg);
 
+static inline bool mf_oklch_meets_aa(MfColor4 fg, MfColor4 bg) {
+    return mf_oklch_contrast_wcag(fg, bg) >= 4.5f;
+}
+
+static inline bool mf_oklch_meets_aaa(MfColor4 fg, MfColor4 bg) {
+    return mf_oklch_contrast_wcag(fg, bg) >= 7.0f;
+}
+
 /* Exact APCA-W3 (0.0.98G-4g) perceptual contrast Lc in [-108, +106].
  * Positive = dark text on light bg; Negative = light text on dark bg. */
 float    mf_oklch_contrast_apca(MfColor4 text, MfColor4 bg);

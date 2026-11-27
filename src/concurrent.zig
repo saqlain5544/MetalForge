@@ -55,7 +55,9 @@ pub fn MpscQueue(comptime T: type, comptime cap_pow2: usize) type {
         const Self = @This();
 
         const Cell = struct {
-            seq: usize align(APPLE_CACHELINE) = 0,
+            // 64-byte L1D cache-line isolation halves ring memory (128 KB -> 64 KB) so the
+            // full 1024-cell ring fits inside Apple Silicon's 128 KB L1D cache.
+            seq: usize align(64) = 0,
             data: T = undefined,
         };
 
@@ -196,7 +198,8 @@ const JobItem = struct {
 const MAX_WORKERS = 8;
 const QUEUE_CAP = 512;
 
-/// Fixed-thread persistent worker JobPool with bounded circular queue and zero per-job allocations.
+/// Fixed-thread persistent worker JobPool with bounded circular queue, zero per-job
+/// allocations, and hybrid spin-then-park workers (sub-microsecond burst dispatch, 0% idle CPU).
 pub const JobPool = struct {
     lock: SpinLock = .{},
     queue: [QUEUE_CAP]JobItem = undefined,
@@ -204,8 +207,12 @@ pub const JobPool = struct {
     q_tail: usize = 0,
     q_count: usize = 0,
 
+    q_len_atomic: u32 align(APPLE_CACHELINE) = 0,
     in_flight: u32 align(APPLE_CACHELINE) = 0,
+    parked_workers: u32 align(APPLE_CACHELINE) = 0,
     shutdown: u32 align(APPLE_CACHELINE) = 0,
+    park_mutex: std.c.pthread_mutex_t = std.c.PTHREAD_MUTEX_INITIALIZER,
+    park_cond: std.c.pthread_cond_t = std.c.PTHREAD_COND_INITIALIZER,
     worker_count: u32 = 0,
     threads: [MAX_WORKERS]?std.Thread = @splat(null),
 
@@ -225,6 +232,8 @@ pub const JobPool = struct {
             };
         }
         if (pool.worker_count == 0) {
+            _ = std.c.pthread_cond_destroy(&pool.park_cond);
+            _ = std.c.pthread_mutex_destroy(&pool.park_mutex);
             std.heap.page_allocator.destroy(pool);
             return null;
         }
@@ -233,12 +242,25 @@ pub const JobPool = struct {
 
     pub fn destroy(self: *JobPool) void {
         self.lock.lock();
-        @atomicStore(u32, &self.shutdown, 1, .release);
+        @atomicStore(u32, &self.shutdown, 1, .seq_cst);
         self.lock.unlock();
+
+        // Wake all parked workers to drain remaining queued jobs and exit
+        _ = std.c.pthread_mutex_lock(&self.park_mutex);
+        _ = std.c.pthread_cond_broadcast(&self.park_cond);
+        _ = std.c.pthread_mutex_unlock(&self.park_mutex);
+
         self.waitIdle();
+
+        _ = std.c.pthread_mutex_lock(&self.park_mutex);
+        _ = std.c.pthread_cond_broadcast(&self.park_cond);
+        _ = std.c.pthread_mutex_unlock(&self.park_mutex);
+
         for (0..self.worker_count) |i| {
             if (self.threads[i]) |t| t.join();
         }
+        _ = std.c.pthread_cond_destroy(&self.park_cond);
+        _ = std.c.pthread_mutex_destroy(&self.park_mutex);
         std.heap.page_allocator.destroy(self);
     }
 
@@ -252,14 +274,29 @@ pub const JobPool = struct {
         self.queue[self.q_head] = .{ .func = func, .ctx = ctx };
         self.q_head = (self.q_head + 1) % QUEUE_CAP;
         self.q_count += 1;
+        @atomicStore(u32, &self.q_len_atomic, @intCast(self.q_count), .seq_cst);
         _ = @atomicRmw(u32, &self.in_flight, .Add, 1, .release);
         self.lock.unlock();
+
+        // Dekker fast path: zero mutex/syscall overhead unless a worker is parked
+        if (@atomicLoad(u32, &self.parked_workers, .seq_cst) > 0) {
+            _ = std.c.pthread_mutex_lock(&self.park_mutex);
+            _ = std.c.pthread_cond_signal(&self.park_cond);
+            _ = std.c.pthread_mutex_unlock(&self.park_mutex);
+        }
         return true;
     }
 
     pub fn waitIdle(self: *JobPool) void {
+        var spins: u32 = 0;
         while (@atomicLoad(u32, &self.in_flight, .acquire) > 0) {
-            std.Thread.yield() catch {};
+            spins += 1;
+            if (spins < 64) {
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch {};
+                spins = 0;
+            }
         }
     }
 
@@ -279,7 +316,7 @@ pub const JobPool = struct {
             return;
         }
 
-        const num_chunks = (count + chunk - 1) / chunk;
+        const num_chunks = ((count - 1) / chunk) + 1;
         const State = struct {
             next_idx: usize align(APPLE_CACHELINE) = 0,
             active_workers: u32 align(APPLE_CACHELINE) = 0,
@@ -292,7 +329,7 @@ pub const JobPool = struct {
                 while (true) {
                     const start = @atomicRmw(usize, &st.next_idx, .Add, st.chunk_sz, .monotonic);
                     if (start >= st.total) break;
-                    const end = @min(start + st.chunk_sz, st.total);
+                    const end = start + @min(st.chunk_sz, st.total - start);
                     st.cb(start, end, st.user_ctx);
                 }
             }
@@ -338,23 +375,51 @@ pub const JobPool = struct {
     }
 
     fn workerMain(self: *JobPool) void {
+        var idle_spins: u32 = 0;
         while (true) {
             var job: ?JobItem = null;
-            self.lock.lock();
-            if (self.q_count > 0) {
-                job = self.queue[self.q_tail];
-                self.q_tail = (self.q_tail + 1) % QUEUE_CAP;
-                self.q_count -= 1;
+            if (@atomicLoad(u32, &self.q_len_atomic, .acquire) > 0) {
+                self.lock.lock();
+                if (self.q_count > 0) {
+                    job = self.queue[self.q_tail];
+                    self.q_tail = (self.q_tail + 1) % QUEUE_CAP;
+                    self.q_count -= 1;
+                    @atomicStore(u32, &self.q_len_atomic, @intCast(self.q_count), .release);
+                }
+                self.lock.unlock();
             }
-            self.lock.unlock();
 
             if (job) |j| {
+                idle_spins = 0;
                 j.func(j.ctx);
                 _ = @atomicRmw(u32, &self.in_flight, .Sub, 1, .acq_rel);
-            } else {
-                if (@atomicLoad(u32, &self.shutdown, .acquire) != 0) return;
-                std.Thread.yield() catch {};
+                continue;
             }
+
+            if (@atomicLoad(u32, &self.shutdown, .acquire) != 0) return;
+
+            if (idle_spins < 64) {
+                idle_spins += 1;
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (idle_spins < 68) {
+                idle_spins += 1;
+                std.Thread.yield() catch {};
+                continue;
+            }
+
+            // Sleep at 0% CPU when idle; Dekker seq_cst ordering guarantees zero lost wakeups.
+            _ = std.c.pthread_mutex_lock(&self.park_mutex);
+            _ = @atomicRmw(u32, &self.parked_workers, .Add, 1, .seq_cst);
+            while (@atomicLoad(u32, &self.q_len_atomic, .seq_cst) == 0 and
+                @atomicLoad(u32, &self.shutdown, .seq_cst) == 0)
+            {
+                _ = std.c.pthread_cond_wait(&self.park_cond, &self.park_mutex);
+            }
+            _ = @atomicRmw(u32, &self.parked_workers, .Sub, 1, .seq_cst);
+            _ = std.c.pthread_mutex_unlock(&self.park_mutex);
+            idle_spins = 0;
         }
     }
 };
@@ -476,25 +541,19 @@ pub fn WorkStealingDeque(comptime T: type, comptime cap_pow2: usize) type {
     };
 }
 
-/// Zero-allocation 4-pass 8-bit LSD Radix Sort for `(u32 key, u32 payload)` pairs.
-/// - Single-pass 4x256 histogram precomputation (fits in 8 KB L1D cache).
-/// - Skip-constant-byte optimization: O(1) check skips any radix pass whose byte is constant
-///   (e.g. 16-bit Z-order draw keys run only 2 passes instead of 4!).
-/// - 100% stable; zero heap allocations; O(N) linear time.
-pub fn radixSortU32Pairs(
+fn radixSortImpl(
+    comptime CountT: type,
     keys: []u32,
     payloads_opt: ?[]u32,
     scratch_keys: []u32,
     scratch_payloads_opt: ?[]u32,
+    n: usize,
 ) void {
-    const n = @min(keys.len, scratch_keys.len);
-    if (n <= 1) return;
-
     const has_payloads = payloads_opt != null and scratch_payloads_opt != null and
         payloads_opt.?.len >= n and scratch_payloads_opt.?.len >= n;
 
     // 1. Single linear pass computes all 4 byte histograms simultaneously
-    var hist: [4][256]usize = @splat(@splat(0));
+    var hist: [4][256]CountT = @splat(@splat(0));
     for (keys[0..n]) |k| {
         hist[0][k & 0xFF] += 1;
         hist[1][(k >> 8) & 0xFF] += 1;
@@ -513,9 +572,9 @@ pub fn radixSortU32Pairs(
     inline for (0..4) |pass| {
         const shift: u5 = @intCast(pass * 8);
         const first_byte: usize = @intCast((first_key >> shift) & 0xFF);
-        if (hist[pass][first_byte] != n) {
+        if (@as(usize, hist[pass][first_byte]) != n) {
             // Convert bucket counts to exclusive prefix offsets in-place
-            var sum: usize = 0;
+            var sum: CountT = 0;
             for (&hist[pass]) |*bucket| {
                 const c = bucket.*;
                 bucket.* = sum;
@@ -526,8 +585,8 @@ pub fn radixSortU32Pairs(
                 for (0..n) |i| {
                     const k = src_k[i];
                     const b: usize = @intCast((k >> shift) & 0xFF);
-                    const pos = hist[pass][b];
-                    hist[pass][b] = pos + 1;
+                    const pos: usize = hist[pass][b];
+                    hist[pass][b] = @intCast(pos + 1);
                     dst_k[pos] = k;
                     dst_p[pos] = src_p[i];
                 }
@@ -535,8 +594,8 @@ pub fn radixSortU32Pairs(
                 for (0..n) |i| {
                     const k = src_k[i];
                     const b: usize = @intCast((k >> shift) & 0xFF);
-                    const pos = hist[pass][b];
-                    hist[pass][b] = pos + 1;
+                    const pos: usize = hist[pass][b];
+                    hist[pass][b] = @intCast(pos + 1);
                     dst_k[pos] = k;
                 }
             }
@@ -559,6 +618,27 @@ pub fn radixSortU32Pairs(
         if (has_payloads) {
             @memcpy(payloads_opt.?[0..n], scratch_payloads_opt.?[0..n]);
         }
+    }
+}
+
+/// Zero-allocation 4-pass 8-bit LSD Radix Sort for `(u32 key, u32 payload)` pairs.
+/// - Single-pass 4x256 u32 histogram (4 KB stack / L1D cache, half the size of usize).
+/// - Skip-constant-byte optimization: O(1) check skips any radix pass whose byte is constant.
+/// - 100% stable; zero heap allocations; O(N) linear time.
+pub fn radixSortU32Pairs(
+    keys: []u32,
+    payloads_opt: ?[]u32,
+    scratch_keys: []u32,
+    scratch_payloads_opt: ?[]u32,
+) void {
+    const n = @min(keys.len, scratch_keys.len);
+    if (n <= 1 or keys.ptr == scratch_keys.ptr) return;
+    if (payloads_opt != null and scratch_payloads_opt != null and payloads_opt.?.ptr == scratch_payloads_opt.?.ptr) return;
+
+    if (n <= std.math.maxInt(u32)) {
+        radixSortImpl(u32, keys, payloads_opt, scratch_keys, scratch_payloads_opt, n);
+    } else {
+        radixSortImpl(usize, keys, payloads_opt, scratch_keys, scratch_payloads_opt, n);
     }
 }
 
@@ -1150,4 +1230,34 @@ test "Zero-alloc NEON scanExclusiveF32 and scanExclusiveU32 out-of-place & in-pl
     for (0..19) |i| {
         try std.testing.expectApproxEqAbs(ref_f[i], inplace_f[i], 1e-4);
     }
+}
+
+test "Regression: MpscQueue 64B cell compactness, JobPool park/wake after idle sleep & radixSort alias safety" {
+    // MpscQueue(MpscMsg, 1024) fits in 65,792 B (~64.25 KB, halved from 131,328 B)
+    try std.testing.expectEqual(@as(usize, 65792), @sizeOf(MpscQueueImpl));
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_memory_concurrent.c)
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Event));
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(MpscMsg));
+
+    // JobPool workers park on condvar when idle (>2ms) and wake losslessly for new work
+    const pool = JobPool.create(4).?;
+    defer pool.destroy();
+    const ts = std.c.timespec{ .sec = 0, .nsec = 3_000_000 };
+    _ = std.c.nanosleep(&ts, null); // 3ms idle so workers pass spin threshold and park
+    var done_cnt: u32 align(64) = 0;
+    const incFn = struct {
+        fn run(ctx: ?*anyopaque) callconv(.c) void {
+            const p: *u32 = @ptrCast(@alignCast(ctx.?));
+            _ = @atomicRmw(u32, p, .Add, 1, .acq_rel);
+        }
+    }.run;
+    for (0..32) |_| try std.testing.expect(pool.submit(incFn, &done_cnt));
+    pool.waitIdle();
+    try std.testing.expectEqual(@as(u32, 32), @atomicLoad(u32, &done_cnt, .acquire));
+
+    // radixSortU32Pairs guards aliased keys/scratch without corrupting data
+    var aliased = [_]u32{ 9, 3, 7, 1 };
+    var p_alias = [_]u32{ 10, 20, 30, 40 };
+    radixSortU32Pairs(&aliased, &p_alias, &aliased, &p_alias);
+    try std.testing.expectEqualSlices(u32, &[_]u32{ 9, 3, 7, 1 }, &aliased);
 }

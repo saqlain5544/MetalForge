@@ -423,6 +423,59 @@ int main(void) {
     size_t flen2 = mf_keymap_format_stroke(ctrl_shift_p, fmt, sizeof(fmt));
     CHECK(flen2 > 0 && strcmp(fmt, "⌃⇧P") == 0, "format stroke -> ⌃⇧P");
 
+    /* ---------------------------------------------------------------------
+     * 6. C-ABI Struct Parity, New Helpers & Regression Guards
+     * --------------------------------------------------------------------- */
+    _Static_assert(sizeof(MfFlexStyle) == 128, "MfFlexStyle ABI size");
+    _Static_assert(sizeof(MfSignalId) == 4, "MfSignalId ABI size");
+    _Static_assert(sizeof(MfSignalValue) == 72, "MfSignalValue ABI size");
+    _Static_assert(sizeof(MfSignalObserver) == 32, "MfSignalObserver ABI size");
+    _Static_assert(sizeof(MfKeyStroke) == 4, "MfKeyStroke ABI size");
+    _Static_assert(sizeof(MfKeyBinding) == 112, "MfKeyBinding ABI size");
+
+    /* Flexbox §9.7 shrink clamping to 0 redistributes deficit to siblings without overflow */
+    mf_flex_reset(&g_tree);
+    MfFlexStyle sr_s = mf_flex_style_default();
+    sr_s.direction = MF_FLEX_ROW;
+    sr_s.width = 80.0f;
+    sr_s.height = 40.0f;
+    uint32_t sr = mf_flex_add_node(&g_tree, MF_FLEX_INVALID, &sr_s);
+    MfFlexStyle fa_s = mf_flex_style_default();
+    fa_s.flex_basis = 100.0f;
+    fa_s.flex_shrink = 10.0f;
+    fa_s.min_w = 0.0f;
+    uint32_t fa_n = mf_flex_add_node(&g_tree, sr, &fa_s);
+    MfFlexStyle fb_s = mf_flex_style_default();
+    fb_s.flex_basis = 100.0f;
+    fb_s.flex_shrink = 1.0f;
+    fb_s.min_w = 0.0f;
+    uint32_t fb_n = mf_flex_add_node(&g_tree, sr, &fb_s);
+    mf_flex_solve(&g_tree, sr, 80.0f, 40.0f);
+    CHECK(APPROX(mf_flex_get_rect(&g_tree, fa_n).w, 0.0f, 1e-3f) &&
+          APPROX(mf_flex_get_rect(&g_tree, fb_n).w, 80.0f, 1e-3f),
+          "Flexbox §9.7 shrink redistribution prevents container overflow");
+
+    /* Inline signal & keystroke helpers */
+    CHECK(mf_signal_id_is_valid(sa) && !mf_signal_id_is_valid(MF_SIGNAL_INVALID), "mf_signal_id_is_valid helper");
+    CHECK(mf_signal_id_eql(sa, sa) && !mf_signal_id_eql(sa, sb), "mf_signal_id_eql helper");
+    MfKeyStroke ks_h = mf_keystroke('K', MF_MOD_CMD);
+    CHECK(ks_h.keycode == 'K' && ks_h.modifiers == MF_MOD_CMD, "mf_keystroke helper");
+
+    /* Invalid C SignalKind enum value sanitizes to MF_SIG_NONE without UB */
+    MfSignalValue raw_bad;
+    memset(&raw_bad, 0, sizeof(raw_bad));
+    raw_bad.kind = (MfSignalKind)999;
+    MfSignalId sbad = mf_signal_create(&g_signals, raw_bad);
+    MfSignalValue got_bad;
+    CHECK(mf_signal_get(&g_signals, sbad, &got_bad) && got_bad.kind == MF_SIG_NONE,
+          "invalid SignalKind sanitized safely");
+
+    /* Small-buffer format_chord never emits trailing space or split UTF-8 */
+    char tiny_fmt[6];
+    size_t tlen = mf_keymap_format_chord(cmd_k, cmd_s, true, tiny_fmt, sizeof(tiny_fmt));
+    CHECK(tlen < sizeof(tiny_fmt) && tiny_fmt[tlen] == '\0' && strcmp(tiny_fmt, "⌘K") == 0,
+          "format_chord small buffer truncates cleanly without trailing space or split UTF-8");
+
     printf("test_flex_reactive: %d checks PASSED (1021-node flex solve: %.2f us/solve)\n", g_pass, avg_us);
     return 0;
 }

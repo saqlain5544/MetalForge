@@ -9,22 +9,24 @@ pub const PROFILER_SPAN_NAME_MAX: usize = 32;
 const FRAME_BUDGET_120HZ_MS: f32 = 1000.0 / 120.0; // 8.333333 ms
 const FRAME_BUDGET_60HZ_MS: f32 = 1000.0 / 60.0; // 16.666667 ms
 
-var g_timebase_numer: u32 = 0;
-var g_timebase_denom: u32 = 0;
+/// Packed `(denom << 32) | numer` so concurrent initialization is a single atomic u64
+/// (eliminates torn `denom != 0, numer == 0` reads and cuts hot-path atomic loads in half).
+var g_timebase_packed: u64 = 0;
 
 /// High-resolution monotonic timestamp in nanoseconds (zero allocations, ~10ns on Apple Silicon).
 pub fn nowNs() u64 {
     if (comptime builtin.os.tag == .macos or builtin.os.tag == .ios or builtin.os.tag == .tvos or builtin.os.tag == .watchos) {
-        var numer = @atomicLoad(u32, &g_timebase_numer, .acquire);
-        var denom = @atomicLoad(u32, &g_timebase_denom, .acquire);
-        if (denom == 0) {
+        var packed_tb = @atomicLoad(u64, &g_timebase_packed, .acquire);
+        if (packed_tb == 0) {
             var info: std.c.mach_timebase_info_data = .{ .numer = 1, .denom = 1 };
             _ = std.c.mach_timebase_info(&info);
-            numer = if (info.numer == 0) 1 else info.numer;
-            denom = if (info.denom == 0) 1 else info.denom;
-            @atomicStore(u32, &g_timebase_numer, numer, .release);
-            @atomicStore(u32, &g_timebase_denom, denom, .release);
+            const numer: u32 = if (info.numer == 0) 1 else info.numer;
+            const denom: u32 = if (info.denom == 0) 1 else info.denom;
+            packed_tb = (@as(u64, denom) << 32) | @as(u64, numer);
+            @atomicStore(u64, &g_timebase_packed, packed_tb, .release);
         }
+        const numer: u32 = @truncate(packed_tb);
+        const denom: u32 = @truncate(packed_tb >> 32);
         const ticks = std.c.mach_absolute_time();
         if (numer == denom) return ticks;
         return @intCast((@as(u128, ticks) * @as(u128, numer)) / @as(u128, denom));
@@ -169,7 +171,8 @@ pub const FrameProfiler = extern struct {
         var mx: f32 = 0.0;
 
         for (0..n) |i| {
-            const v = self.frame_times_ms[i];
+            const raw = self.frame_times_ms[i];
+            const v = if (math.isFinite(raw) and raw >= 0.0) raw else 0.0;
             scratch[i] = v;
             sum += @as(f64, v);
             if (v < mn) mn = v;
@@ -265,19 +268,7 @@ pub const MemBudget = extern struct {
 
     pub fn trackFree(self: *MemBudget, bytes: usize) bool {
         const b: u64 = @intCast(bytes);
-        var cur = @atomicLoad(u64, &self.current_bytes, .acquire);
-        while (true) {
-            if (b > cur) {
-                _ = @atomicRmw(u64, &self.failed_bounds_checks, .Add, 1, .monotonic);
-                return false;
-            }
-            const next = cur - b;
-            if (@cmpxchgWeak(u64, &self.current_bytes, cur, next, .acq_rel, .acquire)) |actual| {
-                cur = actual;
-            } else {
-                break;
-            }
-        }
+        // Reserve a live object decrement first so a failed free never corrupts current_bytes.
         var live = @atomicLoad(u64, &self.live_objects, .acquire);
         while (live > 0) {
             if (@cmpxchgWeak(u64, &self.live_objects, live, live - 1, .acq_rel, .acquire)) |actual| {
@@ -288,6 +279,22 @@ pub const MemBudget = extern struct {
         } else {
             _ = @atomicRmw(u64, &self.failed_bounds_checks, .Add, 1, .monotonic);
             return false;
+        }
+
+        var cur = @atomicLoad(u64, &self.current_bytes, .acquire);
+        while (true) {
+            if (b > cur) {
+                // Roll back live_objects atomically before reporting bounds failure
+                _ = @atomicRmw(u64, &self.live_objects, .Add, 1, .acq_rel);
+                _ = @atomicRmw(u64, &self.failed_bounds_checks, .Add, 1, .monotonic);
+                return false;
+            }
+            const next = cur - b;
+            if (@cmpxchgWeak(u64, &self.current_bytes, cur, next, .acq_rel, .acquire)) |actual| {
+                cur = actual;
+            } else {
+                break;
+            }
         }
         _ = @atomicRmw(u64, &self.total_frees, .Add, 1, .monotonic);
         return true;
@@ -485,4 +492,31 @@ test "MemBudget tracks allocs, frees, peaks, limits, and bounds failures" {
     try std.testing.expectEqual(@as(u64, 2), st.total_allocs);
     try std.testing.expectEqual(@as(u64, 1), st.total_frees);
     try std.testing.expectEqual(@as(u64, 3), st.failed_bounds_checks);
+}
+
+test "Regression: FrameProfiler NaN sample sort guard & MemBudget trackFree rollback" {
+    // Corrupted NaN/Inf directly inside frame_times_ms buffer must not cause pdq sort UB
+    var prof = FrameProfiler.init();
+    prof.frame_times_ms[0] = 8.0;
+    prof.frame_times_ms[1] = math.nan(f32);
+    prof.frame_times_ms[2] = 12.0;
+    prof.frame_times_ms[3] = math.inf(f32);
+    prof.count = 4;
+    const st = prof.stats();
+    try std.testing.expect(math.isFinite(st.p50_ms) and math.isFinite(st.p99_ms) and math.isFinite(st.avg_ms));
+
+    // MemBudget.trackFree rollback preserves live_objects on failed over-free
+    var mb = MemBudget.init(1024);
+    try std.testing.expect(mb.trackAlloc(128));
+    try std.testing.expect(!mb.trackFree(512));
+    const mst = mb.stats();
+    try std.testing.expectEqual(@as(u64, 128), mst.current_bytes);
+    try std.testing.expectEqual(@as(u64, 1), mst.live_objects);
+    try std.testing.expect(mb.trackFree(128));
+    try std.testing.expectEqual(@as(u64, 0), mb.stats().live_objects);
+
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_simd_telemetry.c)
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(SpanRecord));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(ProfilerStats));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(MemBudgetStats));
 }

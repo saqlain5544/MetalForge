@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
 const layout = @import("layout.zig");
+const telemetry = @import("telemetry.zig");
 
 pub const Rect = layout.Rect;
 
@@ -241,14 +242,16 @@ pub const FlexTree = extern struct {
     }
 
     pub fn setStyle(self: *FlexTree, node_id: u32, style: FlexStyle) bool {
-        if (node_id >= self.node_count) return false;
+        const count = @min(self.node_count, @as(u32, MAX_NODES));
+        if (node_id >= count) return false;
         self.styles[node_id] = style;
         return true;
     }
 
     /// Attaches a detached node as the last child of `parent_id` with cycle protection.
     pub fn appendChild(self: *FlexTree, parent_id: u32, child_id: u32) bool {
-        if (parent_id >= self.node_count or child_id >= self.node_count) return false;
+        const count = @min(self.node_count, @as(u32, MAX_NODES));
+        if (parent_id >= count or child_id >= count) return false;
         if (parent_id == child_id) return false;
         // Reject if child already has a parent (prevents DAG / double-link corruption)
         if (self.parent[child_id] != NONE_U16) return false;
@@ -256,7 +259,7 @@ pub const FlexTree = extern struct {
         // Walk ancestors of parent_id to guarantee no cycle
         var cur: u16 = @intCast(parent_id);
         var hops: usize = 0;
-        while (cur != NONE_U16 and hops < MAX_NODES) : (hops += 1) {
+        while (cur != NONE_U16 and cur < count and hops < MAX_NODES) : (hops += 1) {
             if (cur == @as(u16, @intCast(child_id))) return false;
             cur = self.parent[cur];
         }
@@ -265,7 +268,7 @@ pub const FlexTree = extern struct {
         const c_u16: u16 = @intCast(child_id);
         self.parent[child_id] = @intCast(parent_id);
         self.next_sibling[child_id] = NONE_U16;
-        if (self.first_child[p] == NONE_U16) {
+        if (self.first_child[p] == NONE_U16 or self.last_child[p] >= count) {
             self.first_child[p] = c_u16;
             self.last_child[p] = c_u16;
         } else {
@@ -766,6 +769,7 @@ pub const FlexTree = extern struct {
                     }
                 }
 
+                // scratch_frozen states: 0 = unfrozen, 1 = frozen, 2 = min-violated, 3 = max-violated
                 var total_violation: f32 = 0.0;
 
                 if (growing and rem_free > 0.0 and sum_flex_raw > 0.0) {
@@ -775,8 +779,14 @@ pub const FlexTree = extern struct {
                         const grow = safeNonNeg(self.styles[c].flex_grow);
                         const target = self.scratch_basis[k] + rem_free * (grow / sum_flex_raw);
                         const clamped = @min(@max(target, self.scratch_min[k]), self.scratch_max[k]);
-                        total_violation += clamped - target;
+                        const viol = clamped - target;
+                        total_violation += viol;
                         self.scratch_main[k] = clamped;
+                        if (viol > 0.0) {
+                            self.scratch_frozen[k] = 2;
+                        } else if (viol < 0.0) {
+                            self.scratch_frozen[k] = 3;
+                        }
                     }
                 } else if (!growing and rem_free < 0.0) {
                     const use_scaled = sum_scaled_shrink > 0.0;
@@ -787,10 +797,18 @@ pub const FlexTree = extern struct {
                             const c: usize = self.scratch_children[k];
                             const shrink = safeNonNeg(self.styles[c].flex_shrink);
                             const weight = if (use_scaled) shrink * @max(self.scratch_basis[k], 0.0) else shrink;
-                            const target = @max(0.0, self.scratch_basis[k] + rem_free * (weight / denom));
+                            // CSS Flexbox §9.7: do NOT pre-clamp target to 0 before recording
+                            // min-violation so any negative deficit is redistributed to siblings.
+                            const target = self.scratch_basis[k] + rem_free * (weight / denom);
                             const clamped = @min(@max(target, self.scratch_min[k]), self.scratch_max[k]);
-                            total_violation += clamped - target;
+                            const viol = clamped - target;
+                            total_violation += viol;
                             self.scratch_main[k] = clamped;
+                            if (viol > 0.0) {
+                                self.scratch_frozen[k] = 2;
+                            } else if (viol < 0.0) {
+                                self.scratch_frozen[k] = 3;
+                            }
                         }
                     }
                 } else {
@@ -806,17 +824,18 @@ pub const FlexTree = extern struct {
                     break;
                 }
 
+                const freeze_tag: u8 = if (total_violation > 0.0) 2 else 3;
                 var newly_frozen: usize = 0;
                 for (start..end) |k| {
-                    if (self.scratch_frozen[k] != 0) continue;
-                    const v = self.scratch_main[k];
-                    const freeze_this = (total_violation > 0.0 and v <= self.scratch_min[k] + 1e-4) or
-                        (total_violation < 0.0 and v >= self.scratch_max[k] - 1e-4);
-                    if (freeze_this) {
+                    const st = self.scratch_frozen[k];
+                    if (st == 1) continue;
+                    if (st == freeze_tag) {
                         self.scratch_frozen[k] = 1;
-                        fixed_sum += v;
+                        fixed_sum += self.scratch_main[k];
                         unfrozen_count -= 1;
                         newly_frozen += 1;
+                    } else {
+                        self.scratch_frozen[k] = 0;
                     }
                 }
                 if (newly_frozen == 0) break;
@@ -1021,6 +1040,7 @@ pub const FlexTree = extern struct {
         while (i > 0) {
             i -= 1;
             const u: usize = self.order[i];
+            if (u >= count) continue;
             const r = self.rects[u];
             if (r.w > 0.0 and r.h > 0.0 and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h) {
                 return @intCast(u);
@@ -1101,18 +1121,7 @@ export fn mf_flex_hit_test(tree: ?*const FlexTree, root_id: u32, x: f32, y: f32)
 // Monotonic Nanosecond Timer (for Zig benchmark test)
 // =========================================================================
 fn nowNs() u64 {
-    if (comptime builtin.os.tag == .macos or builtin.os.tag == .ios) {
-        var info: std.c.mach_timebase_info_data = .{ .numer = 1, .denom = 1 };
-        _ = std.c.mach_timebase_info(&info);
-        const numer: u128 = if (info.numer == 0) 1 else info.numer;
-        const denom: u128 = if (info.denom == 0) 1 else info.denom;
-        const ticks: u128 = std.c.mach_absolute_time();
-        return @intCast((ticks * numer) / denom);
-    } else {
-        var ts: std.c.timespec = .{ .sec = 0, .nsec = 0 };
-        _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
-        return @as(u64, @intCast(@max(0, ts.sec))) * 1_000_000_000 + @as(u64, @intCast(@max(0, ts.nsec)));
-    }
+    return telemetry.nowNs();
 }
 
 // =========================================================================
@@ -1359,4 +1368,26 @@ test "Flexbox 1,000-node tree correctness & performance benchmark" {
     if (builtin.mode == .fast) {
         try std.testing.expect(avg_us < 50.0);
     }
+}
+
+test "Regression: CSS Flexbox §9.7 shrink clamping to 0 redistributes deficit to siblings without overflow" {
+    var tree: FlexTree = undefined;
+    tree.init();
+
+    // Container 80px wide, two 100px items: A shrinks 10x faster than B.
+    // On iter 0: A targets 100 - 120*(1000/1100) = -9.09 -> clamps to 0 (+9.09 min violation), freezes at 0.
+    // On iter 1: B absorbs full remaining deficit -> B = 80px (sum = 80px, ZERO container overflow!).
+    const root = tree.addNode(INVALID_NODE, .{ .direction = .row, .width = 80, .height = 40 });
+    const a = tree.addNode(root, .{ .flex_basis = 100, .flex_shrink = 10, .min_w = 0 });
+    const b = tree.addNode(root, .{ .flex_basis = 100, .flex_shrink = 1, .min_w = 0 });
+
+    tree.solve(root, 80, 40);
+    const ra = tree.getRect(a);
+    const rb = tree.getRect(b);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), ra.w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 80.0), rb.w, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), rb.x, 1e-3);
+
+    // C-ABI struct layout parity check (must match _Static_assert in tests/test_flex_reactive.c)
+    try std.testing.expectEqual(@as(usize, 128), @sizeOf(FlexStyle));
 }

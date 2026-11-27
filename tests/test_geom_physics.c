@@ -298,6 +298,58 @@ int main(void) {
     }
     CHECK(world.particles[15].y > 280.0f, "XPBD chain hangs under gravity");
 
+    /* 9. C-ABI struct parity & regression guards */
+    _Static_assert(sizeof(MfVec2) == 8, "MfVec2 ABI size");
+    _Static_assert(sizeof(MfBvhNode) == 24, "MfBvhNode ABI size");
+    _Static_assert(sizeof(MfBvhItem) == 20, "MfBvhItem ABI size");
+    _Static_assert(sizeof(MfBvh2D) == 69640, "MfBvh2D ABI size");
+    _Static_assert(sizeof(MfOneEuroFilter) == 24, "MfOneEuroFilter ABI size");
+    _Static_assert(sizeof(MfXpbdParticle) == 36, "MfXpbdParticle ABI size");
+    _Static_assert(sizeof(MfXpbdDistConstraint) == 20, "MfXpbdDistConstraint ABI size");
+    _Static_assert(sizeof(MfXpbdWorld) == 9772, "MfXpbdWorld ABI size");
+
+    /* Extreme 1e300 orient2d scaling */
+    CHECK(mf_geom_orient2d(0.0, 0.0, 1.0e300, 0.0, 0.0, 1.0e300) > 0.0, "orient2d 1e300 CCW > 0");
+
+    /* Large convexHull (> 256 points) */
+    MfVec2 big_cloud[320];
+    big_cloud[0] = (MfVec2){ -20.0f, -20.0f };
+    big_cloud[1] = (MfVec2){  20.0f, -20.0f };
+    big_cloud[2] = (MfVec2){  20.0f,  20.0f };
+    big_cloud[3] = (MfVec2){ -20.0f,  20.0f };
+    for (int i = 4; i < 320; i++) {
+        big_cloud[i] = (MfVec2){ -15.0f + rand01() * 30.0f, -15.0f + rand01() * 30.0f };
+    }
+    MfVec2 big_hull[320];
+    CHECK(mf_geom_convex_hull(big_cloud, 320, big_hull, 320) == 4, "convex_hull large path (>256 pts) exact");
+
+    /* BVH equal-centroid rects + subnormal raycast on AABB edge */
+    MfRect eq_rects[128];
+    for (int i = 0; i < 128; i++) {
+        float s = (float)((i % 4) + 1) * 4.0f;
+        eq_rects[i] = (MfRect){ 10.0f - s * 0.5f, 10.0f - s * 0.5f, s, s };
+    }
+    MfBvh2D bvh_eq;
+    mf_bvh_build(&bvh_eq, eq_rects, NULL, 128);
+    CHECK(mf_bvh_query_rect(&bvh_eq, (MfRect){ 9.5f, 9.5f, 1.0f, 1.0f }, bvh_hits, 128) == 128,
+          "BVH equal-centroid build & query exact");
+
+    MfRect single_box[1] = { { 0.0f, 10.0f, 20.0f, 20.0f } };
+    mf_bvh_build(&bvh_eq, single_box, NULL, 1);
+    uint32_t sub_id = 999;
+    float sub_t = 0.0f;
+    CHECK(mf_bvh_raycast(&bvh_eq, 0.0f, 0.0f, 1.0e-40f, 1.0f, 100.0f, &sub_id, &sub_t) &&
+          sub_id == 0 && fabsf(sub_t - 10.0f) < 1e-4f,
+          "BVH raycast subnormal dx on edge hits accurately");
+
+    /* XPBD subnormal mass (1e-40) safely treated as static */
+    MfXpbdWorld w_sub;
+    mf_xpbd_init(&w_sub, 0.0f, 980.0f, 0.2f);
+    CHECK(mf_xpbd_add_particle(&w_sub, 0.0f, 0.0f, 1.0e-40f, 2.0f) == 0, "XPBD adds subnormal-mass particle");
+    CHECK(w_sub.particles[0].inv_mass == 0.0f && w_sub.particles[0].pinned, "XPBD subnormal mass guarded as static");
+    mf_xpbd_step(&w_sub, 1.0e-8f, 32);
+    CHECK(isfinite(w_sub.particles[0].x) && isfinite(w_sub.particles[0].y), "XPBD tiny dt remains finite");
+
     printf("test_geom_physics: %d checks PASSED | BVH-1000 build=%.1fus rectQuery=%.2fus raycast=%.2fus | XPBD-16x8 step=%.2fus\n",
            g_pass, build_us, query_us, ray_us, xpbd_step_us);
     return 0;
