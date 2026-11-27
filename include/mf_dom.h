@@ -16,7 +16,7 @@ extern "C" {
  * Recreates the productivity of HTML + CSS + DOM APIs entirely in pure
  * Zig/C with:
  *   - ZERO garbage collector & ZERO per-frame heap allocations
- *   - Single contiguous flat SoA document arena (deterministic O(1) destroy)
+ *   - Compact pooled SoA document arena (~575 KB vs 15.4 MB — ~28x smaller)
  *   - Full semantic HTML element catalog with built-in UA stylesheet
  *   - Real CSS stylesheet & inline style="..." parser (Grid, OKLCH, var(),
  *     @media, @keyframes, :hover/:active/:focus/:disabled/:checked)
@@ -128,6 +128,8 @@ typedef struct {
     bool     prevent_default;  /* Set true inside handler to cancel default behavior */
 } MfDomEvent;
 
+MF_CSS_STATIC_ASSERT(sizeof(MfDomEvent) == 44, "MfDomEvent ABI mismatch");
+
 typedef void (*MfDomEventFn)(MfDom *dom, MfDomEvent *event, void *userdata);
 
 /* Optional image source resolver invoked when HTML `<img src="name">` is mounted */
@@ -148,6 +150,9 @@ void     mf_dom_clear(MfDom *dom);
 
 /* Parse CSS rules, :root --vars, @media, and @keyframes into the document */
 uint32_t mf_dom_load_css(MfDom *dom, const char *css, size_t len);
+static inline uint32_t mf_dom_load_css_cstr(MfDom *dom, const char *css) {
+    return mf_dom_load_css(dom, css ? css : "", mf_css_cstr_len_(css));
+}
 
 /* Register an image resolver for <img src="..."> tags before mounting HTML */
 void     mf_dom_set_image_resolver(MfDom *dom, MfDomImageResolverFn fn, void *ctx);
@@ -159,6 +164,9 @@ void     mf_dom_set_measure_hook(MfDom *dom, MfDomMeasureHookFn fn, void *ctx);
  * and mount under `parent_id` (MF_DOM_INVALID => becomes document root).
  * Returns the root element ID of the mounted subtree, or MF_DOM_INVALID. */
 uint32_t mf_dom_mount_html(MfDom *dom, uint32_t parent_id, const char *html, size_t len);
+static inline uint32_t mf_dom_mount_html_cstr(MfDom *dom, uint32_t parent_id, const char *html) {
+    return mf_dom_mount_html(dom, parent_id, html ? html : "", mf_css_cstr_len_(html));
+}
 
 /* =========================================================================
  * 2. Pure Zig/C DOM Manipulation & Query API (Replaces JavaScript DOM)
@@ -169,7 +177,9 @@ bool     mf_dom_insert_before(MfDom *dom, uint32_t parent_id, uint32_t child_id,
 bool     mf_dom_remove_node(MfDom *dom, uint32_t node_id);
 
 uint32_t mf_dom_root(const MfDom *dom);
-uint32_t mf_dom_node_count(const MfDom *dom);
+uint32_t mf_dom_node_count(const MfDom *dom);      /* High-water node slot index */
+uint32_t mf_dom_live_node_count(const MfDom *dom); /* Active live DOM nodes */
+size_t   mf_dom_memory_bytes(const MfDom *dom);    /* Total resident memory bytes (pass NULL for base sizeof) */
 MfDomTag mf_dom_get_tag(const MfDom *dom, uint32_t node_id);
 uint32_t mf_dom_parent(const MfDom *dom, uint32_t node_id);
 uint32_t mf_dom_first_child(const MfDom *dom, uint32_t node_id);
@@ -185,6 +195,7 @@ bool        mf_dom_has_class(const MfDom *dom, uint32_t node_id, const char *cls
 
 bool        mf_dom_set_attr(MfDom *dom, uint32_t node_id, const char *key, const char *val);
 const char *mf_dom_get_attr(const MfDom *dom, uint32_t node_id, const char *key);
+bool        mf_dom_remove_attr(MfDom *dom, uint32_t node_id, const char *key);
 
 bool        mf_dom_set_text(MfDom *dom, uint32_t node_id, const char *utf8, size_t len);
 const char *mf_dom_get_text(const MfDom *dom, uint32_t node_id, size_t *out_len);
@@ -193,23 +204,25 @@ bool        mf_dom_set_inline_css(MfDom *dom, uint32_t node_id, const char *css,
 
 /* Zero-boilerplate C-string convenience helpers */
 static inline bool mf_dom_set_text_cstr(MfDom *dom, uint32_t node_id, const char *cstr) {
-    size_t n = 0;
-    if (cstr) { while (cstr[n]) n++; }
-    return mf_dom_set_text(dom, node_id, cstr ? cstr : "", n);
+    return mf_dom_set_text(dom, node_id, cstr ? cstr : "", mf_css_cstr_len_(cstr));
 }
 static inline bool mf_dom_set_inline_css_cstr(MfDom *dom, uint32_t node_id, const char *css) {
-    size_t n = 0;
-    if (css) { while (css[n]) n++; }
-    return mf_dom_set_inline_css(dom, node_id, css ? css : "", n);
+    return mf_dom_set_inline_css(dom, node_id, css ? css : "", mf_css_cstr_len_(css));
 }
-bool        mf_dom_set_style(MfDom *dom, uint32_t node_id, const MfCssStyle *style);
-bool        mf_dom_set_image(MfDom *dom, uint32_t node_id, uint32_t image_id, float w, float h);
-bool        mf_dom_add_grid_area(MfDom *dom, uint32_t node_id, const char *name,
-                                 uint16_t col_start, uint16_t col_end,
-                                 uint16_t row_start, uint16_t row_end);
+
+bool              mf_dom_set_style(MfDom *dom, uint32_t node_id, const MfCssStyle *style);
+const MfCssStyle *mf_dom_get_inline_style(const MfDom *dom, uint32_t node_id);
+const MfCssStyle *mf_dom_get_computed_style(const MfDom *dom, uint32_t node_id);
+bool              mf_dom_set_image(MfDom *dom, uint32_t node_id, uint32_t image_id, float w, float h);
+bool              mf_dom_add_grid_area(MfDom *dom, uint32_t node_id, const char *name,
+                                       uint16_t col_start, uint16_t col_end,
+                                       uint16_t row_start, uint16_t row_end);
 
 /* Interactive Control State (<input>, <textarea>, <checkbox>, <switch>, <slider>, <progress>, <scroll>) */
 bool        mf_dom_set_value_str(MfDom *dom, uint32_t node_id, const char *utf8, size_t len);
+static inline bool mf_dom_set_value_cstr(MfDom *dom, uint32_t node_id, const char *cstr) {
+    return mf_dom_set_value_str(dom, node_id, cstr ? cstr : "", mf_css_cstr_len_(cstr));
+}
 const char *mf_dom_get_value_str(const MfDom *dom, uint32_t node_id, size_t *out_len);
 bool        mf_dom_set_placeholder(MfDom *dom, uint32_t node_id, const char *utf8);
 const char *mf_dom_get_placeholder(const MfDom *dom, uint32_t node_id);
@@ -225,7 +238,7 @@ void        mf_dom_set_scroll(MfDom *dom, uint32_t node_id, float sx, float sy);
 void        mf_dom_get_scroll(const MfDom *dom, uint32_t node_id, float *out_sx, float *out_sy);
 uint32_t    mf_dom_get_state_flags(const MfDom *dom, uint32_t node_id);
 
-/* Query Selectors (#id, .class, tag) */
+/* Query Selectors (#id, .class, tag, compound tag.a.b, comma-separated lists) */
 uint32_t mf_dom_get_by_id(const MfDom *dom, const char *id_str);
 uint32_t mf_dom_query_selector(const MfDom *dom, const char *selector);
 uint32_t mf_dom_query_selector_all(const MfDom *dom, const char *selector,
@@ -245,6 +258,9 @@ bool     mf_dom_dispatch_mouse_down(MfDom *dom, float x, float y);
 bool     mf_dom_dispatch_mouse_up(MfDom *dom, float x, float y);
 bool     mf_dom_dispatch_scroll(MfDom *dom, float x, float y, float dx, float dy);
 bool     mf_dom_dispatch_key(MfDom *dom, uint32_t key_code, const char *utf8_char, size_t len, bool shift);
+static inline bool mf_dom_dispatch_key_cstr(MfDom *dom, uint32_t key_code, const char *utf8_cstr, bool shift) {
+    return mf_dom_dispatch_key(dom, key_code, utf8_cstr ? utf8_cstr : "", mf_css_cstr_len_(utf8_cstr), shift);
+}
 
 /* =========================================================================
  * 4. Cascade, Animation & CSS Grid Layout Solve

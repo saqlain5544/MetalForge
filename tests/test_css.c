@@ -530,6 +530,299 @@ static void test_safety_and_benchmarks(void) {
     CHECK(ms.current_bytes == 0);
 }
 
+/* =========================================================================
+ * 8. Memory Footprint, Style Interning, Parser & Grid/Text/Anim Regressions
+ * ========================================================================= */
+static void test_memory_and_regressions(void) {
+    /* 8A. Compact struct sizes & memory introspection */
+    CHECK(sizeof(MfCssStyle) == 4040);
+    CHECK(sizeof(MfCssStyleSheet) == 77328);
+    CHECK(mf_css_sheet_memory_bytes(NULL) == 77328);
+    CHECK(sizeof(MfCssAnimator) == 231856);
+    CHECK(mf_css_animator_memory_bytes(NULL) == 231856);
+    size_t base_tree_bytes = mf_css_tree_memory_bytes(NULL);
+    CHECK(base_tree_bytes < 512u * 1024u);
+
+    MfCssTree *tree = mf_css_tree_create();
+    CHECK(tree != NULL);
+    MfCssStyle gRoot = mf_css_style_default();
+    mf_css_set_display(&gRoot, MF_CSS_DISPLAY_GRID);
+    mf_css_set_size(&gRoot, mf_css_px(1200.0f), mf_css_px(800.0f));
+    mf_css_set_grid_cols_repeat(&gRoot, MF_CSS_REPEAT_COUNT, 8, mf_css_track_fr(1.0f));
+    uint32_t gr = mf_css_tree_add_node(tree, MF_CSS_INVALID, &gRoot);
+    MfCssStyle cellS = mf_css_style_default();
+    mf_css_set_bg_color(&cellS, mf_css_color_hex(0x1E293B, 1.0f));
+    uint32_t c0 = mf_css_tree_add_node(tree, gr, &cellS);
+    uint32_t c1 = mf_css_tree_add_node(tree, gr, &cellS);
+    for (int i = 2; i < 511; i++) mf_css_tree_add_node(tree, gr, &cellS);
+    mf_css_tree_solve(tree, gr, 0.0f, 0.0f, 1200.0f, 800.0f);
+
+    /* 512 nodes deduplicate to <= 4 unique interned styles and stay < 512 KB total! */
+    uint32_t uniq = mf_css_tree_unique_style_count(tree);
+    size_t live_tree_bytes = mf_css_tree_memory_bytes(tree);
+    CHECK(uniq <= 4);
+    CHECK(live_tree_bytes < 512u * 1024u);
+
+    /* Copy-on-write safety: mutating c0 style does not mutate c1 */
+    MfCssStyle redCell = cellS;
+    mf_css_set_bg_color(&redCell, mf_css_color_hex(0xFF0000, 1.0f));
+    CHECK(mf_css_tree_set_style(tree, c0, &redCell));
+    CHECK_NEAR(mf_css_tree_get_style(tree, c0)->bg_color.srgb.r, 1.0f, 1e-3f);
+    CHECK_NEAR(mf_css_tree_get_style(tree, c1)->bg_color.srgb.r, 0x1E / 255.0f, 1e-3f);
+
+    /* Overflow style slab test (>32 unique styles) & clean reuse across reset */
+    mf_css_tree_reset(tree);
+    uint32_t ovRoot = mf_css_tree_add_node(tree, MF_CSS_INVALID, &gRoot);
+    for (int i = 0; i < 48; i++) {
+        MfCssStyle s = mf_css_style_default();
+        mf_css_set_opacity(&s, 0.1f + 0.015f * (float)i);
+        uint32_t id = mf_css_tree_add_node(tree, ovRoot, &s);
+        CHECK(id != MF_CSS_INVALID);
+    }
+    CHECK(mf_css_tree_unique_style_count(tree) >= 48);
+    mf_css_tree_solve(tree, ovRoot, 0, 0, 1200.0f, 800.0f);
+    CHECK_NEAR(mf_css_tree_get_computed_style(tree, 40)->opacity, 0.1f + 0.015f * 39.0f, 1e-3f);
+
+    /* 8B. Color parser edge cases (scientific notation, grad, CSS4 none, trailing garbage) */
+    MfCssColor col;
+    CHECK(mf_css_color_parse_cstr("rgb(1e2 50 0)", &col));
+    CHECK_NEAR(col.srgb.r, 100.0f / 255.0f, 1e-2f);
+    CHECK(mf_css_color_parse_cstr("hsl(200grad 100% 50%)", &col));
+    CHECK_NEAR(col.srgb.r, 0.0f, 0.02f);
+    CHECK_NEAR(col.srgb.g, 1.0f, 0.02f);
+    CHECK_NEAR(col.srgb.b, 1.0f, 0.02f);
+    CHECK(mf_css_color_parse_cstr("oklch(0.6 none 200deg)", &col));
+    CHECK_NEAR(col.oklch.c, 0.0f, 1e-3f);
+    CHECK(!mf_css_color_parse_cstr("rgb(10 20 30 junk)", &col));
+
+    /* 8C. Parser & sparse stylesheet regressions (non-clobber shorthands, calc, animation, ::before) */
+    MfCssStyleSheet *sh = (MfCssStyleSheet *)calloc(1, sizeof(MfCssStyleSheet));
+    MfCssAnimator *an = mf_css_animator_create();
+    mf_css_sheet_init(sh);
+    const char *css =
+        "@charset \"utf-8\";\n"
+        ":root { --p1: 10px; --p2: 20px; }\n"
+        "@keyframes fade { from { opacity: 0.0; } to { opacity: 1.0; } }\n"
+        ".box {\n"
+        "  padding: var(--p1) var(--p2);\n"
+        "  min-width: 80px; min-height: 30px;\n"
+        "  width: calc(50% - 2 * 10px);\n"
+        "  max-width: min(500px, 320px);\n"
+        "  height: clamp(20px, 80px, 60px);\n"
+        "  overflow: hidden;\n"
+        "  border: 2px solid #ffffff ! important;\n"
+        "  grid-column: 1 / 3;\n"
+        "  font-variant-numeric: tabular-nums;\n"
+        "  vertical-align: middle;\n"
+        "  filter: blur(4px) drop-shadow(2px 3px 6px #000000);\n"
+        "  box-shadow: 0 4px -8px #000000;\n"
+        "  transition: opacity 0.2s linear;\n"
+        "  animation: fade 1.0s 3 linear forwards;\n"
+        "}\n"
+        ".box:hover {\n"
+        "  padding-right: 36px;\n"
+        "  min-height: 44px;\n"
+        "  overflow-y: scroll;\n"
+        "  border-left: 4px solid #ff0000;\n"
+        "  grid-row: 2;\n"
+        "}\n"
+        "button.tab.active { opacity: 0.77; }\n"
+        ".box::before { background: #ff0000; }\n"
+        ".box .child { background: #00ff00; }\n"
+        "@media (prefers-reduced-motion: no-preference) { .motion-ok { opacity: 0.88; } }\n";
+
+    uint32_t added = mf_css_parse_stylesheet_cstr(css, sh, an);
+    CHECK(added == 4); /* .box, .box:hover, button.tab.active, .motion-ok (::before & combinator rejected!) */
+
+    MfCssEnv env = mf_css_env_default(1280.0f, 800.0f);
+    MfCssStyle def = mf_css_style_default();
+    uint64_t boxSel[1] = { mf_css_hash_str(".box") };
+    MfCssStyle bIdle = mf_css_sheet_resolve(sh, &def, boxSel, 1, MF_CSS_STATE_NONE, &env);
+    MfCssStyle bHov  = mf_css_sheet_resolve(sh, &def, boxSel, 1, MF_CSS_STATE_HOVER, &env);
+
+    /* Balanced var() parsing: padding: var(--p1) var(--p2) -> 10px 20px */
+    CHECK_NEAR(bIdle.padding[0].value, 10.0f, 1e-3f);
+    CHECK_NEAR(bIdle.padding[1].value, 20.0f, 1e-3f);
+    /* Shorthand non-clobber on :hover */
+    CHECK_NEAR(bHov.padding[0].value, 10.0f, 1e-3f);
+    CHECK_NEAR(bHov.padding[1].value, 36.0f, 1e-3f);
+    CHECK_NEAR(bHov.min_width.value, 80.0f, 1e-3f);
+    CHECK_NEAR(bHov.min_height.value, 44.0f, 1e-3f);
+    CHECK(bHov.overflow_x == MF_CSS_OVERFLOW_HIDDEN && bHov.overflow_y == MF_CSS_OVERFLOW_SCROLL);
+    CHECK_NEAR(bHov.border_width[0], 2.0f, 1e-3f);
+    CHECK_NEAR(bHov.border_width[3], 4.0f, 1e-3f);
+    CHECK_NEAR(bHov.border_color[3].srgb.r, 1.0f, 1e-3f);
+    CHECK_NEAR(bHov.border_color[0].srgb.g, 1.0f, 1e-3f);
+    CHECK(bHov.grid_place.col_start == 1 && bHov.grid_place.col_end == 3 && bHov.grid_place.row_start == 2);
+    /* calc/min/clamp folding */
+    CHECK(bIdle.width.unit == MF_CSS_UNIT_CALC_PX_PCT);
+    CHECK_NEAR(bIdle.width.value, -20.0f, 1e-3f);
+    CHECK_NEAR(bIdle.width.secondary, 50.0f, 1e-3f);
+    CHECK_NEAR(bIdle.max_width.value, 320.0f, 1e-3f);
+    CHECK_NEAR(bIdle.height.value, 60.0f, 1e-3f);
+    /* tabular-nums, vertical-align, filter drop-shadow, non-negative box-shadow blur */
+    CHECK(bIdle.typo.tabular_nums);
+    CHECK(bIdle.typo.vertical_align == MF_CSS_VALIGN_MIDDLE);
+    CHECK_NEAR(bIdle.filter.blur_px, 4.0f, 1e-3f);
+    CHECK_NEAR(bIdle.filter.drop_shadow_blur, 6.0f, 1e-3f);
+    CHECK(bIdle.shadow_count == 1 && bIdle.shadows[0].blur_radius >= 0.0f);
+    /* animation: fade 1.0s 3 linear forwards -> duration=1, delay=0, iteration_count=3 */
+    CHECK(bIdle.animation.keyframes_id != 0);
+    CHECK_NEAR(bIdle.animation.duration, 1.0f, 1e-3f);
+    CHECK_NEAR(bIdle.animation.delay, 0.0f, 1e-3f);
+    CHECK_NEAR(bIdle.animation.iteration_count, 3.0f, 1e-3f);
+    /* ::before did not pollute .box bg_color */
+    CHECK(bIdle.bg_color.srgb.a < 0.01f);
+
+    /* 3-part compound selector button.tab.active */
+    uint64_t compMatch[3] = { mf_css_hash_str("button"), mf_css_hash_str(".tab"), mf_css_hash_str(".active") };
+    uint64_t compMiss[2]  = { mf_css_hash_str("button"), mf_css_hash_str(".tab") };
+    CHECK_NEAR(mf_css_sheet_resolve(sh, &def, compMatch, 3, 0, &env).opacity, 0.77f, 1e-3f);
+    CHECK_NEAR(mf_css_sheet_resolve(sh, &def, compMiss, 2, 0, &env).opacity, 1.0f, 1e-3f);
+
+    /* prefers-reduced-motion: no-preference */
+    uint64_t motSel[1] = { mf_css_hash_str(".motion-ok") };
+    CHECK_NEAR(mf_css_sheet_resolve(sh, &def, motSel, 1, 0, &env).opacity, 0.88f, 1e-3f);
+    env.reduced_motion = true;
+    CHECK_NEAR(mf_css_sheet_resolve(sh, &def, motSel, 1, 0, &env).opacity, 1.0f, 1e-3f);
+    env.reduced_motion = false;
+
+    /* Property-filtered transition: opacity animates, bg_color snaps immediately */
+    MfCssStyle tA = mf_css_style_default();
+    mf_css_set_opacity(&tA, 0.2f);
+    mf_css_set_bg_color(&tA, mf_css_color_hex(0x000000, 1.0f));
+    mf_css_add_transition(&tA, MF_CSS_ANIM_PROP_OPACITY, 0.4f, 0.0f, mf_css_timing_linear());
+    MfCssStyle tB = tA;
+    mf_css_set_opacity(&tB, 1.0f);
+    mf_css_set_bg_color(&tB, mf_css_color_hex(0xFFFFFF, 1.0f));
+    MfCssStyle live;
+    MfRect abox = { 0, 0, 100, 40 };
+    mf_css_animator_update_node(an, 4242, &tA, abox, &env, 0.016f, &live);
+    CHECK(mf_css_animator_update_node(an, 4242, &tB, abox, &env, 0.1f, &live));
+    CHECK(mf_css_animator_update_node(an, 4242, &tB, abox, &env, 0.1f, &live));
+    CHECK_NEAR(live.opacity, 0.6f, 0.05f);
+    CHECK_NEAR(live.bg_color.srgb.r, 1.0f, 1e-3f); /* bg_color was NOT filtered -> snapped immediately! */
+    CHECK(!mf_css_animator_is_reduced_motion(an));
+    mf_css_animator_set_reduced_motion(an, true);
+    CHECK(mf_css_animator_is_reduced_motion(an));
+
+    /* styleInherit: white-space inherits even when child has UA overflow_wrap=1 */
+    MfCssStyle parS = mf_css_style_default();
+    parS.typo.white_space = MF_CSS_WS_NOWRAP;
+    parS.explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_WHITE_SPACE);
+    MfCssStyle chS = mf_css_style_default();
+    chS.typo.overflow_wrap = MF_CSS_WRAP_BREAK_WORD;
+    mf_css_style_inherit(&chS, &parS);
+    CHECK(chS.typo.white_space == MF_CSS_WS_NOWRAP);
+    CHECK(chS.typo.overflow_wrap == MF_CSS_WRAP_BREAK_WORD);
+
+    /* 8D. Grid & Positioning regressions: auto-fit gap collapse, fr<1, reversed lines, sticky, display:none, asymmetric radius */
+    mf_css_tree_reset(tree);
+    MfCssStyle afGap = mf_css_style_default();
+    mf_css_set_display(&afGap, MF_CSS_DISPLAY_GRID);
+    mf_css_set_size(&afGap, mf_css_px(600.0f), mf_css_px(100.0f));
+    mf_css_set_gap(&afGap, mf_css_px(0.0f), mf_css_px(20.0f));
+    mf_css_set_grid_cols_repeat(&afGap, MF_CSS_REPEAT_AUTO_FIT, 0, mf_css_track_minmax(mf_css_px(120.0f), mf_css_fr(1.0f)));
+    uint32_t afgRoot = mf_css_tree_add_node(tree, MF_CSS_INVALID, &afGap);
+    MfCssStyle defItem = mf_css_style_default();
+    uint32_t afg0 = mf_css_tree_add_node(tree, afgRoot, &defItem);
+    uint32_t afg1 = mf_css_tree_add_node(tree, afgRoot, &defItem);
+    mf_css_tree_solve(tree, afgRoot, 0, 0, 600.0f, 100.0f);
+    CHECK_NEAR(mf_css_tree_get_layout(tree, afg0).border_box.w, 290.0f, 1.0f);
+    CHECK_NEAR(mf_css_tree_get_layout(tree, afg1).border_box.w, 290.0f, 1.0f);
+
+    /* W3C §11.7.1: sum(fr) < 1 does NOT stretch to fill 100% */
+    mf_css_tree_reset(tree);
+    MfCssStyle subFr = mf_css_style_default();
+    mf_css_set_display(&subFr, MF_CSS_DISPLAY_GRID);
+    mf_css_set_size(&subFr, mf_css_px(400.0f), mf_css_px(80.0f));
+    MfCssTrackSize frCols[2] = { mf_css_track_fr(0.25f), mf_css_track_fr(0.25f) };
+    mf_css_set_grid_cols(&subFr, frCols, 2);
+    uint32_t sfrRoot = mf_css_tree_add_node(tree, MF_CSS_INVALID, &subFr);
+    uint32_t sfr0 = mf_css_tree_add_node(tree, sfrRoot, &defItem);
+    uint32_t sfr1 = mf_css_tree_add_node(tree, sfrRoot, &defItem);
+    mf_css_tree_solve(tree, sfrRoot, 0, 0, 400.0f, 80.0f);
+    CHECK_NEAR(mf_css_tree_get_layout(tree, sfr0).border_box.w, 100.0f, 1.0f);
+    CHECK_NEAR(mf_css_tree_get_layout(tree, sfr1).border_box.w, 100.0f, 1.0f);
+
+    /* Reversed grid lines (4 / 2) + display:none hiding descendant + sticky in scrolled container + asymmetric radius hit-test */
+    mf_css_tree_reset(tree);
+    MfCssStyle rRootS = mf_css_style_default();
+    mf_css_set_display(&rRootS, MF_CSS_DISPLAY_GRID);
+    mf_css_set_size(&rRootS, mf_css_px(400.0f), mf_css_px(200.0f));
+    mf_css_set_grid_cols_repeat(&rRootS, MF_CSS_REPEAT_COUNT, 4, mf_css_track_px(100.0f));
+    uint32_t rr = mf_css_tree_add_node(tree, MF_CSS_INVALID, &rRootS);
+    MfCssStyle revItem = mf_css_style_default();
+    mf_css_parse_declarations_cstr("grid-column: 4 / 2; height: 40px;", &revItem, NULL);
+    uint32_t revN = mf_css_tree_add_node(tree, rr, &revItem);
+
+    MfCssStyle hideS = mf_css_style_default();
+    mf_css_set_display(&hideS, MF_CSS_DISPLAY_NONE);
+    uint32_t hideParent = mf_css_tree_add_node(tree, rr, &hideS);
+    MfCssStyle hideChildS = mf_css_style_default();
+    mf_css_set_size(&hideChildS, mf_css_px(100.0f), mf_css_px(50.0f));
+    uint32_t hideChild = mf_css_tree_add_node(tree, hideParent, &hideChildS);
+    mf_css_tree_solve(tree, rr, 0, 0, 400.0f, 200.0f);
+    MfCssLayoutResult lRev = mf_css_tree_get_layout(tree, revN);
+    CHECK(lRev.grid_col_start == 1 && lRev.grid_col_end == 3);
+    CHECK_NEAR(lRev.border_box.w, 200.0f, 0.5f);
+    CHECK(!mf_css_tree_get_layout(tree, hideChild).visible);
+
+    /* Sticky inside scrolled container */
+    mf_css_tree_reset(tree);
+    MfCssStyle scRootS = mf_css_style_default();
+    mf_css_set_size(&scRootS, mf_css_px(300.0f), mf_css_px(200.0f));
+    mf_css_set_overflow(&scRootS, MF_CSS_OVERFLOW_HIDDEN, MF_CSS_OVERFLOW_SCROLL);
+    uint32_t scr = mf_css_tree_add_node(tree, MF_CSS_INVALID, &scRootS);
+    MfCssStyle stS = mf_css_style_default();
+    mf_css_set_position(&stS, MF_CSS_POS_STICKY);
+    mf_css_set_size(&stS, mf_css_px(300.0f), mf_css_px(30.0f));
+    mf_css_set_inset(&stS, mf_css_px(10.0f), mf_css_auto(), mf_css_auto(), mf_css_auto());
+    uint32_t stk = mf_css_tree_add_node(tree, scr, &stS);
+    MfCssStyle tallS = mf_css_style_default();
+    mf_css_set_size(&tallS, mf_css_px(300.0f), mf_css_px(500.0f));
+    mf_css_tree_add_node(tree, scr, &tallS);
+    mf_css_tree_set_scroll(tree, scr, 0.0f, 120.0f);
+    mf_css_tree_solve(tree, scr, 0, 0, 300.0f, 200.0f);
+    CHECK_NEAR(mf_css_tree_get_layout(tree, stk).border_box.y, 10.0f, 1.0f);
+
+    /* Asymmetric border-radius hit-test (40px TL, 0px TR/BR/BL) */
+    mf_css_tree_reset(tree);
+    MfCssStyle arRoot = mf_css_style_default();
+    mf_css_set_size(&arRoot, mf_css_px(200.0f), mf_css_px(200.0f));
+    uint32_t arr = mf_css_tree_add_node(tree, MF_CSS_INVALID, &arRoot);
+    MfCssStyle arBox = mf_css_style_default();
+    mf_css_set_size(&arBox, mf_css_px(100.0f), mf_css_px(100.0f));
+    mf_css_set_radius(&arBox, mf_css_px(40.0f), mf_css_px(0.0f), mf_css_px(0.0f), mf_css_px(0.0f));
+    uint32_t arb = mf_css_tree_add_node(tree, arr, &arBox);
+    mf_css_tree_solve(tree, arr, 0, 0, 200.0f, 200.0f);
+    CHECK(mf_css_tree_hit_test(tree, 2.0f, 2.0f) == arr);  /* TL corner clipped outside 40px radius */
+    CHECK(mf_css_tree_hit_test(tree, 98.0f, 2.0f) == arb); /* TR corner is sharp 0px -> hits arBox! */
+
+    /* 8E. Typography regressions: pre-wrap newlines & indentation, pre line-clamp ellipsis, UTF-8 boundary */
+    float cw = 8.0f;
+    MfCssStyle preS = mf_css_style_default();
+    preS.typo.white_space = MF_CSS_WS_PRE_WRAP;
+    MfCssLineBreakResult pw = mf_css_break_lines_cstr("  indented\nline2", 1e9f, &preS.typo, mono_advance, &cw);
+    CHECK(pw.line_count == 2);
+    CHECK(pw.lines[0].start_byte == 0 && pw.lines[0].len_bytes == 10); /* leading 2 spaces preserved! */
+
+    preS.typo.white_space = MF_CSS_WS_PRE;
+    preS.typo.line_clamp = 1;
+    preS.typo.text_overflow = MF_CSS_TEXT_OVERFLOW_ELLIPSIS;
+    MfCssLineBreakResult prc = mf_css_break_lines_cstr("first\nsecond", 200.0f, &preS.typo, mono_advance, &cw);
+    CHECK(prc.line_count == 1 && prc.lines[0].truncated_ellipsis);
+
+    /* UTF-8 truncation boundary: "aé" (bytes: 61 C3 A9) into cap=3 (max 2 content bytes) must not split C3 A9 */
+    char ubuf[3];
+    size_t un = mf_css_transform_text("a\xC3\xA9", 3, MF_CSS_TEXT_TRANSFORM_UPPERCASE, ubuf, sizeof(ubuf));
+    CHECK(un == 1 && ubuf[0] == 'A' && ubuf[1] == '\0');
+
+    mf_css_animator_destroy(an);
+    free(sh);
+    mf_css_tree_destroy(tree);
+}
+
 int main(void) {
     printf("[test_css] Running comprehensive General CSS Styling & Grid Layout C-ABI suite...\n");
     test_colors();
@@ -539,6 +832,7 @@ int main(void) {
     test_typography();
     test_cascade_and_animations();
     test_safety_and_benchmarks();
+    test_memory_and_regressions();
 
     printf("[test_css] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;

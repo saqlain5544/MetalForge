@@ -36,10 +36,20 @@ extern "C" {
  *     superellipse squircles, per-side borders, analytical Gaussian erf()
  *     outer/inset box-shadows, object-fit/background-image UV solver, and
  *     composed 4x4 CSS Filter color matrices + Dual-Kawase backdrop blur.
- *   - Cascade & Animation: Specificity + state pseudo-classes + media queries
- *     + CSS custom properties (--var) + retargetable spring/cubic-bezier
- *     transitions & @keyframes wired into MetalForge's analytical anim core.
+ *   - Cascade & Animation: Compact sparse-bytecode stylesheet + custom
+ *     properties (--var) + state pseudo-classes + media queries + pooled
+ *     retargetable spring/cubic-bezier transitions & @keyframes.
  * ========================================================================= */
+
+#if defined(__cplusplus) && __cplusplus >= 201103L
+#  define MF_CSS_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#  define MF_CSS_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#else
+#  define MF_CSS_STATIC_ASSERT_CAT_(a, b) a##b
+#  define MF_CSS_STATIC_ASSERT_CAT(a, b)  MF_CSS_STATIC_ASSERT_CAT_(a, b)
+#  define MF_CSS_STATIC_ASSERT(cond, msg) typedef char MF_CSS_STATIC_ASSERT_CAT(mf_css_sa_, __LINE__)[(cond) ? 1 : -1]
+#endif
 
 #define MF_CSS_MAX_NODES             1024
 #define MF_CSS_INVALID               0xFFFFFFFFu
@@ -54,7 +64,20 @@ extern "C" {
 #define MF_CSS_MAX_CUSTOM_PROPS      64
 #define MF_CSS_MAX_RULES             128
 #define MF_CSS_MAX_ANIM_SLOTS        256
+#define MF_CSS_MAX_KEYFRAME_DEFS     32
 #define MF_CSS_MAX_LINES             128
+#define MF_CSS_SHEET_PAYLOAD_CAP     65536
+#define MF_CSS_MAX_ANIM_SNAPS        192
+#define MF_CSS_MAX_ANIM_XFORMS       64
+#define MF_CSS_MAX_ANIM_GRADS        48
+#define MF_CSS_MAX_ANIM_SHADOWS      48
+#define MF_CSS_ANIM_NO_SLOT          0xFFFFu
+
+static inline size_t mf_css_cstr_len_(const char *s) {
+    size_t n = 0;
+    if (s) { while (s[n]) n++; }
+    return n;
+}
 
 /* =========================================================================
  * 1. Property Bitmask (Cascade Merge & Inheritance Control)
@@ -167,6 +190,9 @@ MfCssColor mf_css_color_mix(MfCssColor a, MfCssColor b, float t,
  * rgb(), rgba(), hsl(), hsla(), oklch(), oklab(), transparent, currentColor,
  * and standard CSS named colors. Returns true on valid parse. */
 bool       mf_css_color_parse(const char *str, size_t len, MfCssColor *out_color);
+static inline bool mf_css_color_parse_cstr(const char *cstr, MfCssColor *out_color) {
+    return mf_css_color_parse(cstr ? cstr : "", mf_css_cstr_len_(cstr), out_color);
+}
 float      mf_css_color_contrast_wcag(MfCssColor fg, MfCssColor bg);
 float      mf_css_color_contrast_apca(MfCssColor text, MfCssColor bg);
 MfCssColor mf_css_color_ensure_contrast(MfCssColor fg, MfCssColor bg, float min_wcag_ratio);
@@ -705,6 +731,14 @@ MfCssLineBreakResult mf_css_break_lines(const char *utf8,
                                         const MfCssTypography *typo,
                                         MfCssTextAdvanceFn advance_fn,
                                         void *advance_ctx);
+static inline MfCssLineBreakResult mf_css_break_lines_cstr(const char *utf8_cstr,
+                                                           float max_width,
+                                                           const MfCssTypography *typo,
+                                                           MfCssTextAdvanceFn advance_fn,
+                                                           void *advance_ctx) {
+    return mf_css_break_lines(utf8_cstr ? utf8_cstr : "", mf_css_cstr_len_(utf8_cstr),
+                              max_width, typo, advance_fn, advance_ctx);
+}
 
 /* Apply CSS text-transform (UPPERCASE / LOWERCASE / CAPITALIZE) into out_buf */
 size_t mf_css_transform_text(const char *utf8, size_t len,
@@ -1015,10 +1049,10 @@ typedef struct {
     uint64_t selector_hash;  /* Primary tag/class/id hash (0 = universal `*`) */
     uint64_t selector_hash2; /* Optional secondary compound hash (e.g. `.tab.active` or `button.cta`) */
     uint32_t state_mask;     /* Required MfCssStateFlags */
-    uint32_t specificity;   /* (id << 16) | (class_pseudo << 8) | tag */
-    float    media_min_w;   /* <= 0 => no min-width constraint */
-    float    media_max_w;   /* <= 0 => no max-width constraint */
-    int8_t   media_dark;    /* -1 = any, 0 = light only, 1 = dark only */
+    uint32_t specificity;    /* (id << 16) | (class_pseudo << 8) | tag */
+    float    media_min_w;    /* <= 0 => no min-width constraint */
+    float    media_max_w;    /* <= 0 => no max-width constraint */
+    int8_t   media_dark;     /* -1 = any, 0 = light only, 1 = dark only */
     int8_t   media_reduced_motion; /* -1 = any, 0 = no-pref, 1 = reduce */
     MfCssStyle style;
 } MfCssRule;
@@ -1031,11 +1065,31 @@ typedef struct {
     uint8_t     kind; /* 0=empty, 1=color, 2=length, 3=scalar */
 } MfCssCustomProp;
 
+/* Compact sparse rule header (~56 B); declared property values are packed into `payload`. */
 typedef struct {
-    MfCssRule       rules[MF_CSS_MAX_RULES];
-    uint32_t        rule_count;
+    uint64_t selector_hash;
+    uint64_t selector_hash2;
+    uint64_t selector_hash3;
+    uint64_t inherit_mask;
+    uint32_t state_mask;
+    uint32_t specificity;
+    float    media_min_w;
+    float    media_max_w;
+    uint32_t payload_offset;
+    uint16_t payload_len;
+    int8_t   media_dark;
+    int8_t   media_reduced_motion;
+} MfCssRuleHeader;
+
+/* Self-contained, zero-GC sparse stylesheet (~77 KB vs 527 KB previously — 6.8x smaller). */
+typedef struct {
+    MfCssRuleHeader rule_headers[MF_CSS_MAX_RULES];
     MfCssCustomProp vars[MF_CSS_MAX_CUSTOM_PROPS];
+    uint32_t        rule_count;
     uint32_t        var_count;
+    uint32_t        payload_used;
+    uint32_t        _pad;
+    uint8_t         payload[MF_CSS_SHEET_PAYLOAD_CAP];
 } MfCssStyleSheet;
 
 uint64_t mf_css_hash_str(const char *s);
@@ -1047,6 +1101,7 @@ bool     mf_css_sheet_set_var_scalar(MfCssStyleSheet *sheet, const char *name, f
 bool     mf_css_sheet_get_var_color(const MfCssStyleSheet *sheet, const char *name, MfCssColor *out_val);
 bool     mf_css_sheet_get_var_length(const MfCssStyleSheet *sheet, const char *name, MfCssLength *out_val);
 bool     mf_css_sheet_get_var_scalar(const MfCssStyleSheet *sheet, const char *name, float *out_val);
+size_t   mf_css_sheet_memory_bytes(const MfCssStyleSheet *sheet);
 
 /* Resolves matching rules from `sheet` sorted by (specificity, source order)
  * onto `base_style`, filtered by `selector_hashes`, `state_flags`, and `env`. */
@@ -1067,44 +1122,95 @@ typedef struct {
 } MfCssKeyframe;
 
 typedef struct {
+    MfCssBoxShadow shadows[MF_CSS_MAX_SHADOWS];
+    uint32_t       count;
+} MfCssShadowList;
+
+/* Compact animatable style snapshot (~728 B vs 4,040 B full MfCssStyle). */
+typedef struct {
+    uint64_t            explicit_mask;
+    float               opacity;
+    float               corner_squircle;
+    float               font_weight;
+    float               letter_spacing;
+    float               word_spacing;
+    MfCssColor          bg_color;
+    MfCssColor          typo_color;
+    MfCssLength         font_size;
+    MfCssLength         width;
+    MfCssLength         height;
+    MfCssLength         row_gap;
+    MfCssLength         col_gap;
+    MfCssLength         padding[4];
+    MfCssLength         margin[4];
+    MfCssLength         inset[4];
+    MfCssLength         border_radius[4];
+    float               border_width[4];
+    MfCssColor          border_color[4];
+    MfCssFilter         filter;
+    MfCssBackdropFilter backdrop_filter;
+    uint16_t            xform_idx;
+    uint16_t            grad_idx;
+    uint16_t            shadow_idx;
+    uint8_t             display;
+    uint8_t             visibility;
+} MfCssAnimSnap;
+
+typedef struct {
     uint32_t      id;
-    MfCssKeyframe frames[MF_CSS_MAX_KEYFRAMES];
-    uint32_t      frame_count;
+    float         frame_offsets[MF_CSS_MAX_KEYFRAMES];
+    MfCssTimingFn frame_timings[MF_CSS_MAX_KEYFRAMES];
+    uint16_t      frame_snaps[MF_CSS_MAX_KEYFRAMES];
+    uint8_t       frame_count;
     bool          used;
+    uint8_t       _pad[2];
 } MfCssKeyframes;
 
-#define MF_CSS_MAX_KEYFRAME_DEFS 32
-
 typedef struct {
-    uint64_t   node_key;
-    MfCssStyle current;
-    MfCssStyle from;
-    MfCssStyle target;
-    float      trans_elapsed;
-    float      trans_duration;
-    float      trans_delay;
+    uint64_t      node_key;
+    float         trans_elapsed;
+    float         trans_duration;
+    float         trans_delay;
+    float         last_eased;
     MfCssTimingFn trans_timing;
-    MfSpring1D spring_t; /* Analytical anim.zig spring driving [0..1] or retargets */
-    bool       trans_active;
-    float      anim_elapsed;
-    uint32_t   anim_kf_id;
-    uint32_t   last_seen_frame;
-    bool       used;
+    MfSpring1D    spring_t;
+    float         anim_elapsed;
+    uint32_t      anim_kf_id;
+    uint32_t      last_seen_frame;
+    uint16_t      target_snap;
+    uint16_t      from_snap;
+    uint8_t       trans_prop;
+    bool          trans_active;
+    bool          used;
+    uint8_t       _pad;
 } MfCssAnimSlot;
 
+/* Compact pooled animator (~232 KB vs 4.16 MB previously — 18x smaller). */
 typedef struct {
-    MfCssAnimSlot  slots[MF_CSS_MAX_ANIM_SLOTS];
-    MfCssKeyframes keyframe_defs[MF_CSS_MAX_KEYFRAME_DEFS];
-    uint32_t       next_kf_id;
-    uint32_t       frame_counter;
-    bool           reduced_motion;
-    bool           any_active;
+    bool            reduced_motion; /* Offset 0: safe for direct reads by MFCssRenderer */
+    bool            any_active;
+    uint8_t         _pad0[2];
+    uint32_t        next_kf_id;
+    uint32_t        frame_counter;
+    uint32_t        _pad1;
+    MfCssAnimSlot   slots[MF_CSS_MAX_ANIM_SLOTS];
+    MfCssKeyframes  keyframe_defs[MF_CSS_MAX_KEYFRAME_DEFS];
+    MfCssAnimSnap   snaps[MF_CSS_MAX_ANIM_SNAPS];
+    MfCssTransform  xforms[MF_CSS_MAX_ANIM_XFORMS];
+    MfCssGradient   grads[MF_CSS_MAX_ANIM_GRADS];
+    MfCssShadowList shadow_lists[MF_CSS_MAX_ANIM_SHADOWS];
+    uint8_t         snap_flags[MF_CSS_MAX_ANIM_SNAPS];
+    uint8_t         xform_used[MF_CSS_MAX_ANIM_XFORMS];
+    uint8_t         grad_used[MF_CSS_MAX_ANIM_GRADS];
+    uint8_t         shadow_used[MF_CSS_MAX_ANIM_SHADOWS];
 } MfCssAnimator;
 
 MfCssAnimator *mf_css_animator_create(void);
 void           mf_css_animator_destroy(MfCssAnimator *anim);
 void           mf_css_animator_init(MfCssAnimator *anim);
 void           mf_css_animator_set_reduced_motion(MfCssAnimator *anim, bool reduced_motion);
+bool           mf_css_animator_is_reduced_motion(const MfCssAnimator *anim);
+size_t         mf_css_animator_memory_bytes(const MfCssAnimator *anim);
 
 /* Registers a @keyframes definition; returns non-zero keyframes_id. */
 uint32_t mf_css_animator_register_keyframes(MfCssAnimator *anim,
@@ -1134,9 +1240,19 @@ bool mf_css_animator_end_frame(MfCssAnimator *anim);
 void     mf_css_parse_declarations(const char *css, size_t len,
                                    MfCssStyle *style,
                                    const MfCssStyleSheet *sheet);
+static inline void mf_css_parse_declarations_cstr(const char *css,
+                                                  MfCssStyle *style,
+                                                  const MfCssStyleSheet *sheet) {
+    mf_css_parse_declarations(css ? css : "", mf_css_cstr_len_(css), style, sheet);
+}
 uint32_t mf_css_parse_stylesheet(const char *css, size_t len,
                                  MfCssStyleSheet *sheet,
                                  MfCssAnimator *animator);
+static inline uint32_t mf_css_parse_stylesheet_cstr(const char *css,
+                                                    MfCssStyleSheet *sheet,
+                                                    MfCssAnimator *animator) {
+    return mf_css_parse_stylesheet(css ? css : "", mf_css_cstr_len_(css), sheet, animator);
+}
 
 /* =========================================================================
  * 12. Flat Zero-Allocation CSS Grid + Positioning + Transform Tree
@@ -1166,7 +1282,7 @@ typedef struct {
     uint16_t clip_depth;
 } MfCssPaintItem;
 
-/* Opaque/heap-friendly flat tree (zero allocations during reset/add/solve/hit-test) */
+/* Opaque/heap-friendly flat tree with content-addressed style interning */
 typedef struct MfCssTree MfCssTree;
 
 MfCssTree *mf_css_tree_create(void);
@@ -1181,6 +1297,9 @@ uint32_t mf_css_tree_add_node(MfCssTree *tree, uint32_t parent_id, const MfCssSt
 
 /* Attach optional UTF-8 text payload (pointer must remain valid during solve/render). */
 void mf_css_tree_set_text(MfCssTree *tree, uint32_t node_id, const char *utf8, size_t len);
+static inline void mf_css_tree_set_text_cstr(MfCssTree *tree, uint32_t node_id, const char *utf8_cstr) {
+    mf_css_tree_set_text(tree, node_id, utf8_cstr, mf_css_cstr_len_(utf8_cstr));
+}
 const char *mf_css_tree_get_text(const MfCssTree *tree, uint32_t node_id, size_t *out_len);
 
 /* Set scroll offset on overflow:scroll/auto containers & query solved scrollable content size. */
@@ -1198,8 +1317,10 @@ bool mf_css_tree_set_style(MfCssTree *tree, uint32_t node_id, const MfCssStyle *
 const MfCssStyle *mf_css_tree_get_style(const MfCssTree *tree, uint32_t node_id);
 const MfCssStyle *mf_css_tree_get_computed_style(const MfCssTree *tree, uint32_t node_id);
 
-/* Tree topology accessors (used by GPU renderer & tests). */
+/* Tree topology & memory introspection accessors (used by GPU renderer & tests). */
 uint32_t mf_css_tree_node_count(const MfCssTree *tree);
+uint32_t mf_css_tree_unique_style_count(const MfCssTree *tree);
+size_t   mf_css_tree_memory_bytes(const MfCssTree *tree);
 uint32_t mf_css_tree_parent(const MfCssTree *tree, uint32_t node_id);
 uint32_t mf_css_tree_first_child(const MfCssTree *tree, uint32_t node_id);
 uint32_t mf_css_tree_next_sibling(const MfCssTree *tree, uint32_t node_id);
@@ -1243,6 +1364,10 @@ static inline void mf_css_set_margin_all(MfCssStyle *s, MfCssLength v) {
     s->margin[0] = s->margin[1] = s->margin[2] = s->margin[3] = v;
     s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_MARGIN);
 }
+static inline void mf_css_set_margin(MfCssStyle *s, MfCssLength t, MfCssLength r, MfCssLength b, MfCssLength l) {
+    s->margin[0] = t; s->margin[1] = r; s->margin[2] = b; s->margin[3] = l;
+    s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_MARGIN);
+}
 static inline void mf_css_set_inset(MfCssStyle *s, MfCssLength t, MfCssLength r, MfCssLength b, MfCssLength l) {
     s->inset[0] = t; s->inset[1] = r; s->inset[2] = b; s->inset[3] = l;
     s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_INSET);
@@ -1251,11 +1376,22 @@ static inline void mf_css_set_gap(MfCssStyle *s, MfCssLength row_gap, MfCssLengt
     s->row_gap = row_gap; s->col_gap = col_gap;
     s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_GAP);
 }
+static inline void mf_css_set_overflow(MfCssStyle *s, MfCssOverflow ox, MfCssOverflow oy) {
+    s->overflow_x = (uint32_t)ox; s->overflow_y = (uint32_t)oy;
+    s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_OVERFLOW);
+}
+static inline void mf_css_set_z_index(MfCssStyle *s, int32_t z) {
+    s->z_index = z; s->has_z_index = true;
+    s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_Z_INDEX);
+}
 static inline void mf_css_set_bg_color(MfCssStyle *s, MfCssColor col) {
     s->bg_color = col; s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_BG_COLOR);
 }
 static inline void mf_css_set_color(MfCssStyle *s, MfCssColor col) {
     s->typo.color = col; s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_COLOR);
+}
+static inline void mf_css_set_font_size(MfCssStyle *s, MfCssLength sz) {
+    s->typo.font_size = sz; s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_FONT_SIZE);
 }
 static inline void mf_css_set_border_all(MfCssStyle *s, float width, MfCssBorderStyle st, MfCssColor col) {
     for (int i = 0; i < 4; i++) {
@@ -1339,6 +1475,35 @@ static inline void mf_css_set_grid_area(MfCssStyle *s, const char *area_name) {
     s->grid_place.area_hash = area_name ? mf_css_hash_str(area_name) : 0ULL;
     s->explicit_mask |= MF_CSS_BIT(MF_CSS_PROP_GRID_PLACEMENT);
 }
+
+/* =========================================================================
+ * 14. Compile-Time C/Zig ABI Parity Guards
+ * ========================================================================= */
+MF_CSS_STATIC_ASSERT(sizeof(MfCssColor) == 40, "MfCssColor ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssLength) == 16, "MfCssLength ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssEnv) == 32, "MfCssEnv ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssTrackSize) == 36, "MfCssTrackSize ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssGridTemplate) == 624, "MfCssGridTemplate ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssGridPlacement) == 24, "MfCssGridPlacement ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssGridArea) == 16, "MfCssGridArea ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssGradient) == 392, "MfCssGradient ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssBgImage) == 92, "MfCssBgImage ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssTypography) == 256, "MfCssTypography ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssTransform) == 560, "MfCssTransform ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssStyle) == 4040, "MfCssStyle ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssRule) == 4080, "MfCssRule ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssRuleHeader) == 56, "MfCssRuleHeader ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssCustomProp) == 72, "MfCssCustomProp ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssStyleSheet) == 77328, "MfCssStyleSheet ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssKeyframe) == 4072, "MfCssKeyframe ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssShadowList) == 244, "MfCssShadowList ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssAnimSnap) == 728, "MfCssAnimSnap ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssKeyframes) == 216, "MfCssKeyframes ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssAnimSlot) == 72, "MfCssAnimSlot ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssAnimator) == 231856, "MfCssAnimator ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssLayoutResult) == 228, "MfCssLayoutResult ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssLineBreakResult) == 2576, "MfCssLineBreakResult ABI mismatch");
+MF_CSS_STATIC_ASSERT(offsetof(MfCssAnimator, reduced_motion) == 0, "MfCssAnimator.reduced_motion must stay at offset 0");
 
 #ifdef __cplusplus
 }

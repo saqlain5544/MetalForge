@@ -32,6 +32,12 @@ pub const MAX_RULES: usize = 128;
 pub const MAX_ANIM_SLOTS: usize = 256;
 pub const MAX_KEYFRAME_DEFS: usize = 32;
 pub const MAX_LINES: usize = 128;
+pub const SHEET_PAYLOAD_CAP: usize = 65536;
+pub const MAX_ANIM_SNAPS: usize = 192;
+pub const MAX_ANIM_XFORMS: usize = 64;
+pub const MAX_ANIM_GRADS: usize = 48;
+pub const MAX_ANIM_SHADOWS: usize = 48;
+pub const ANIM_NO_SLOT: u16 = 0xFFFF;
 
 // =========================================================================
 // Property Bitmask Constants
@@ -105,6 +111,188 @@ pub const PropBit = enum(u6) {
 
 pub inline fn propBit(p: PropBit) u64 {
     return @as(u64, 1) << @intFromEnum(p);
+}
+
+// =========================================================================
+// Fine-Grained Sub-Property Bitmask (Zero Shorthand-Clobber Cascade)
+// =========================================================================
+pub const SubProp = enum(u7) {
+    display = 0,
+    position = 1,
+    box_sizing = 2,
+    width = 3,
+    height = 4,
+    min_width = 5,
+    min_height = 6,
+    max_width = 7,
+    max_height = 8,
+    aspect_ratio = 9,
+    margin_top = 10,
+    margin_right = 11,
+    margin_bottom = 12,
+    margin_left = 13,
+    padding_top = 14,
+    padding_right = 15,
+    padding_bottom = 16,
+    padding_left = 17,
+    inset_top = 18,
+    inset_right = 19,
+    inset_bottom = 20,
+    inset_left = 21,
+    z_index = 22,
+    overflow_x = 23,
+    overflow_y = 24,
+    visibility = 25,
+    pointer_events = 26,
+    cursor = 27,
+    isolation = 28,
+    grid_template_cols = 29,
+    grid_template_rows = 30,
+    grid_auto_cols = 31,
+    grid_auto_rows = 32,
+    grid_auto_flow = 33,
+    row_gap = 34,
+    col_gap = 35,
+    grid_col_place = 36,
+    grid_row_place = 37,
+    grid_area = 38,
+    justify_items = 39,
+    align_items = 40,
+    justify_content = 41,
+    align_content = 42,
+    justify_self = 43,
+    align_self = 44,
+    order = 45,
+    bg_color = 46,
+    bg_gradient = 47,
+    bg_image = 48,
+    content_image = 49,
+    object_fit = 50,
+    image_rendering = 51,
+    border_w0 = 52,
+    border_w1 = 53,
+    border_w2 = 54,
+    border_w3 = 55,
+    border_c0 = 56,
+    border_c1 = 57,
+    border_c2 = 58,
+    border_c3 = 59,
+    border_s0 = 60,
+    border_s1 = 61,
+    border_s2 = 62,
+    border_s3 = 63,
+    border_r0 = 64,
+    border_r1 = 65,
+    border_r2 = 66,
+    border_r3 = 67,
+    corner_squircle = 68,
+    outline_main = 69,
+    outline_offset = 70,
+    box_shadow = 71,
+    opacity = 72,
+    blend_mode = 73,
+    filter = 74,
+    backdrop_filter = 75,
+    clip_path = 76,
+    transform = 77,
+    transform_origin = 78,
+    perspective = 79,
+    color = 80,
+    font_family = 81,
+    font_size = 82,
+    font_weight = 83,
+    font_style = 84,
+    line_height = 85,
+    letter_spacing = 86,
+    word_spacing = 87,
+    text_align = 88,
+    vertical_align = 89,
+    text_decoration = 90,
+    text_transform = 91,
+    white_space = 92,
+    overflow_wrap = 93,
+    text_overflow = 94,
+    line_clamp = 95,
+    text_shadow = 96,
+    direction = 97,
+    tabular_nums = 98,
+    optimal_wrapping = 99,
+    transitions = 100,
+    animation = 101,
+    measure_cb = 102,
+};
+
+pub inline fn subBit(p: SubProp) u128 {
+    return @as(u128, 1) << @intFromEnum(p);
+}
+
+pub fn explicitMaskToSubMask(m: u64) u128 {
+    var sm: u128 = 0;
+    if ((m & propBit(.display)) != 0) sm |= subBit(.display);
+    if ((m & propBit(.position)) != 0) sm |= subBit(.position);
+    if ((m & propBit(.box_sizing)) != 0) sm |= subBit(.box_sizing);
+    if ((m & propBit(.width)) != 0) sm |= subBit(.width);
+    if ((m & propBit(.height)) != 0) sm |= subBit(.height);
+    if ((m & propBit(.min_size)) != 0) sm |= subBit(.min_width) | subBit(.min_height);
+    if ((m & propBit(.max_size)) != 0) sm |= subBit(.max_width) | subBit(.max_height);
+    if ((m & propBit(.aspect_ratio)) != 0) sm |= subBit(.aspect_ratio);
+    if ((m & propBit(.margin)) != 0) sm |= subBit(.margin_top) | subBit(.margin_right) | subBit(.margin_bottom) | subBit(.margin_left);
+    if ((m & propBit(.padding)) != 0) sm |= subBit(.padding_top) | subBit(.padding_right) | subBit(.padding_bottom) | subBit(.padding_left);
+    if ((m & propBit(.inset)) != 0) sm |= subBit(.inset_top) | subBit(.inset_right) | subBit(.inset_bottom) | subBit(.inset_left);
+    if ((m & propBit(.z_index)) != 0) sm |= subBit(.z_index);
+    if ((m & propBit(.overflow)) != 0) sm |= subBit(.overflow_x) | subBit(.overflow_y);
+    if ((m & propBit(.visibility)) != 0) sm |= subBit(.visibility);
+    if ((m & propBit(.pointer_events)) != 0) sm |= subBit(.pointer_events);
+    if ((m & propBit(.cursor)) != 0) sm |= subBit(.cursor);
+    if ((m & propBit(.isolation)) != 0) sm |= subBit(.isolation);
+    if ((m & propBit(.grid_template_cols)) != 0) sm |= subBit(.grid_template_cols);
+    if ((m & propBit(.grid_template_rows)) != 0) sm |= subBit(.grid_template_rows);
+    if ((m & propBit(.grid_auto_tracks)) != 0) sm |= subBit(.grid_auto_cols) | subBit(.grid_auto_rows);
+    if ((m & propBit(.grid_auto_flow)) != 0) sm |= subBit(.grid_auto_flow);
+    if ((m & propBit(.gap)) != 0) sm |= subBit(.row_gap) | subBit(.col_gap);
+    if ((m & propBit(.grid_placement)) != 0) sm |= subBit(.grid_col_place) | subBit(.grid_row_place) | subBit(.grid_area);
+    if ((m & propBit(.align_container)) != 0) sm |= subBit(.justify_items) | subBit(.align_items) | subBit(.justify_content) | subBit(.align_content);
+    if ((m & propBit(.align_self)) != 0) sm |= subBit(.justify_self) | subBit(.align_self);
+    if ((m & propBit(.order)) != 0) sm |= subBit(.order);
+    if ((m & propBit(.bg_color)) != 0) sm |= subBit(.bg_color);
+    if ((m & propBit(.bg_gradient)) != 0) sm |= subBit(.bg_gradient);
+    if ((m & propBit(.bg_image)) != 0) sm |= subBit(.bg_image);
+    if ((m & propBit(.content_image)) != 0) sm |= subBit(.content_image);
+    if ((m & propBit(.object_fit)) != 0) sm |= subBit(.object_fit);
+    if ((m & propBit(.image_rendering)) != 0) sm |= subBit(.image_rendering);
+    if ((m & propBit(.border_width)) != 0) sm |= subBit(.border_w0) | subBit(.border_w1) | subBit(.border_w2) | subBit(.border_w3);
+    if ((m & propBit(.border_color)) != 0) sm |= subBit(.border_c0) | subBit(.border_c1) | subBit(.border_c2) | subBit(.border_c3);
+    if ((m & propBit(.border_style)) != 0) sm |= subBit(.border_s0) | subBit(.border_s1) | subBit(.border_s2) | subBit(.border_s3);
+    if ((m & propBit(.border_radius)) != 0) sm |= subBit(.border_r0) | subBit(.border_r1) | subBit(.border_r2) | subBit(.border_r3);
+    if ((m & propBit(.corner_squircle)) != 0) sm |= subBit(.corner_squircle);
+    if ((m & propBit(.outline)) != 0) sm |= subBit(.outline_main) | subBit(.outline_offset);
+    if ((m & propBit(.box_shadow)) != 0) sm |= subBit(.box_shadow);
+    if ((m & propBit(.opacity)) != 0) sm |= subBit(.opacity);
+    if ((m & propBit(.blend_mode)) != 0) sm |= subBit(.blend_mode);
+    if ((m & propBit(.filter)) != 0) sm |= subBit(.filter);
+    if ((m & propBit(.backdrop_filter)) != 0) sm |= subBit(.backdrop_filter);
+    if ((m & propBit(.clip_path)) != 0) sm |= subBit(.clip_path);
+    if ((m & propBit(.transform)) != 0) sm |= subBit(.transform);
+    if ((m & propBit(.transform_origin)) != 0) sm |= subBit(.transform_origin);
+    if ((m & propBit(.perspective)) != 0) sm |= subBit(.perspective);
+    if ((m & propBit(.color)) != 0) sm |= subBit(.color);
+    if ((m & propBit(.font_family)) != 0) sm |= subBit(.font_family);
+    if ((m & propBit(.font_size)) != 0) sm |= subBit(.font_size);
+    if ((m & propBit(.font_weight)) != 0) sm |= subBit(.font_weight);
+    if ((m & propBit(.font_style)) != 0) sm |= subBit(.font_style);
+    if ((m & propBit(.line_height)) != 0) sm |= subBit(.line_height);
+    if ((m & propBit(.letter_spacing)) != 0) sm |= subBit(.letter_spacing);
+    if ((m & propBit(.word_spacing)) != 0) sm |= subBit(.word_spacing);
+    if ((m & propBit(.text_align)) != 0) sm |= subBit(.text_align);
+    if ((m & propBit(.text_decoration)) != 0) sm |= subBit(.text_decoration);
+    if ((m & propBit(.text_transform)) != 0) sm |= subBit(.text_transform);
+    if ((m & propBit(.white_space)) != 0) sm |= subBit(.white_space) | subBit(.overflow_wrap);
+    if ((m & propBit(.text_overflow)) != 0) sm |= subBit(.text_overflow) | subBit(.line_clamp);
+    if ((m & propBit(.text_shadow)) != 0) sm |= subBit(.text_shadow);
+    if ((m & propBit(.direction)) != 0) sm |= subBit(.direction);
+    if ((m & propBit(.transitions)) != 0) sm |= subBit(.transitions);
+    if ((m & propBit(.animation)) != 0) sm |= subBit(.animation);
+    return sm;
 }
 
 // =========================================================================
@@ -717,11 +905,29 @@ pub const CssCustomProp = extern struct {
     kind: u8 = 0,
 };
 
+pub const CssRuleHeader = extern struct {
+    selector_hash: u64 = 0,
+    selector_hash2: u64 = 0,
+    selector_hash3: u64 = 0,
+    inherit_mask: u64 = 0,
+    state_mask: u32 = 0,
+    specificity: u32 = 0,
+    media_min_w: f32 = 0.0,
+    media_max_w: f32 = 0.0,
+    payload_offset: u32 = 0,
+    payload_len: u16 = 0,
+    media_dark: i8 = -1,
+    media_reduced_motion: i8 = -1,
+};
+
 pub const CssStyleSheet = extern struct {
-    rules: [MAX_RULES]CssRule = @splat(.{}),
-    rule_count: u32 = 0,
+    rule_headers: [MAX_RULES]CssRuleHeader = @splat(.{}),
     vars: [MAX_CUSTOM_PROPS]CssCustomProp = @splat(.{}),
+    rule_count: u32 = 0,
     var_count: u32 = 0,
+    payload_used: u32 = 0,
+    _pad: u32 = 0,
+    payload: [SHEET_PAYLOAD_CAP]u8 = @splat(0),
 };
 
 pub const CssKeyframe = extern struct {
@@ -730,37 +936,86 @@ pub const CssKeyframe = extern struct {
     timing: CssTimingFn = .{},
 };
 
+pub const CssShadowList = extern struct {
+    shadows: [MAX_SHADOWS]CssBoxShadow = @splat(.{}),
+    count: u32 = 0,
+};
+
+pub const CssAnimSnap = extern struct {
+    explicit_mask: u64 = 0,
+    opacity: f32 = 1.0,
+    corner_squircle: f32 = 2.0,
+    font_weight: f32 = 400.0,
+    letter_spacing: f32 = 0.0,
+    word_spacing: f32 = 0.0,
+    bg_color: CssColor = .{},
+    typo_color: CssColor = .{},
+    font_size: CssLength = .{ .unit = @intFromEnum(Unit.px), .value = 14.0 },
+    width: CssLength = .{},
+    height: CssLength = .{},
+    row_gap: CssLength = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 },
+    col_gap: CssLength = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 },
+    padding: [4]CssLength = @splat(.{ .unit = @intFromEnum(Unit.px), .value = 0.0 }),
+    margin: [4]CssLength = @splat(.{ .unit = @intFromEnum(Unit.px), .value = 0.0 }),
+    inset: [4]CssLength = @splat(.{}),
+    border_radius: [4]CssLength = @splat(.{ .unit = @intFromEnum(Unit.px), .value = 0.0 }),
+    border_width: [4]f32 = .{ 0, 0, 0, 0 },
+    border_color: [4]CssColor = @splat(.{}),
+    filter: CssFilter = .{},
+    backdrop_filter: CssBackdropFilter = .{},
+    xform_idx: u16 = ANIM_NO_SLOT,
+    grad_idx: u16 = ANIM_NO_SLOT,
+    shadow_idx: u16 = ANIM_NO_SLOT,
+    display: u8 = @intFromEnum(Display.block),
+    visibility: u8 = @intFromEnum(Visibility.visible),
+};
+
 pub const CssKeyframes = extern struct {
     id: u32 = 0,
-    frames: [MAX_KEYFRAMES]CssKeyframe = @splat(.{}),
-    frame_count: u32 = 0,
+    frame_offsets: [MAX_KEYFRAMES]f32 = @splat(0.0),
+    frame_timings: [MAX_KEYFRAMES]CssTimingFn = @splat(.{}),
+    frame_snaps: [MAX_KEYFRAMES]u16 = @splat(ANIM_NO_SLOT),
+    frame_count: u8 = 0,
     used: bool = false,
+    _pad: [2]u8 = .{ 0, 0 },
 };
 
 pub const CssAnimSlot = extern struct {
     node_key: u64 = 0,
-    current: CssStyle = .{},
-    from: CssStyle = .{},
-    target: CssStyle = .{},
     trans_elapsed: f32 = 0.0,
     trans_duration: f32 = 0.0,
     trans_delay: f32 = 0.0,
+    last_eased: f32 = 1.0,
     trans_timing: CssTimingFn = .{},
     spring_t: Spring1D = .{},
-    trans_active: bool = false,
     anim_elapsed: f32 = 0.0,
     anim_kf_id: u32 = 0,
     last_seen_frame: u32 = 0,
+    target_snap: u16 = ANIM_NO_SLOT,
+    from_snap: u16 = ANIM_NO_SLOT,
+    trans_prop: u8 = 0,
+    trans_active: bool = false,
     used: bool = false,
+    _pad: u8 = 0,
 };
 
 pub const CssAnimator = extern struct {
-    slots: [MAX_ANIM_SLOTS]CssAnimSlot = @splat(.{}),
-    keyframe_defs: [MAX_KEYFRAME_DEFS]CssKeyframes = @splat(.{}),
-    next_kf_id: u32 = 1,
-    frame_counter: u32 = 0,
     reduced_motion: bool = false,
     any_active: bool = false,
+    _pad0: [2]u8 = .{ 0, 0 },
+    next_kf_id: u32 = 1,
+    frame_counter: u32 = 0,
+    _pad1: u32 = 0,
+    slots: [MAX_ANIM_SLOTS]CssAnimSlot = @splat(.{}),
+    keyframe_defs: [MAX_KEYFRAME_DEFS]CssKeyframes = @splat(.{}),
+    snaps: [MAX_ANIM_SNAPS]CssAnimSnap = @splat(.{}),
+    xforms: [MAX_ANIM_XFORMS]CssTransform = @splat(.{}),
+    grads: [MAX_ANIM_GRADS]CssGradient = @splat(.{}),
+    shadow_lists: [MAX_ANIM_SHADOWS]CssShadowList = @splat(.{}),
+    snap_flags: [MAX_ANIM_SNAPS]u8 = @splat(0),
+    xform_used: [MAX_ANIM_XFORMS]u8 = @splat(0),
+    grad_used: [MAX_ANIM_GRADS]u8 = @splat(0),
+    shadow_used: [MAX_ANIM_SHADOWS]u8 = @splat(0),
 };
 
 pub const CssLayoutResult = extern struct {
@@ -787,6 +1042,35 @@ pub const CssPaintItem = extern struct {
     tree_order: u32 = 0,
     clip_depth: u16 = 0,
 };
+
+comptime {
+    // Compile-time C/Zig ABI parity locks (must match MF_CSS_STATIC_ASSERT in include/mf_css.h)
+    if (@sizeOf(CssColor) != 40) @compileError("CssColor ABI size mismatch");
+    if (@sizeOf(CssLength) != 16) @compileError("CssLength ABI size mismatch");
+    if (@sizeOf(CssEnv) != 32) @compileError("CssEnv ABI size mismatch");
+    if (@sizeOf(CssTrackSize) != 36) @compileError("CssTrackSize ABI size mismatch");
+    if (@sizeOf(CssGridTemplate) != 624) @compileError("CssGridTemplate ABI size mismatch");
+    if (@sizeOf(CssGridPlacement) != 24) @compileError("CssGridPlacement ABI size mismatch");
+    if (@sizeOf(CssGridArea) != 16) @compileError("CssGridArea ABI size mismatch");
+    if (@sizeOf(CssGradient) != 392) @compileError("CssGradient ABI size mismatch");
+    if (@sizeOf(CssBgImage) != 92) @compileError("CssBgImage ABI size mismatch");
+    if (@sizeOf(CssTypography) != 256) @compileError("CssTypography ABI size mismatch");
+    if (@sizeOf(CssTransform) != 560) @compileError("CssTransform ABI size mismatch");
+    if (@sizeOf(CssStyle) != 4040) @compileError("CssStyle ABI size mismatch");
+    if (@sizeOf(CssRule) != 4080) @compileError("CssRule ABI size mismatch");
+    if (@sizeOf(CssRuleHeader) != 56) @compileError("CssRuleHeader ABI size mismatch");
+    if (@sizeOf(CssCustomProp) != 72) @compileError("CssCustomProp ABI size mismatch");
+    if (@sizeOf(CssStyleSheet) != 77328) @compileError("CssStyleSheet ABI size mismatch");
+    if (@sizeOf(CssKeyframe) != 4072) @compileError("CssKeyframe ABI size mismatch");
+    if (@sizeOf(CssShadowList) != 244) @compileError("CssShadowList ABI size mismatch");
+    if (@sizeOf(CssAnimSnap) != 728) @compileError("CssAnimSnap ABI size mismatch");
+    if (@sizeOf(CssKeyframes) != 216) @compileError("CssKeyframes ABI size mismatch");
+    if (@sizeOf(CssAnimSlot) != 72) @compileError("CssAnimSlot ABI size mismatch");
+    if (@sizeOf(CssAnimator) != 231856) @compileError("CssAnimator ABI size mismatch");
+    if (@offsetOf(CssAnimator, "reduced_motion") != 0) @compileError("CssAnimator.reduced_motion must be at offset 0");
+    if (@sizeOf(CssLayoutResult) != 228) @compileError("CssLayoutResult ABI size mismatch");
+    if (@sizeOf(CssLineBreakResult) != 2576) @compileError("CssLineBreakResult ABI size mismatch");
+}
 
 // =========================================================================
 // Safe Math & Hashing Helpers
@@ -1036,6 +1320,7 @@ const ParsedNum = struct {
     is_pct: bool,
     is_rad: bool,
     is_turn: bool,
+    is_grad: bool,
     next: usize,
 };
 
@@ -1043,6 +1328,11 @@ fn parseCssNum(s: []const u8, idx_in: usize) ?ParsedNum {
     var i = idx_in;
     while (i < s.len and (s[i] == ' ' or s[i] == '\t' or s[i] == ',' or s[i] == '/')) i += 1;
     if (i >= s.len) return null;
+    if (i + 4 <= s.len and asciiLowerEq(s[i .. i + 4], "none") and
+        (i + 4 == s.len or s[i + 4] == ' ' or s[i + 4] == '\t' or s[i + 4] == ',' or s[i + 4] == '/'))
+    {
+        return .{ .val = 0.0, .is_pct = false, .is_rad = false, .is_turn = false, .is_grad = false, .next = i + 4 };
+    }
     const start = i;
     if (s[i] == '+' or s[i] == '-') i += 1;
     var has_digit = false;
@@ -1058,11 +1348,23 @@ fn parseCssNum(s: []const u8, idx_in: usize) ?ParsedNum {
         }
     }
     if (!has_digit) return null;
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        const exp_start = i;
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        var ed: usize = 0;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') {
+            ed += 1;
+            i += 1;
+        }
+        if (ed == 0) i = exp_start;
+    }
     const num_str = s[start..i];
     const val = std.fmt.parseFloat(f32, num_str) catch return null;
     var is_pct = false;
     var is_rad = false;
     var is_turn = false;
+    var is_grad = false;
     if (i < s.len and s[i] == '%') {
         is_pct = true;
         i += 1;
@@ -1074,13 +1376,17 @@ fn parseCssNum(s: []const u8, idx_in: usize) ?ParsedNum {
     } else if (i + 4 <= s.len and asciiLowerEq(s[i .. i + 4], "turn")) {
         is_turn = true;
         i += 4;
+    } else if (i + 4 <= s.len and asciiLowerEq(s[i .. i + 4], "grad")) {
+        is_grad = true;
+        i += 4;
     }
-    return .{ .val = val, .is_pct = is_pct, .is_rad = is_rad, .is_turn = is_turn, .next = i };
+    return .{ .val = val, .is_pct = is_pct, .is_rad = is_rad, .is_turn = is_turn, .is_grad = is_grad, .next = i };
 }
 
 fn parseAngleDeg(n: ParsedNum) f32 {
     if (n.is_rad) return n.val * (180.0 / math.pi);
     if (n.is_turn) return n.val * 360.0;
+    if (n.is_grad) return n.val * 0.9;
     return n.val;
 }
 
@@ -1157,6 +1463,8 @@ pub fn colorParse(raw: []const u8) ?CssColor {
     const n1 = parseCssNum(args, n0.next) orelse return null;
     const n2 = parseCssNum(args, n1.next) orelse return null;
     const n3 = parseCssNum(args, n2.next);
+    const tail_pos = if (n3) |a| a.next else n2.next;
+    if (trimWs(args[tail_pos..]).len != 0) return null;
     const alpha: f32 = if (n3) |a| (if (a.is_pct) a.val * 0.01 else a.val) else 1.0;
 
     if (asciiLowerEq(fname, "rgb") or asciiLowerEq(fname, "rgba")) {
@@ -1869,154 +2177,286 @@ pub fn mat4Lerp(a: CssMat4, b: CssMat4, t_in: f32) CssMat4 {
 // 6. Style Default, Cascade Merge, Inheritance & Style Interpolation
 // =========================================================================
 pub fn styleDefault() CssStyle {
-    var s = CssStyle{};
+    var s = std.mem.zeroes(CssStyle);
+    s.display = @intFromEnum(Display.block);
+    s.position = @intFromEnum(Position.static);
+    s.box_sizing = @intFromEnum(BoxSizing.border_box);
+    s.overflow_x = @intFromEnum(Overflow.visible);
+    s.overflow_y = @intFromEnum(Overflow.visible);
+    s.visibility = @intFromEnum(Visibility.visible);
+    s.min_width = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    s.min_height = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    s.max_width = .{ .unit = @intFromEnum(Unit.none) };
+    s.max_height = .{ .unit = @intFromEnum(Unit.none) };
+    for (0..4) |i| {
+        s.margin[i] = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+        s.padding[i] = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+        s.border_radius[i] = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    }
+    for (0..MAX_TEMPLATE_TRACKS) |i| {
+        s.grid_cols.tracks[i].kind = @intFromEnum(TrackKind.auto);
+        s.grid_rows.tracks[i].kind = @intFromEnum(TrackKind.auto);
+    }
+    s.grid_cols.repeat_track.kind = @intFromEnum(TrackKind.auto);
+    s.grid_rows.repeat_track.kind = @intFromEnum(TrackKind.auto);
+    s.grid_auto_cols.kind = @intFromEnum(TrackKind.auto);
+    s.grid_auto_rows.kind = @intFromEnum(TrackKind.auto);
+    s.row_gap = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    s.col_gap = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    s.justify_items = @intFromEnum(Align.stretch);
+    s.align_items = @intFromEnum(Align.stretch);
+    s.justify_content = @intFromEnum(Align.start);
+    s.align_content = @intFromEnum(Align.start);
+    s.justify_self = @intFromEnum(Align.auto);
+    s.align_self = @intFromEnum(Align.auto);
+    s.bg_color = colorTransparent();
+    s.bg_gradient.angle_deg = 180.0;
+    s.bg_gradient.center_x = 0.5;
+    s.bg_gradient.center_y = 0.5;
+    s.bg_gradient.interp_space = @intFromEnum(ColorSpace.oklab);
+    for (0..MAX_GRADIENT_STOPS) |i| {
+        s.bg_gradient.stops[i].color.space = @intFromEnum(ColorSpace.transparent);
+        s.bg_gradient.stops[i].position = -1.0;
+    }
+    s.bg_image.origin = 1;
+    s.bg_image.pos_x = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.bg_image.pos_y = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.object_pos_x = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.object_pos_y = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    for (0..4) |i| s.border_color[i].space = @intFromEnum(ColorSpace.transparent);
+    s.corner_squircle = 2.0;
+    s.outline.color.space = @intFromEnum(ColorSpace.transparent);
+    for (0..MAX_SHADOWS) |i| s.shadows[i].color.space = @intFromEnum(ColorSpace.transparent);
+    s.opacity = 1.0;
+    s.filter.brightness = 1.0;
+    s.filter.contrast = 1.0;
+    s.filter.saturate = 1.0;
+    s.filter.drop_shadow_color.space = @intFromEnum(ColorSpace.transparent);
+    s.backdrop_filter.saturate = 1.0;
+    s.backdrop_filter.brightness = 1.0;
+    for (0..MAX_TRANSFORM_OPS) |i| {
+        s.transform.ops[i].x = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+        s.transform.ops[i].y = .{ .unit = @intFromEnum(Unit.px), .value = 0.0 };
+    }
+    s.transform.origin_x = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.transform.origin_y = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.transform.perspective_ox = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.transform.perspective_oy = .{ .unit = @intFromEnum(Unit.percent), .value = 50.0 };
+    s.transform.raw_matrix = .{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
     s.typo.color = colorHex(0x0F172A, 1.0);
     s.typo.color.flags = 0; // Unspecified default: inherits unless explicitly assigned or masked
-    s.bg_color = colorTransparent();
+    s.typo.font_size = .{ .unit = @intFromEnum(Unit.px), .value = 14.0 };
+    s.typo.font_weight = 400.0;
+    s.typo.line_height = 1.45;
+    s.typo.text_decoration_color.space = @intFromEnum(ColorSpace.transparent);
+    s.typo.text_decoration_thickness = 1.25;
+    s.typo.optimal_wrapping = true;
+    s.typo.text_shadow.color.space = @intFromEnum(ColorSpace.transparent);
+    for (0..MAX_TRANSITIONS) |i| {
+        s.transitions[i].duration = 0.25;
+        s.transitions[i].timing = .{ .kind = @intFromEnum(TimingKind.ease_default), .p0 = 0.25, .p1 = 0.1, .p2 = 0.25, .p3 = 1.0 };
+    }
+    s.animation.iteration_count = 1.0;
+    s.animation.timing = .{ .kind = @intFromEnum(TimingKind.ease_default), .p0 = 0.25, .p1 = 0.1, .p2 = 0.25, .p3 = 1.0 };
     return s;
 }
 
-pub fn styleMerge(dst: *CssStyle, ov: *const CssStyle) void {
-    const m = ov.explicit_mask;
-    if (m == 0) return;
+pub fn styleMergeSubMask(dst: *CssStyle, ov: *const CssStyle, sm: u128) void {
+    if (sm == 0 and ov.inherit_mask == 0) return;
 
-    if ((m & propBit(.display)) != 0) dst.display = ov.display;
-    if ((m & propBit(.position)) != 0) dst.position = ov.position;
-    if ((m & propBit(.box_sizing)) != 0) dst.box_sizing = ov.box_sizing;
-    if ((m & propBit(.width)) != 0) dst.width = ov.width;
-    if ((m & propBit(.height)) != 0) dst.height = ov.height;
-    if ((m & propBit(.min_size)) != 0) {
-        dst.min_width = ov.min_width;
-        dst.min_height = ov.min_height;
-    }
-    if ((m & propBit(.max_size)) != 0) {
-        dst.max_width = ov.max_width;
-        dst.max_height = ov.max_height;
-    }
-    if ((m & propBit(.aspect_ratio)) != 0) dst.aspect_ratio = ov.aspect_ratio;
-    if ((m & propBit(.margin)) != 0) dst.margin = ov.margin;
-    if ((m & propBit(.padding)) != 0) dst.padding = ov.padding;
-    if ((m & propBit(.inset)) != 0) dst.inset = ov.inset;
-    if ((m & propBit(.z_index)) != 0) {
+    if ((sm & subBit(.display)) != 0) { dst.display = ov.display; dst.explicit_mask |= propBit(.display); }
+    if ((sm & subBit(.position)) != 0) { dst.position = ov.position; dst.explicit_mask |= propBit(.position); }
+    if ((sm & subBit(.box_sizing)) != 0) { dst.box_sizing = ov.box_sizing; dst.explicit_mask |= propBit(.box_sizing); }
+    if ((sm & subBit(.width)) != 0) { dst.width = ov.width; dst.explicit_mask |= propBit(.width); }
+    if ((sm & subBit(.height)) != 0) { dst.height = ov.height; dst.explicit_mask |= propBit(.height); }
+    if ((sm & subBit(.min_width)) != 0) { dst.min_width = ov.min_width; dst.explicit_mask |= propBit(.min_size); }
+    if ((sm & subBit(.min_height)) != 0) { dst.min_height = ov.min_height; dst.explicit_mask |= propBit(.min_size); }
+    if ((sm & subBit(.max_width)) != 0) { dst.max_width = ov.max_width; dst.explicit_mask |= propBit(.max_size); }
+    if ((sm & subBit(.max_height)) != 0) { dst.max_height = ov.max_height; dst.explicit_mask |= propBit(.max_size); }
+    if ((sm & subBit(.aspect_ratio)) != 0) { dst.aspect_ratio = ov.aspect_ratio; dst.explicit_mask |= propBit(.aspect_ratio); }
+    if ((sm & subBit(.margin_top)) != 0) { dst.margin[0] = ov.margin[0]; dst.explicit_mask |= propBit(.margin); }
+    if ((sm & subBit(.margin_right)) != 0) { dst.margin[1] = ov.margin[1]; dst.explicit_mask |= propBit(.margin); }
+    if ((sm & subBit(.margin_bottom)) != 0) { dst.margin[2] = ov.margin[2]; dst.explicit_mask |= propBit(.margin); }
+    if ((sm & subBit(.margin_left)) != 0) { dst.margin[3] = ov.margin[3]; dst.explicit_mask |= propBit(.margin); }
+    if ((sm & subBit(.padding_top)) != 0) { dst.padding[0] = ov.padding[0]; dst.explicit_mask |= propBit(.padding); }
+    if ((sm & subBit(.padding_right)) != 0) { dst.padding[1] = ov.padding[1]; dst.explicit_mask |= propBit(.padding); }
+    if ((sm & subBit(.padding_bottom)) != 0) { dst.padding[2] = ov.padding[2]; dst.explicit_mask |= propBit(.padding); }
+    if ((sm & subBit(.padding_left)) != 0) { dst.padding[3] = ov.padding[3]; dst.explicit_mask |= propBit(.padding); }
+    if ((sm & subBit(.inset_top)) != 0) { dst.inset[0] = ov.inset[0]; dst.explicit_mask |= propBit(.inset); }
+    if ((sm & subBit(.inset_right)) != 0) { dst.inset[1] = ov.inset[1]; dst.explicit_mask |= propBit(.inset); }
+    if ((sm & subBit(.inset_bottom)) != 0) { dst.inset[2] = ov.inset[2]; dst.explicit_mask |= propBit(.inset); }
+    if ((sm & subBit(.inset_left)) != 0) { dst.inset[3] = ov.inset[3]; dst.explicit_mask |= propBit(.inset); }
+    if ((sm & subBit(.z_index)) != 0) {
         dst.z_index = ov.z_index;
         dst.has_z_index = ov.has_z_index;
+        dst.explicit_mask |= propBit(.z_index);
     }
-    if ((m & propBit(.overflow)) != 0) {
-        dst.overflow_x = ov.overflow_x;
-        dst.overflow_y = ov.overflow_y;
+    if ((sm & subBit(.overflow_x)) != 0) { dst.overflow_x = ov.overflow_x; dst.explicit_mask |= propBit(.overflow); }
+    if ((sm & subBit(.overflow_y)) != 0) { dst.overflow_y = ov.overflow_y; dst.explicit_mask |= propBit(.overflow); }
+    if ((sm & subBit(.visibility)) != 0) { dst.visibility = ov.visibility; dst.explicit_mask |= propBit(.visibility); }
+    if ((sm & subBit(.pointer_events)) != 0) { dst.pointer_events = ov.pointer_events; dst.explicit_mask |= propBit(.pointer_events); }
+    if ((sm & subBit(.cursor)) != 0) { dst.cursor = ov.cursor; dst.explicit_mask |= propBit(.cursor); }
+    if ((sm & subBit(.isolation)) != 0) { dst.isolation = ov.isolation; dst.explicit_mask |= propBit(.isolation); }
+    if ((sm & subBit(.grid_template_cols)) != 0) { dst.grid_cols = ov.grid_cols; dst.explicit_mask |= propBit(.grid_template_cols); }
+    if ((sm & subBit(.grid_template_rows)) != 0) { dst.grid_rows = ov.grid_rows; dst.explicit_mask |= propBit(.grid_template_rows); }
+    if ((sm & subBit(.grid_auto_cols)) != 0) { dst.grid_auto_cols = ov.grid_auto_cols; dst.explicit_mask |= propBit(.grid_auto_tracks); }
+    if ((sm & subBit(.grid_auto_rows)) != 0) { dst.grid_auto_rows = ov.grid_auto_rows; dst.explicit_mask |= propBit(.grid_auto_tracks); }
+    if ((sm & subBit(.grid_auto_flow)) != 0) { dst.grid_auto_flow = ov.grid_auto_flow; dst.explicit_mask |= propBit(.grid_auto_flow); }
+    if ((sm & subBit(.row_gap)) != 0) { dst.row_gap = ov.row_gap; dst.explicit_mask |= propBit(.gap); }
+    if ((sm & subBit(.col_gap)) != 0) { dst.col_gap = ov.col_gap; dst.explicit_mask |= propBit(.gap); }
+    if ((sm & subBit(.grid_col_place)) != 0) {
+        dst.grid_place.col_start = ov.grid_place.col_start;
+        dst.grid_place.col_end = ov.grid_place.col_end;
+        dst.grid_place.col_span = ov.grid_place.col_span;
+        dst.explicit_mask |= propBit(.grid_placement);
     }
-    if ((m & propBit(.visibility)) != 0) dst.visibility = ov.visibility;
-    if ((m & propBit(.pointer_events)) != 0) dst.pointer_events = ov.pointer_events;
-    if ((m & propBit(.cursor)) != 0) dst.cursor = ov.cursor;
-    if ((m & propBit(.isolation)) != 0) dst.isolation = ov.isolation;
-    if ((m & propBit(.grid_template_cols)) != 0) dst.grid_cols = ov.grid_cols;
-    if ((m & propBit(.grid_template_rows)) != 0) dst.grid_rows = ov.grid_rows;
-    if ((m & propBit(.grid_auto_tracks)) != 0) {
-        dst.grid_auto_cols = ov.grid_auto_cols;
-        dst.grid_auto_rows = ov.grid_auto_rows;
+    if ((sm & subBit(.grid_row_place)) != 0) {
+        dst.grid_place.row_start = ov.grid_place.row_start;
+        dst.grid_place.row_end = ov.grid_place.row_end;
+        dst.grid_place.row_span = ov.grid_place.row_span;
+        dst.explicit_mask |= propBit(.grid_placement);
     }
-    if ((m & propBit(.grid_auto_flow)) != 0) dst.grid_auto_flow = ov.grid_auto_flow;
-    if ((m & propBit(.gap)) != 0) {
-        dst.row_gap = ov.row_gap;
-        dst.col_gap = ov.col_gap;
+    if ((sm & subBit(.grid_area)) != 0) {
+        dst.grid_place.area_hash = ov.grid_place.area_hash;
+        dst.explicit_mask |= propBit(.grid_placement);
     }
-    if ((m & propBit(.grid_placement)) != 0) dst.grid_place = ov.grid_place;
-    if ((m & propBit(.align_container)) != 0) {
-        dst.justify_items = ov.justify_items;
-        dst.align_items = ov.align_items;
-        dst.justify_content = ov.justify_content;
-        dst.align_content = ov.align_content;
-    }
-    if ((m & propBit(.align_self)) != 0) {
-        dst.justify_self = ov.justify_self;
-        dst.align_self = ov.align_self;
-    }
-    if ((m & propBit(.order)) != 0) dst.order = ov.order;
-    if ((m & propBit(.bg_color)) != 0) dst.bg_color = ov.bg_color;
-    if ((m & propBit(.bg_gradient)) != 0) dst.bg_gradient = ov.bg_gradient;
-    if ((m & propBit(.bg_image)) != 0) dst.bg_image = ov.bg_image;
-    if ((m & propBit(.content_image)) != 0) {
+    if ((sm & subBit(.justify_items)) != 0) { dst.justify_items = ov.justify_items; dst.explicit_mask |= propBit(.align_container); }
+    if ((sm & subBit(.align_items)) != 0) { dst.align_items = ov.align_items; dst.explicit_mask |= propBit(.align_container); }
+    if ((sm & subBit(.justify_content)) != 0) { dst.justify_content = ov.justify_content; dst.explicit_mask |= propBit(.align_container); }
+    if ((sm & subBit(.align_content)) != 0) { dst.align_content = ov.align_content; dst.explicit_mask |= propBit(.align_container); }
+    if ((sm & subBit(.justify_self)) != 0) { dst.justify_self = ov.justify_self; dst.explicit_mask |= propBit(.align_self); }
+    if ((sm & subBit(.align_self)) != 0) { dst.align_self = ov.align_self; dst.explicit_mask |= propBit(.align_self); }
+    if ((sm & subBit(.order)) != 0) { dst.order = ov.order; dst.explicit_mask |= propBit(.order); }
+    if ((sm & subBit(.bg_color)) != 0) { dst.bg_color = ov.bg_color; dst.explicit_mask |= propBit(.bg_color); }
+    if ((sm & subBit(.bg_gradient)) != 0) { dst.bg_gradient = ov.bg_gradient; dst.explicit_mask |= propBit(.bg_gradient); }
+    if ((sm & subBit(.bg_image)) != 0) { dst.bg_image = ov.bg_image; dst.explicit_mask |= propBit(.bg_image); }
+    if ((sm & subBit(.content_image)) != 0) {
         dst.content_image_id = ov.content_image_id;
         dst.content_image_w = ov.content_image_w;
         dst.content_image_h = ov.content_image_h;
+        dst.explicit_mask |= propBit(.content_image);
     }
-    if ((m & propBit(.object_fit)) != 0) {
+    if ((sm & subBit(.object_fit)) != 0) {
         dst.object_fit = ov.object_fit;
         dst.object_pos_x = ov.object_pos_x;
         dst.object_pos_y = ov.object_pos_y;
+        dst.explicit_mask |= propBit(.object_fit);
     }
-    if ((m & propBit(.image_rendering)) != 0) dst.image_rendering = ov.image_rendering;
-    if ((m & propBit(.border_width)) != 0) dst.border_width = ov.border_width;
-    if ((m & propBit(.border_color)) != 0) dst.border_color = ov.border_color;
-    if ((m & propBit(.border_style)) != 0) dst.border_style = ov.border_style;
-    if ((m & propBit(.border_radius)) != 0) dst.border_radius = ov.border_radius;
-    if ((m & propBit(.corner_squircle)) != 0) dst.corner_squircle = ov.corner_squircle;
-    if ((m & propBit(.outline)) != 0) dst.outline = ov.outline;
-    if ((m & propBit(.box_shadow)) != 0) {
+    if ((sm & subBit(.image_rendering)) != 0) { dst.image_rendering = ov.image_rendering; dst.explicit_mask |= propBit(.image_rendering); }
+    if ((sm & subBit(.border_w0)) != 0) { dst.border_width[0] = ov.border_width[0]; dst.explicit_mask |= propBit(.border_width); }
+    if ((sm & subBit(.border_w1)) != 0) { dst.border_width[1] = ov.border_width[1]; dst.explicit_mask |= propBit(.border_width); }
+    if ((sm & subBit(.border_w2)) != 0) { dst.border_width[2] = ov.border_width[2]; dst.explicit_mask |= propBit(.border_width); }
+    if ((sm & subBit(.border_w3)) != 0) { dst.border_width[3] = ov.border_width[3]; dst.explicit_mask |= propBit(.border_width); }
+    if ((sm & subBit(.border_c0)) != 0) { dst.border_color[0] = ov.border_color[0]; dst.explicit_mask |= propBit(.border_color); }
+    if ((sm & subBit(.border_c1)) != 0) { dst.border_color[1] = ov.border_color[1]; dst.explicit_mask |= propBit(.border_color); }
+    if ((sm & subBit(.border_c2)) != 0) { dst.border_color[2] = ov.border_color[2]; dst.explicit_mask |= propBit(.border_color); }
+    if ((sm & subBit(.border_c3)) != 0) { dst.border_color[3] = ov.border_color[3]; dst.explicit_mask |= propBit(.border_color); }
+    if ((sm & subBit(.border_s0)) != 0) { dst.border_style[0] = ov.border_style[0]; dst.explicit_mask |= propBit(.border_style); }
+    if ((sm & subBit(.border_s1)) != 0) { dst.border_style[1] = ov.border_style[1]; dst.explicit_mask |= propBit(.border_style); }
+    if ((sm & subBit(.border_s2)) != 0) { dst.border_style[2] = ov.border_style[2]; dst.explicit_mask |= propBit(.border_style); }
+    if ((sm & subBit(.border_s3)) != 0) { dst.border_style[3] = ov.border_style[3]; dst.explicit_mask |= propBit(.border_style); }
+    if ((sm & subBit(.border_r0)) != 0) { dst.border_radius[0] = ov.border_radius[0]; dst.explicit_mask |= propBit(.border_radius); }
+    if ((sm & subBit(.border_r1)) != 0) { dst.border_radius[1] = ov.border_radius[1]; dst.explicit_mask |= propBit(.border_radius); }
+    if ((sm & subBit(.border_r2)) != 0) { dst.border_radius[2] = ov.border_radius[2]; dst.explicit_mask |= propBit(.border_radius); }
+    if ((sm & subBit(.border_r3)) != 0) { dst.border_radius[3] = ov.border_radius[3]; dst.explicit_mask |= propBit(.border_radius); }
+    if ((sm & subBit(.corner_squircle)) != 0) { dst.corner_squircle = ov.corner_squircle; dst.explicit_mask |= propBit(.corner_squircle); }
+    if ((sm & subBit(.outline_main)) != 0) {
+        dst.outline.width = ov.outline.width;
+        dst.outline.style = ov.outline.style;
+        dst.outline.color = ov.outline.color;
+        dst.explicit_mask |= propBit(.outline);
+    }
+    if ((sm & subBit(.outline_offset)) != 0) {
+        dst.outline.offset = ov.outline.offset;
+        dst.explicit_mask |= propBit(.outline);
+    }
+    if ((sm & subBit(.box_shadow)) != 0) {
         dst.shadows = ov.shadows;
         dst.shadow_count = ov.shadow_count;
+        dst.explicit_mask |= propBit(.box_shadow);
     }
-    if ((m & propBit(.opacity)) != 0) dst.opacity = ov.opacity;
-    if ((m & propBit(.blend_mode)) != 0) dst.blend_mode = ov.blend_mode;
-    if ((m & propBit(.filter)) != 0) dst.filter = ov.filter;
-    if ((m & propBit(.backdrop_filter)) != 0) dst.backdrop_filter = ov.backdrop_filter;
-    if ((m & propBit(.clip_path)) != 0) dst.clip_path = ov.clip_path;
-    if ((m & propBit(.transform)) != 0) {
+    if ((sm & subBit(.opacity)) != 0) { dst.opacity = ov.opacity; dst.explicit_mask |= propBit(.opacity); }
+    if ((sm & subBit(.blend_mode)) != 0) { dst.blend_mode = ov.blend_mode; dst.explicit_mask |= propBit(.blend_mode); }
+    if ((sm & subBit(.filter)) != 0) { dst.filter = ov.filter; dst.explicit_mask |= propBit(.filter); }
+    if ((sm & subBit(.backdrop_filter)) != 0) { dst.backdrop_filter = ov.backdrop_filter; dst.explicit_mask |= propBit(.backdrop_filter); }
+    if ((sm & subBit(.clip_path)) != 0) { dst.clip_path = ov.clip_path; dst.explicit_mask |= propBit(.clip_path); }
+    if ((sm & subBit(.transform)) != 0) {
         dst.transform.ops = ov.transform.ops;
         dst.transform.op_count = ov.transform.op_count;
         dst.transform.has_raw_matrix = ov.transform.has_raw_matrix;
         dst.transform.raw_matrix = ov.transform.raw_matrix;
+        dst.explicit_mask |= propBit(.transform);
     }
-    if ((m & propBit(.transform_origin)) != 0) {
+    if ((sm & subBit(.transform_origin)) != 0) {
         dst.transform.origin_x = ov.transform.origin_x;
         dst.transform.origin_y = ov.transform.origin_y;
         dst.transform.origin_z = ov.transform.origin_z;
+        dst.explicit_mask |= propBit(.transform_origin);
     }
-    if ((m & propBit(.perspective)) != 0) {
+    if ((sm & subBit(.perspective)) != 0) {
         dst.transform.perspective = ov.transform.perspective;
         dst.transform.perspective_ox = ov.transform.perspective_ox;
         dst.transform.perspective_oy = ov.transform.perspective_oy;
         dst.transform.preserve_3d = ov.transform.preserve_3d;
         dst.transform.backface_hidden = ov.transform.backface_hidden;
+        dst.explicit_mask |= propBit(.perspective);
     }
-    if ((m & propBit(.color)) != 0) dst.typo.color = ov.typo.color;
-    if ((m & propBit(.font_family)) != 0) {
+    if ((sm & subBit(.color)) != 0) { dst.typo.color = ov.typo.color; dst.explicit_mask |= propBit(.color); }
+    if ((sm & subBit(.font_family)) != 0) {
         dst.typo.font_generic = ov.typo.font_generic;
         dst.typo.font_family = ov.typo.font_family;
+        dst.explicit_mask |= propBit(.font_family);
     }
-    if ((m & propBit(.font_size)) != 0) dst.typo.font_size = ov.typo.font_size;
-    if ((m & propBit(.font_weight)) != 0) dst.typo.font_weight = ov.typo.font_weight;
-    if ((m & propBit(.font_style)) != 0) dst.typo.font_style = ov.typo.font_style;
-    if ((m & propBit(.line_height)) != 0) {
+    if ((sm & subBit(.font_size)) != 0) { dst.typo.font_size = ov.typo.font_size; dst.explicit_mask |= propBit(.font_size); }
+    if ((sm & subBit(.font_weight)) != 0) { dst.typo.font_weight = ov.typo.font_weight; dst.explicit_mask |= propBit(.font_weight); }
+    if ((sm & subBit(.font_style)) != 0) { dst.typo.font_style = ov.typo.font_style; dst.explicit_mask |= propBit(.font_style); }
+    if ((sm & subBit(.line_height)) != 0) {
         dst.typo.line_height = ov.typo.line_height;
         dst.typo.line_height_px = ov.typo.line_height_px;
+        dst.explicit_mask |= propBit(.line_height);
     }
-    if ((m & propBit(.letter_spacing)) != 0) dst.typo.letter_spacing = ov.typo.letter_spacing;
-    if ((m & propBit(.word_spacing)) != 0) dst.typo.word_spacing = ov.typo.word_spacing;
-    if ((m & propBit(.text_align)) != 0) dst.typo.text_align = ov.typo.text_align;
-    if ((m & propBit(.text_decoration)) != 0) {
+    if ((sm & subBit(.letter_spacing)) != 0) { dst.typo.letter_spacing = ov.typo.letter_spacing; dst.explicit_mask |= propBit(.letter_spacing); }
+    if ((sm & subBit(.word_spacing)) != 0) { dst.typo.word_spacing = ov.typo.word_spacing; dst.explicit_mask |= propBit(.word_spacing); }
+    if ((sm & subBit(.text_align)) != 0) { dst.typo.text_align = ov.typo.text_align; dst.explicit_mask |= propBit(.text_align); }
+    if ((sm & subBit(.vertical_align)) != 0) dst.typo.vertical_align = ov.typo.vertical_align;
+    if ((sm & subBit(.text_decoration)) != 0) {
         dst.typo.text_decoration_line = ov.typo.text_decoration_line;
         dst.typo.text_decoration_style = ov.typo.text_decoration_style;
         dst.typo.text_decoration_color = ov.typo.text_decoration_color;
         dst.typo.text_decoration_thickness = ov.typo.text_decoration_thickness;
+        dst.explicit_mask |= propBit(.text_decoration);
     }
-    if ((m & propBit(.text_transform)) != 0) dst.typo.text_transform = ov.typo.text_transform;
-    if ((m & propBit(.white_space)) != 0) {
-        dst.typo.white_space = ov.typo.white_space;
-        dst.typo.overflow_wrap = ov.typo.overflow_wrap;
-    }
-    if ((m & propBit(.text_overflow)) != 0) {
-        dst.typo.text_overflow = ov.typo.text_overflow;
-        dst.typo.line_clamp = ov.typo.line_clamp;
-    }
-    if ((m & propBit(.text_shadow)) != 0) dst.typo.text_shadow = ov.typo.text_shadow;
-    if ((m & propBit(.direction)) != 0) dst.typo.direction = ov.typo.direction;
-    if ((m & propBit(.transitions)) != 0) {
+    if ((sm & subBit(.text_transform)) != 0) { dst.typo.text_transform = ov.typo.text_transform; dst.explicit_mask |= propBit(.text_transform); }
+    if ((sm & subBit(.white_space)) != 0) { dst.typo.white_space = ov.typo.white_space; dst.explicit_mask |= propBit(.white_space); }
+    if ((sm & subBit(.overflow_wrap)) != 0) { dst.typo.overflow_wrap = ov.typo.overflow_wrap; dst.explicit_mask |= propBit(.white_space); }
+    if ((sm & subBit(.text_overflow)) != 0) { dst.typo.text_overflow = ov.typo.text_overflow; dst.explicit_mask |= propBit(.text_overflow); }
+    if ((sm & subBit(.line_clamp)) != 0) { dst.typo.line_clamp = ov.typo.line_clamp; dst.explicit_mask |= propBit(.text_overflow); }
+    if ((sm & subBit(.text_shadow)) != 0) { dst.typo.text_shadow = ov.typo.text_shadow; dst.explicit_mask |= propBit(.text_shadow); }
+    if ((sm & subBit(.direction)) != 0) { dst.typo.direction = ov.typo.direction; dst.explicit_mask |= propBit(.direction); }
+    if ((sm & subBit(.tabular_nums)) != 0) dst.typo.tabular_nums = ov.typo.tabular_nums;
+    if ((sm & subBit(.optimal_wrapping)) != 0) dst.typo.optimal_wrapping = ov.typo.optimal_wrapping;
+    if ((sm & subBit(.transitions)) != 0) {
         dst.transitions = ov.transitions;
         dst.transition_count = ov.transition_count;
+        dst.explicit_mask |= propBit(.transitions);
     }
-    if ((m & propBit(.animation)) != 0) dst.animation = ov.animation;
+    if ((sm & subBit(.animation)) != 0) { dst.animation = ov.animation; dst.explicit_mask |= propBit(.animation); }
+    if ((sm & subBit(.measure_cb)) != 0) {
+        dst.measure_fn = ov.measure_fn;
+        dst.measure_ctx = ov.measure_ctx;
+    }
 
+    dst.inherit_mask = (dst.inherit_mask & ~ov.explicit_mask) | ov.inherit_mask;
+}
+
+pub fn styleMerge(dst: *CssStyle, ov: *const CssStyle) void {
+    const m = ov.explicit_mask;
+    if (m == 0 and ov.inherit_mask == 0) return;
+    const sm = explicitMaskToSubMask(m);
+    styleMergeSubMask(dst, ov, sm);
+    if (ov.typo.tabular_nums) dst.typo.tabular_nums = true;
+    if (ov.typo.vertical_align != 0) dst.typo.vertical_align = ov.typo.vertical_align;
+    if (!ov.typo.optimal_wrapping) dst.typo.optimal_wrapping = false;
     dst.explicit_mask |= m;
     dst.inherit_mask = (dst.inherit_mask & ~m) | ov.inherit_mask;
 }
@@ -2056,9 +2496,12 @@ pub fn styleInherit(child: *CssStyle, parent: *const CssStyle) void {
     if ((im & propBit(.text_transform)) != 0 or ((em & propBit(.text_transform)) == 0 and child.typo.text_transform == 0)) {
         child.typo.text_transform = parent.typo.text_transform;
     }
-    if ((im & propBit(.white_space)) != 0 or ((em & propBit(.white_space)) == 0 and child.typo.white_space == 0 and child.typo.overflow_wrap == 0)) {
+    if ((im & propBit(.white_space)) != 0) {
         child.typo.white_space = parent.typo.white_space;
         child.typo.overflow_wrap = parent.typo.overflow_wrap;
+    } else if ((em & propBit(.white_space)) == 0) {
+        if (child.typo.white_space == 0) child.typo.white_space = parent.typo.white_space;
+        if (child.typo.overflow_wrap == 0) child.typo.overflow_wrap = parent.typo.overflow_wrap;
     }
     if ((im & propBit(.text_shadow)) != 0 or ((em & propBit(.text_shadow)) == 0 and (child.typo.text_shadow.color.flags & 1) == 0)) {
         child.typo.text_shadow = parent.typo.text_shadow;
