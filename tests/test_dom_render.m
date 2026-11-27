@@ -631,7 +631,7 @@ int main(void) {
         [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.75];
         CHECK(vlMaxRowIdx >= 8u);
 
-        /* 7. Node graph node drag */
+        /* 7. Node graph node drag & port-to-port wire creation */
         uint32_t ngId = mf_dom_get_by_id(host.dom, "ng");
         MfNodeGraph *ngPtr = (MfNodeGraph *)mf_dom_get_node_data(host.dom, ngId, MF_DOM_TOOL_KIND_GRAPH);
         CHECK(ngPtr != NULL && ngPtr->node_count >= 3u);
@@ -643,10 +643,362 @@ int main(void) {
         CHECK([host handleMouseUpAt:NSMakePoint(n0Pt.x + 25.0f, n0Pt.y + 8.0f)] == YES);
         CHECK(fabsf(ngPtr->nodes[0].x - ngX0) > 10.0f);
 
-        /* Cleanly release signal store and verify deterministic zero-leak teardown */
+        /* Wire creation: connect node 0 output port -> node 2 input port (valid DAG edge!) */
+        int32_t extraOut = mf_dom_graph_add_port(ngPtr, 0u, MF_PORT_OUTPUT, 2u, ngPtr->nodes[0].w, 18.0f);
+        int32_t extraIn  = mf_dom_graph_add_port(ngPtr, 2u, MF_PORT_INPUT,  2u, 0.0f, 18.0f);
+        CHECK(extraOut >= 0 && extraIn >= 0);
+        uint32_t edgesBefore = ngPtr->edge_count;
+        float ox0 = 0.0f, oy0 = 0.0f, ix1 = 0.0f, iy1 = 0.0f;
+        CHECK(mf_graph_port_world_pos(ngPtr, (uint32_t)extraOut, &ox0, &oy0));
+        CHECK(mf_graph_port_world_pos(ngPtr, (uint32_t)extraIn, &ix1, &iy1));
+        NSPoint pOut = NSMakePoint(ngR.x + ox0, ngR.y + oy0);
+        NSPoint pMid = NSMakePoint(ngR.x + (ox0 + ix1) * 0.5f, ngR.y + (oy0 + iy1) * 0.5f);
+        NSPoint pIn  = NSMakePoint(ngR.x + ix1, ngR.y + iy1);
+        CHECK([host handleMouseDownAt:pOut] == YES);
+        CHECK([host handleMouseDraggedAt:pMid] == YES);
+        /* Render mid-drag Bezier wire preview to ensure zero unbalanced clips */
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.78];
+        CHECK([host handleMouseUpAt:pIn] == YES);
+        CHECK(ngPtr->edge_count == edgesBefore + 1u);
+
+        /* =================================================================
+         * Stage 3 Native Depth: Momentum Scroll Physics, Cursor Adaptation,
+         * Code Editor Nav/Undo/Clipboard/Scroll, Canvas Attrs/Pinch/Undo,
+         * Spotlight <mf-palette>, and <mf-modal>/<mf-drawer> Dismissal
+         * ================================================================= */
         mf_dom_unbind_signals(host.dom, sigLbl);
         mf_dom_signal_store_destroy(sigStore);
-        [host resetDocument]; /* triggers all mf_dom_*_dtor attachments! */
+        [host resetDocument];
+
+        NSString *v2Html =
+            @"<div style='display: grid; grid-template-columns: 320px 1fr; gap: 12px; padding: 14px; width: 100%; height: 100%; background: #0f172a; color: #f8fafc;'>\n"
+             "  <div style='display: grid; gap: 8px; align-content: start;'>\n"
+             "    <button id='v2-btn' style='height: 32px;'>Action</button>\n"
+             "    <button id='v2-dis' disabled style='height: 32px;'>Disabled</button>\n"
+             "    <input id='v2-inp' value='abc' style='height: 30px;' />\n"
+             "    <mf-color-wheel id='v2-cw' lightness='0.72' chroma='0.20' hue='180' style='width: 72px; height: 72px;' />\n"
+             "    <mf-split-pane id='v2-sp' direction='horizontal' ratio='0.5' style='width: 100%; height: 42px;'>\n"
+             "      <div style='background: #1e293b;'>L</div>\n"
+             "      <div style='background: #334155;'>R</div>\n"
+             "    </mf-split-pane>\n"
+             "    <scroll id='v2-sc' style='width: 100%; height: 120px; background: #1e293b;'>\n"
+             "      <div style='height: 900px;'>Long Momentum Scroll Content</div>\n"
+             "    </scroll>\n"
+             "    <mf-virtual-list id='v2-vl' row-height='24' item-count='5000' style='width: 100%; height: 110px;' />\n"
+             "  </div>\n"
+             "  <div style='display: grid; grid-template-rows: 220px 1fr; gap: 10px;'>\n"
+             "    <mf-canvas id='v2-cv' tool='rect' color='#ff5500' brush-size='9.5' style='width: 100%; height: 220px;' />\n"
+             "    <mf-code-editor id='v2-ed' lang='zig' style='width: 100%; height: 200px;' />\n"
+             "  </div>\n"
+             "  <mf-modal id='v2-mod' style='position: absolute; left: 360px; top: 200px; width: 320px; height: 140px;'>Modal Body</mf-modal>\n"
+             "  <mf-drawer id='v2-drw' style='position: absolute; right: 0px; top: 0px; width: 260px; height: 500px;'>Drawer Body</mf-drawer>\n"
+             "  <mf-palette id='v2-pal' style='position: absolute; left: 300px; top: 80px; width: 420px; height: 240px;' />\n"
+             "</div>\n";
+        CHECK([host mountHTML:v2Html] != MF_DOM_INVALID);
+
+        /* Seed multi-line text in <mf-code-editor> (24 lines for smooth vertical scroll) */
+        uint32_t v2Ed = mf_dom_get_by_id(host.dom, "v2-ed");
+        CHECK(v2Ed != MF_DOM_INVALID);
+        NSMutableString *longCode = [NSMutableString stringWithString:@"alpha beta\nsecond line\nthird line\n"];
+        for (int li = 4; li <= 24; li++) {
+            [longCode appendFormat:@"const line_%d: u32 = %d;\n", li, li * 10];
+        }
+        mf_dom_set_text_cstr(host.dom, v2Ed, longCode.UTF8String);
+
+        simd_float4 v2Rect = simd_make_float4(0.0f, 0.0f, 1140.0f, 760.0f);
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:1.0];
+
+        /* A. Automatic macOS Cursor Adaptation + Reset on Leave */
+        uint32_t v2Btn = mf_dom_get_by_id(host.dom, "v2-btn");
+        uint32_t v2Dis = mf_dom_get_by_id(host.dom, "v2-dis");
+        uint32_t v2Inp = mf_dom_get_by_id(host.dom, "v2-inp");
+        uint32_t v2Cw  = mf_dom_get_by_id(host.dom, "v2-cw");
+        uint32_t v2Sp  = mf_dom_get_by_id(host.dom, "v2-sp");
+        uint32_t v2Cv  = mf_dom_get_by_id(host.dom, "v2-cv");
+        MfRect rBtn = mf_dom_get_layout(host.dom, v2Btn).border_box;
+        MfRect rDis = mf_dom_get_layout(host.dom, v2Dis).border_box;
+        MfRect rInp = mf_dom_get_layout(host.dom, v2Inp).border_box;
+        MfRect rCw  = mf_dom_get_layout(host.dom, v2Cw).border_box;
+        MfRect rSp  = mf_dom_get_layout(host.dom, v2Sp).content_box;
+        MfRect rCv  = mf_dom_get_layout(host.dom, v2Cv).padding_box;
+        MfRect rEd  = mf_dom_get_layout(host.dom, v2Ed).border_box;
+
+        [host handleMouseMovedAt:NSMakePoint(rBtn.x + rBtn.w * 0.5f, rBtn.y + rBtn.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_POINTER);
+        [host handleMouseMovedAt:NSMakePoint(rDis.x + rDis.w * 0.5f, rDis.y + rDis.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_NOT_ALLOWED);
+        [host handleMouseMovedAt:NSMakePoint(rInp.x + rInp.w * 0.5f, rInp.y + rInp.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_TEXT);
+        [host handleMouseMovedAt:NSMakePoint(rEd.x + rEd.w * 0.5f, rEd.y + rEd.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_TEXT);
+        [host handleMouseMovedAt:NSMakePoint(rCw.x + rCw.w * 0.5f, rCw.y + rCw.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_POINTER);
+        [host handleMouseMovedAt:NSMakePoint(rSp.x + rSp.w * 0.5f, rSp.y + rSp.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_EW_RESIZE);
+        [host handleMouseMovedAt:NSMakePoint(rCv.x + rCv.w * 0.5f, rCv.y + rCv.h * 0.5f)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_CROSSHAIR);
+        /* Leaving lastRenderRect resets cursor to default */
+        [host handleMouseMovedAt:NSMakePoint(-50.0, -50.0)];
+        CHECK(host.activeCursor == MF_CSS_CURSOR_DEFAULT);
+
+        /* B. Native Momentum Scroll Physics (<scroll> + <mf-virtual-list>) -> Settles to 0% Idle */
+        uint32_t v2Sc = mf_dom_get_by_id(host.dom, "v2-sc");
+        uint32_t v2Vl = mf_dom_get_by_id(host.dom, "v2-vl");
+        MfRect rSc = mf_dom_get_layout(host.dom, v2Sc).border_box;
+        MfRect rVl = mf_dom_get_layout(host.dom, v2Vl).padding_box;
+
+        /* Ensure clean idle state first */
+        mf_dom_focus(host.dom, MF_DOM_INVALID);
+        BOOL idleAnim = [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:1.05];
+        CHECK(idleAnim == NO);
+
+        /* Discrete mouse wheel impulse on <scroll> -> immediate step + smooth coast -> 0% idle */
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-3.0 precise:NO phase:NSEventPhaseNone
+                         momentumPhase:NSEventPhaseNone at:NSMakePoint(rSc.x + 20.0f, rSc.y + 20.0f)] == YES);
+        float scY0 = 0.0f, scX0 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Sc, &scX0, &scY0);
+        CHECK(scY0 > 40.0f);
+        BOOL scAnim1 = [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:1.07];
+        CHECK(scAnim1 == YES);
+        float scY1 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Sc, &scX0, &scY1);
+        CHECK(scY1 > scY0 + 1.0f); /* momentum coasted further! */
+        BOOL scSettled = NO;
+        for (int f = 0; f < 180; f++) {
+            BOOL a = [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:(1.09 + (double)f / 60.0)];
+            if (!a) { scSettled = YES; break; }
+        }
+        CHECK(scSettled == YES); /* settled cleanly back to 0% idle! */
+
+        /* Discrete wheel impulse on <mf-virtual-list> + settle to 0% idle */
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-4.0 precise:NO phase:NSEventPhaseNone
+                         momentumPhase:NSEventPhaseNone at:NSMakePoint(rVl.x + 20.0f, rVl.y + 20.0f)] == YES);
+        float vlY0 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Vl, &scX0, &vlY0);
+        CHECK(vlY0 > 50.0f);
+        CHECK([host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:4.2] == YES);
+        float vlY1 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Vl, &scX0, &vlY1);
+        CHECK(vlY1 > vlY0 + 1.0f);
+        BOOL vlSettled = NO;
+        for (int f = 0; f < 180; f++) {
+            if (![host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:(4.22 + (double)f / 60.0)]) {
+                vlSettled = YES;
+                break;
+            }
+        }
+        CHECK(vlSettled == YES);
+
+        /* Trackpad rubber-band overscroll at top of <scroll> springs back to 0 cleanly */
+        mf_dom_set_scroll(host.dom, v2Sc, 0.0f, 0.0f);
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:7.5];
+        NSPoint scPt = NSMakePoint(rSc.x + 20.0f, rSc.y + 20.0f);
+        CHECK([host handleScrollDeltaX:0.0 deltaY:50.0 precise:YES phase:NSEventPhaseBegan
+                         momentumPhase:NSEventPhaseNone at:scPt] == YES);
+        [host handleScrollDeltaX:0.0 deltaY:0.0 precise:YES phase:NSEventPhaseEnded
+                   momentumPhase:NSEventPhaseNone at:scPt];
+        CHECK([host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:7.52] == YES);
+        BOOL rbSettled = NO;
+        for (int f = 0; f < 120; f++) {
+            if (![host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:(7.54 + (double)f / 60.0)]) {
+                rbSettled = YES;
+                break;
+            }
+        }
+        CHECK(rbSettled == YES);
+
+        /* C. <mf-canvas> Attribute Sync + Pinch Magnify + Cmd+Z / Shift+Cmd+Z Undo/Redo */
+        MfCanvas *v2CvPtr = (MfCanvas *)mf_dom_get_node_data(host.dom, v2Cv, MF_DOM_TOOL_KIND_CANVAS);
+        CHECK(v2CvPtr != NULL);
+        CHECK(v2CvPtr->active_brush.tool == MF_CANVAS_TOOL_RECT);
+        CHECK(fabsf(v2CvPtr->active_brush.color[0] - 1.0f) < 0.02f);
+        CHECK(fabsf(v2CvPtr->active_brush.color[1] - (0x55 / 255.0f)) < 0.02f);
+        CHECK(fabsf(v2CvPtr->active_brush.size - 9.5f) < 0.05f);
+
+        /* Dynamic attribute update syncs to brush before stroke */
+        mf_dom_set_attr(host.dom, v2Cv, "tool", "pen");
+        mf_dom_set_attr(host.dom, v2Cv, "color", "#10b981");
+        mf_dom_set_attr(host.dom, v2Cv, "brush-size", "6.0");
+        NSPoint cvP0 = NSMakePoint(rCv.x + 30.0f, rCv.y + 30.0f);
+        NSPoint cvP1 = NSMakePoint(rCv.x + 120.0f, rCv.y + 90.0f);
+        CHECK([host handleMouseDownAt:cvP0 pressure:0.75f] == YES);
+        CHECK(v2CvPtr->active_brush.tool == MF_CANVAS_TOOL_PEN);
+        CHECK(fabsf(v2CvPtr->active_brush.size - 6.0f) < 0.05f);
+        CHECK(mf_dom_focused_node(host.dom) == v2Cv);
+        CHECK([host handleMouseDraggedAt:cvP1 pressure:0.85f] == YES);
+        CHECK([host handleMouseUpAt:cvP1] == YES);
+        CHECK(mf_dom_canvas_stroke_count(v2CvPtr) == 1u);
+
+        /* Pinch-to-zoom via handleMagnify:at: */
+        float cvZoom0 = mf_canvas_get_camera(v2CvPtr).zoom;
+        CHECK([host handleMagnify:0.25 at:NSMakePoint(rCv.x + 60.0f, rCv.y + 60.0f)] == YES);
+        CHECK(mf_canvas_get_camera(v2CvPtr).zoom > cvZoom0 * 1.15f);
+        CHECK([host handleMagnify:-0.25 at:NSMakePoint(rCv.x + 60.0f, rCv.y + 60.0f)] == YES);
+        CHECK(fabsf(mf_canvas_get_camera(v2CvPtr).zoom - cvZoom0) < 0.05f);
+
+        /* Cmd+Z undo & Shift+Cmd+Z redo when canvas focused */
+        NSEvent *cmdZ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                    modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                          context:nil characters:@"z" charactersIgnoringModifiers:@"z"
+                                        isARepeat:NO keyCode:6];
+        NSEvent *shiftCmdZ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                         modifierFlags:(NSEventModifierFlagCommand | NSEventModifierFlagShift)
+                                             timestamp:0 windowNumber:0 context:nil
+                                            characters:@"Z" charactersIgnoringModifiers:@"z"
+                                             isARepeat:NO keyCode:6];
+        CHECK([host handleKeyDownEvent:cmdZ] == YES);
+        CHECK(mf_canvas_can_redo(v2CvPtr) == true);
+        CHECK([host handleKeyDownEvent:shiftCmdZ] == YES);
+        CHECK(mf_canvas_can_undo(v2CvPtr) == true);
+
+        /* D. <mf-code-editor> Click Caret, Arrows, Home/End, Undo/Redo, Clipboard & Smooth Scroll */
+        MfTextBuffer *v2EdBuf = (MfTextBuffer *)mf_dom_get_node_data(host.dom, v2Ed, MF_DOM_TOOL_KIND_EDITOR);
+        CHECK(v2EdBuf != NULL);
+        /* Click on line 1 (second line), around col 2 */
+        NSPoint edLine1 = NSMakePoint(rEd.x + 42.0f + 14.0f, rEd.y + 8.0f + 18.0f + 8.0f);
+        CHECK([host handleMouseDownAt:edLine1] == YES);
+        CHECK([host handleMouseUpAt:edLine1] == YES);
+        CHECK(mf_dom_focused_node(host.dom) == v2Ed);
+        MfTextBufferState edSt = mf_dom_editor_state(v2EdBuf);
+        CHECK(edSt.cursor_line == 1u);
+
+        NSEvent *keyUp    = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:126];
+        NSEvent *keyDown  = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:125];
+        NSEvent *keyLeft  = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:123];
+        NSEvent *keyRight = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:124];
+        NSEvent *keyHome  = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:115];
+        NSEvent *keyEnd   = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:119];
+
+        CHECK([host handleKeyDownEvent:keyUp] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_line == 0u);
+        CHECK([host handleKeyDownEvent:keyHome] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_col == 0u);
+        CHECK([host handleKeyDownEvent:keyEnd] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_col == 10u); /* "alpha beta" */
+        CHECK([host handleKeyDownEvent:keyLeft] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_col == 9u);
+        CHECK([host handleKeyDownEvent:keyRight] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_col == 10u);
+        CHECK([host handleKeyDownEvent:keyDown] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_line == 1u);
+
+        /* Type + Cmd+Z undo + Shift+Cmd+Z redo */
+        size_t edLenBefore = mf_dom_editor_len(v2EdBuf);
+        CHECK([host handleKeyDownEvent:typeZ] == YES);
+        CHECK(mf_dom_editor_len(v2EdBuf) == edLenBefore + 1u);
+        CHECK([host handleKeyDownEvent:cmdZ] == YES);
+        CHECK(mf_dom_editor_len(v2EdBuf) == edLenBefore);
+        CHECK([host handleKeyDownEvent:shiftCmdZ] == YES);
+        CHECK(mf_dom_editor_len(v2EdBuf) == edLenBefore + 1u);
+
+        /* Cmd+A / Cmd+C / Cmd+V clipboard */
+        NSEvent *cmdA = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                    modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                          context:nil characters:@"a" charactersIgnoringModifiers:@"a"
+                                        isARepeat:NO keyCode:0];
+        CHECK([host handleKeyDownEvent:cmdA] == YES);
+        CHECK(mf_textbuf_has_selection(v2EdBuf) == true);
+        CHECK([host handleKeyDownEvent:cmdC] == YES);
+        CHECK([host handleKeyDownEvent:keyRight] == YES);
+        size_t edLenPrePaste = mf_dom_editor_len(v2EdBuf);
+        mf_clipboard_set("// pasted");
+        CHECK([host handleKeyDownEvent:cmdV] == YES);
+        CHECK(mf_dom_editor_len(v2EdBuf) == edLenPrePaste + 9u);
+
+        /* Cmd+Up jumps back to line 0 (auto-scrolling to top), then smooth vertical scroll down */
+        NSEvent *cmdUp = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                     modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                           context:nil characters:@"" charactersIgnoringModifiers:@""
+                                         isARepeat:NO keyCode:126];
+        CHECK([host handleKeyDownEvent:cmdUp] == YES);
+        CHECK(mf_dom_editor_state(v2EdBuf).cursor_line == 0u);
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-3.0 precise:NO phase:NSEventPhaseNone
+                         momentumPhase:NSEventPhaseNone at:NSMakePoint(rEd.x + 60.0f, rEd.y + 40.0f)] == YES);
+        float edSy0 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Ed, &scX0, &edSy0);
+        CHECK(edSy0 > 30.0f);
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:9.8];
+        float edSy1 = 0.0f;
+        mf_dom_get_scroll(host.dom, v2Ed, &scX0, &edSy1);
+        CHECK(edSy1 > edSy0 + 1.0f);
+
+        /* E. Spotlight <mf-palette> Fuzzy Filter, Up/Down, Enter Execution & Escape Close */
+        uint32_t v2Pal = mf_dom_get_by_id(host.dom, "v2-pal");
+        CHECK(v2Pal != MF_DOM_INVALID);
+        const MfCommandItem palItems[4] = {
+            { "build",  "Build Release",     "Compile MetalForge",     "⌘B" },
+            { "deploy", "Deploy Production", "Ship zero-GC binary",    "⌘D" },
+            { "theme",  "Toggle Dark Theme", "Switch OKLCH palette",   "⌘T" },
+            { "debug",  "Deploy Staging",    "Preview build target",   "⇧⌘D" }
+        };
+        __block int executedIdx = -1;
+        CHECK([host setPaletteItems:palItems count:4u onExecute:^(int index) {
+            executedIdx = index;
+        } forNodeId:v2Pal] == YES);
+
+        mf_dom_set_attr(host.dom, v2Pal, "open", "true");
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.0];
+        CHECK(mf_dom_get_layout(host.dom, v2Pal).visible == true);
+
+        /* Type "dep" -> matches "Deploy Production" (idx 1) and "Deploy Staging" (idx 3) */
+        const char *filterChars = "dep";
+        for (int ci = 0; ci < 3; ci++) {
+            NSString *ch = [NSString stringWithFormat:@"%c", filterChars[ci]];
+            NSEvent *ke = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                      modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+                                         characters:ch charactersIgnoringModifiers:ch
+                                          isARepeat:NO keyCode:0];
+            CHECK([host handleKeyDownEvent:ke] == YES);
+        }
+        /* Render open filtered palette to verify GPU rendering & clip balance */
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.1];
+        /* Press Down to pick 2nd match ("Deploy Staging", idx 3) and Enter to execute */
+        CHECK([host handleKeyDownEvent:keyDown] == YES);
+        CHECK([host handleKeyDownEvent:keyEnt] == YES);
+        CHECK(executedIdx == 3);
+        const char *palOpenAfter = mf_dom_get_attr(host.dom, v2Pal, "open");
+        CHECK(palOpenAfter != NULL && strcmp(palOpenAfter, "false") == 0);
+
+        /* Re-open palette and close with Escape */
+        NSEvent *keyEsc = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                      modifierFlags:0 timestamp:0 windowNumber:0 context:nil
+                                         characters:@"\x1b" charactersIgnoringModifiers:@"\x1b"
+                                          isARepeat:NO keyCode:53];
+        mf_dom_set_attr(host.dom, v2Pal, "open", "true");
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.2];
+        CHECK([host handleKeyDownEvent:keyEsc] == YES);
+        CHECK(strcmp(mf_dom_get_attr(host.dom, v2Pal, "open"), "false") == 0);
+
+        /* F. <mf-modal> Escape Close & <mf-drawer> Backdrop-Scrim Click Close */
+        uint32_t v2Mod = mf_dom_get_by_id(host.dom, "v2-mod");
+        uint32_t v2Drw = mf_dom_get_by_id(host.dom, "v2-drw");
+        mf_dom_focus(host.dom, MF_DOM_INVALID);
+        mf_dom_set_attr(host.dom, v2Mod, "open", "true");
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.3];
+        CHECK(mf_dom_get_layout(host.dom, v2Mod).visible == true);
+        CHECK([host handleKeyDownEvent:keyEsc] == YES);
+        CHECK(strcmp(mf_dom_get_attr(host.dom, v2Mod, "open"), "false") == 0);
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.35];
+        CHECK(mf_dom_get_layout(host.dom, v2Mod).visible == false);
+
+        mf_dom_set_attr(host.dom, v2Drw, "open", "true");
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.4];
+        CHECK(mf_dom_get_layout(host.dom, v2Drw).visible == true);
+        /* Click on dimmed backdrop scrim at left side (x=40, y=40), outside drawer */
+        CHECK([host handleMouseDownAt:NSMakePoint(40.0, 40.0)] == YES);
+        CHECK(strcmp(mf_dom_get_attr(host.dom, v2Drw, "open"), "false") == 0);
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:10.45];
+        CHECK(mf_dom_get_layout(host.dom, v2Drw).visible == false);
+
+        /* Verify zero unbalanced clip pops across all new GPU frames */
+        NSString *v2Png = @"/tmp/mf_test_dom_v2.png";
+        CHECK([gfx renderSnapshotToPng:v2Png width:1140 height:760 dt:(1.0f / 60.0f) time:10.5]);
+        MFMetalStats stV2 = mf_metal_get_stats(gfx);
+        CHECK(stV2.unbalancedClipPops == 0u);
+        [[NSFileManager defaultManager] removeItemAtPath:v2Png error:nil];
+
+        /* Deterministic zero-leak teardown (triggers palette/editor/canvas/graph dtors!) */
+        [host resetDocument];
 
         [gfx releaseImage:imgId];
         host = nil; /* triggers dealloc -> mf_dom_destroy */
