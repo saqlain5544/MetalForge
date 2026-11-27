@@ -193,8 +193,18 @@ int main(void) {
         MFMetalStats st = mf_metal_get_stats(gfx);
         CHECK(st.drawCalls >= 25);
         CHECK(st.unbalancedClipPops == 0);
-        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms CPU encode)\n",
+        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms cold CPU encode)\n",
                outPng.UTF8String, (unsigned long)png.length, st.drawCalls, st.lastCpuEncodeMs);
+
+        /* Warm steady-state Metal encode check (buffers & Kawase targets already resident) */
+        NSString *warmPng = @"/tmp/mf_test_dom_warm.png";
+        CHECK([gfx renderSnapshotToPng:warmPng width:1140 height:760 dt:(1.0f / 60.0f) time:0.22]);
+        MFMetalStats stWarm = mf_metal_get_stats(gfx);
+        CHECK(stWarm.drawCalls == st.drawCalls);
+        CHECK(stWarm.unbalancedClipPops == 0);
+        printf("  [gpu] Warm steady-state DOM Metal encode: %.3f ms (%u draw calls)\n",
+               stWarm.lastCpuEncodeMs, stWarm.drawCalls);
+        [[NSFileManager defaultManager] removeItemAtPath:warmPng error:nil];
 
         /* Benchmark warm dirty re-layout vs clean-frame skip with real CoreText measure hook */
         double dt0 = CACurrentMediaTime();

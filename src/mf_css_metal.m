@@ -745,7 +745,7 @@ static void mf_css_draw_decoration(CGContextRef cg,
     float safeMaxH = (isfinite(maxH) && maxH > 0.0f) ? fminf(maxH, 16384.0f) : 0.0f;
     float safeFS   = (isfinite(resolvedFS) && resolvedFS > 0.0f) ? fminf(resolvedFS, 512.0f) : 14.0f;
 
-    /* Compute cache hash inline (0 FFI calls, 0 struct copy before cache lookup!) */
+    /* Compute cache hash inline (0 FFI calls, 0 struct copy, bit-packed flags & skip-inactive fields) */
     uint32_t qW  = (uint32_t)lroundf(safeMaxW * 2.0f);
     uint32_t qFS = (uint32_t)lroundf(safeFS * 4.0f);
     uint32_t qSc = (uint32_t)lroundf(scale * 2.0f);
@@ -754,37 +754,41 @@ static void mf_css_draw_decoration(CGContextRef cg,
     MfColor4 shC   = typo->text_shadow.color.srgb;
 
     uint64_t h = mf_css_hash_bytes(utf8, len, 14695981039346656037ULL);
-    h = mf_css_hash_u32(qW, h);
-    h = mf_css_hash_u32(qFS, h);
-    h = mf_css_hash_u32(qSc, h);
+    uint32_t packed0 = (qW << 12) ^ (qFS << 3) ^ qSc;
+    uint32_t packed1 = (typo->font_generic & 0xFu)
+                     | ((typo->font_style & 0x3u) << 4)
+                     | ((typo->text_align & 0x7u) << 6)
+                     | ((typo->text_decoration_line & 0x7u) << 9)
+                     | ((typo->text_decoration_style & 0x7u) << 12)
+                     | ((typo->text_transform & 0x7u) << 15)
+                     | ((typo->white_space & 0x7u) << 18)
+                     | ((typo->overflow_wrap & 0x3u) << 21)
+                     | ((typo->text_overflow & 0x3u) << 23)
+                     | ((typo->direction & 0x3u) << 25)
+                     | ((typo->tabular_nums ? 1u : 0u) << 27)
+                     | ((typo->optimal_wrapping ? 1u : 0u) << 28);
+    h = mf_css_hash_u32(packed0, h);
+    h = mf_css_hash_u32(packed1, h);
+    h = mf_css_hash_u32(typo->line_clamp, h);
     h = mf_css_hash_c4(rgbaC, h);
-    h = mf_css_hash_u32(typo->font_generic, h);
+    h = mf_css_hash_f32(typo->font_weight, h);
+    h = mf_css_hash_f32(typo->line_height, h);
+    if (typo->line_height_px != 0.0f) h = mf_css_hash_f32(typo->line_height_px, h);
+    if (typo->letter_spacing != 0.0f) h = mf_css_hash_f32(typo->letter_spacing, h);
+    if (typo->word_spacing != 0.0f)   h = mf_css_hash_f32(typo->word_spacing, h);
     if (typo->font_family[0] != '\0') {
         h = mf_css_hash_bytes(typo->font_family, strnlen(typo->font_family, sizeof(typo->font_family)), h);
     }
-    h = mf_css_hash_f32(typo->font_weight, h);
-    h = mf_css_hash_u32(typo->font_style, h);
-    h = mf_css_hash_f32(typo->line_height, h);
-    h = mf_css_hash_f32(typo->line_height_px, h);
-    h = mf_css_hash_f32(typo->letter_spacing, h);
-    h = mf_css_hash_f32(typo->word_spacing, h);
-    h = mf_css_hash_u32(typo->text_align, h);
-    h = mf_css_hash_u32(typo->text_decoration_line, h);
-    h = mf_css_hash_u32(typo->text_decoration_style, h);
-    h = mf_css_hash_f32(typo->text_decoration_thickness, h);
-    h = mf_css_hash_c4(decC, h);
-    h = mf_css_hash_u32(typo->text_transform, h);
-    h = mf_css_hash_u32(typo->white_space, h);
-    h = mf_css_hash_u32(typo->overflow_wrap, h);
-    h = mf_css_hash_u32(typo->text_overflow, h);
-    h = mf_css_hash_u32(typo->line_clamp, h);
-    h = mf_css_hash_u32(typo->direction, h);
-    h = mf_css_hash_u32((uint32_t)typo->tabular_nums, h);
-    h = mf_css_hash_u32((uint32_t)typo->optimal_wrapping, h);
-    h = mf_css_hash_f32(typo->text_shadow.offset_x, h);
-    h = mf_css_hash_f32(typo->text_shadow.offset_y, h);
-    h = mf_css_hash_f32(typo->text_shadow.blur_radius, h);
-    h = mf_css_hash_c4(shC, h);
+    if (typo->text_decoration_line != MF_CSS_TEXT_DEC_NONE) {
+        h = mf_css_hash_f32(typo->text_decoration_thickness, h);
+        h = mf_css_hash_c4(decC, h);
+    }
+    if (shC.a > 0.004f) {
+        h = mf_css_hash_f32(typo->text_shadow.offset_x, h);
+        h = mf_css_hash_f32(typo->text_shadow.offset_y, h);
+        h = mf_css_hash_f32(typo->text_shadow.blur_radius, h);
+        h = mf_css_hash_c4(shC, h);
+    }
 
     uint32_t setBase = (uint32_t)(h & (MF_CSS_TEXT_CACHE_SETS - 1u)) * MF_CSS_TEXT_CACHE_WAYS;
     int lruSlot = (int)setBase;
@@ -1148,11 +1152,12 @@ static const MfCssColorMatrix kMfCssIdentityColorMatrix = {
 /* Populate active header fields of MfCssBoxUniforms without full 576B memset
  * (skips 288B of grad_colors[8], grad_pos, border_colors[4], filter_matrix when unused!) */
 static inline void mf_css_fill_box_common(MfCssBoxUniforms *u,
+                                          simd_float4x4 worldMat,
                                           const MfCssStyle *st,
                                           const MfCssLayoutResult *lr,
                                           const MfCssColorMatrix *cmat) {
     simd_float4 z4 = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    u->world_matrix  = mf_css_mat4_to_simd(lr->world_matrix);
+    u->world_matrix  = worldMat;
     u->rect          = simd_make_float4(lr->border_box.x, lr->border_box.y, lr->border_box.w, lr->border_box.h);
     u->radii         = simd_make_float4(lr->resolved_radius[0], lr->resolved_radius[1],
                                         lr->resolved_radius[2], lr->resolved_radius[3]);
@@ -1359,6 +1364,11 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
     uint32_t memoGen = _ancClipGen;
 
     BOOL inOverlay = NO;
+    BOOL activeClipPushed = NO;
+    BOOL activeClipRounded = NO;
+    simd_float4 activeClipRect = simd_make_float4(0, 0, 0, 0);
+    float activeClipRad = 0.0f;
+
     for (uint32_t pi = 0; pi < paintCount; pi++) {
         uint32_t nid = items[pi].node_id;
         MfCssLayoutResult lr = mf_css_tree_get_layout(tree, nid);
@@ -1399,10 +1409,32 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                     continue;
                 }
             }
-            if (clipRad > 0.5f) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
-            else                [_gfx pushClipRect:clipRect];
         }
 
+        /* Clip-state shadowing: avoid redundant push/pop on consecutive siblings with identical ancestor clip */
+        BOOL wantRounded = hasAncClip && (clipRad > 0.5f);
+        BOOL clipChanged = (hasAncClip != activeClipPushed) ||
+                           (hasAncClip && (wantRounded != activeClipRounded ||
+                                           clipRect.x != activeClipRect.x || clipRect.y != activeClipRect.y ||
+                                           clipRect.z != activeClipRect.z || clipRect.w != activeClipRect.w ||
+                                           (wantRounded && clipRad != activeClipRad)));
+        if (clipChanged) {
+            if (activeClipPushed) {
+                if (activeClipRounded) [_gfx popRoundedClipRect];
+                else                   [_gfx popClipRect];
+                activeClipPushed = NO;
+            }
+            if (hasAncClip) {
+                if (wantRounded) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
+                else             [_gfx pushClipRect:clipRect];
+                activeClipPushed = YES;
+                activeClipRounded = wantRounded;
+                activeClipRect = clipRect;
+                activeClipRad = clipRad;
+            }
+        }
+
+        simd_float4x4 worldMat = mf_css_mat4_to_simd(lr.world_matrix);
         MfCssColorMatrix cmatBuf;
         const MfCssColorMatrix *cmat = &kMfCssIdentityColorMatrix;
         if (!mf_css_filter_is_identity(&st->filter)) {
@@ -1418,7 +1450,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
             simd_float4 scol = mf_css_col4(sh->color);
             if (scol.w <= 0.002f) continue;
             MfCssBoxUniforms su;
-            mf_css_fill_box_common(&su, st, &lr, NULL);
+            mf_css_fill_box_common(&su, worldMat, st, &lr, NULL);
             su.bg_color = scol;
             su.shadow_params = simd_make_float4(1.0f, fmaxf(0.0f, sh->blur_radius), sh->spread_radius,
                                                 fmaxf(2.0f, st->corner_squircle));
@@ -1434,7 +1466,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
             simd_float4 dcol = mf_css_col4(st->filter.drop_shadow_color);
             if (dcol.w > 0.002f) {
                 MfCssBoxUniforms du;
-                mf_css_fill_box_common(&du, st, &lr, NULL);
+                mf_css_fill_box_common(&du, worldMat, st, &lr, NULL);
                 du.bg_color = dcol;
                 du.shadow_params = simd_make_float4(1.0f, fmaxf(0.0f, st->filter.drop_shadow_blur), 0.0f,
                                                     fmaxf(2.0f, st->corner_squircle));
@@ -1449,7 +1481,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
         /* 2. Real-time Dual-Kawase Backdrop Filter (frosted glass) */
         if (st->backdrop_filter.blur_px > 0.01f && lr.border_box.w > 0.5f && lr.border_box.h > 0.5f) {
             MfCssBoxUniforms bu;
-            mf_css_fill_box_common(&bu, st, &lr, NULL);
+            mf_css_fill_box_common(&bu, worldMat, st, &lr, NULL);
             [_gfx submitCssBackdrop:&bu blurPx:st->backdrop_filter.blur_px overlay:YES];
         }
 
@@ -1465,7 +1497,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
         }
         if ((bgCol.w > 0.002f || hasGrad || hasBorder) && lr.border_box.w > 0.01f && lr.border_box.h > 0.01f) {
             MfCssBoxUniforms bu;
-            mf_css_fill_box_common(&bu, st, &lr, cmat);
+            mf_css_fill_box_common(&bu, worldMat, st, &lr, cmat);
             bu.bg_color = bgCol;
             if (hasBorder) {
                 bu.border_widths = simd_make_float4(st->border_width[0], st->border_width[1],
@@ -1537,7 +1569,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
 
                 simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
+                iu.world_matrix = worldMat;
                 iu.dest_rect    = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
                 iu.box_rect     = simd_make_float4(targetBox.x, targetBox.y, targetBox.w, targetBox.h);
                 iu.radii        = simd_make_float4(lr.resolved_radius[0], lr.resolved_radius[1],
@@ -1577,7 +1609,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                                                                    (MfCssObjectFit)st->object_fit, px01, py01);
                 simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
+                iu.world_matrix = worldMat;
                 iu.dest_rect    = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
                 iu.box_rect     = simd_make_float4(lr.content_box.x, lr.content_box.y, lr.content_box.w, lr.content_box.h);
                 /* Inset corner radii by border+padding for replaced content box */
@@ -1611,7 +1643,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
             simd_float4 scol = mf_css_col4(sh->color);
             if (scol.w <= 0.002f) continue;
             MfCssBoxUniforms su;
-            mf_css_fill_box_common(&su, st, &lr, NULL);
+            mf_css_fill_box_common(&su, worldMat, st, &lr, NULL);
             su.bg_color = scol;
             su.shadow_params = simd_make_float4(2.0f, fmaxf(0.0f, sh->blur_radius), sh->spread_radius,
                                                 fmaxf(2.0f, st->corner_squircle));
@@ -1644,7 +1676,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                                  st->clip_path.kind != MF_CSS_CLIP_NONE);
                 simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
+                iu.world_matrix = worldMat;
                 iu.dest_rect    = simd_make_float4(tx, ty, ts->pt_w, ts->pt_h);
                 if (selfClip) {
                     iu.box_rect = simd_make_float4(lr.padding_box.x, lr.padding_box.y,
@@ -1678,7 +1710,7 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
             if (ocol.w > 0.002f) {
                 float exp = st->outline.offset + st->outline.width;
                 MfCssBoxUniforms ou;
-                mf_css_fill_box_common(&ou, st, &lr, NULL);
+                mf_css_fill_box_common(&ou, worldMat, st, &lr, NULL);
                 ou.rect = simd_make_float4(lr.border_box.x - exp, lr.border_box.y - exp,
                                            lr.border_box.w + exp * 2.0f, lr.border_box.h + exp * 2.0f);
                 ou.radii = simd_make_float4(fmaxf(0.0f, lr.resolved_radius[0] + exp),
@@ -1694,11 +1726,11 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                 [_gfx submitCssBox:&ou blendMode:0 overlay:inOverlay];
             }
         }
+    }
 
-        if (hasAncClip) {
-            if (clipRad > 0.5f) [_gfx popRoundedClipRect];
-            else                [_gfx popClipRect];
-        }
+    if (activeClipPushed) {
+        if (activeClipRounded) [_gfx popRoundedClipRect];
+        else                   [_gfx popClipRect];
     }
 }
 

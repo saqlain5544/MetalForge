@@ -151,18 +151,18 @@ struct MfSdfInstance {
 struct MfSdfOut {
     float4 position [[position]];
     float2 local_px;
-    float2 half_size;
+    float2 half_size [[flat]];
     float2 screen_px;
-    float2 viewport_size;
-    float4 fill_color;
-    float4 secondary_color;
-    float4 border_color;
-    float4 params;
-    float4 extra;
-    float4 clip_rect;
-    float4 rclip_rect;
-    float  rclip_radius;
-    float  time_sec;
+    float2 viewport_size [[flat]];
+    half4  fill_color [[flat]];
+    half4  secondary_color [[flat]];
+    half4  border_color [[flat]];
+    float4 params [[flat]];
+    float4 extra [[flat]];
+    float4 clip_rect [[flat]];
+    float4 rclip_rect [[flat]];
+    float  rclip_radius [[flat]];
+    float  time_sec [[flat]];
 };
 
 vertex MfSdfOut mf_sdf_vs(uint vid [[vertex_id]],
@@ -197,9 +197,9 @@ vertex MfSdfOut mf_sdf_vs(uint vid [[vertex_id]],
     out.half_size       = half_sz;
     out.screen_px       = pos_px;
     out.viewport_size   = u.viewport_size;
-    out.fill_color      = inst.fill_color;
-    out.secondary_color = inst.secondary_color;
-    out.border_color    = inst.border_color;
+    out.fill_color      = half4(inst.fill_color);
+    out.secondary_color = half4(inst.secondary_color);
+    out.border_color    = half4(inst.border_color);
     out.params          = inst.params;
     out.extra           = inst.extra;
     out.clip_rect       = inst.clip_rect;
@@ -378,10 +378,10 @@ fragment half4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
                 float norm_r = clamp(r / outer_r, 0.0f, 1.0f);
                 float C = max_c * norm_r;
                 rgb = mf_oklch_to_srgb_h(L, C, ang);
-                if (border_w > 0.01f && in.border_color.a > 0.001f) {
+                if (border_w > 0.01f && in.border_color.a > half(0.001h)) {
                     half rim_in = half(1.0f - smoothstep(-0.55f, 0.55f, d_disc + border_w));
-                    half rim_m  = clamp(half(1.0h) - rim_in, half(0.0h), half(1.0h)) * half(in.border_color.a);
-                    rgb = mix(rgb, half3(in.border_color.rgb), rim_m);
+                    half rim_m  = clamp(half(1.0h) - rim_in, half(0.0h), half(1.0h)) * in.border_color.a;
+                    rgb = mix(rgb, in.border_color.rgb, rim_m);
                 }
             }
             handle_r = outer_r * 0.78f;
@@ -559,10 +559,10 @@ fragment half4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         }
     }
 
-    if (border_w > 0.01f && in.border_color.a > 0.001f) {
+    if (border_w > 0.01f && in.border_color.a > half(0.001h)) {
         half inner_alpha = half(1.0f - smoothstep(-0.55f, 0.55f, d + border_w));
         half border_mask = clamp(half(1.0h) - inner_alpha, half(0.0h), half(1.0h));
-        half4 bcol = half4(in.border_color);
+        half4 bcol = in.border_color;
         half bm = bcol.a * border_mask;
         half inv_bm = half(1.0h) - bm;
         half out_a = fma(col.a, inv_bm, bm);
@@ -687,10 +687,10 @@ fragment half4 mf_backdrop_blur_fs(MfSdfOut in [[stage_in]],
     frosted = clamp(frosted + half3(fma(top_rim, half(0.14h), sheen + inner_bevel + dither)), half3(0.0h), half3(1.0h));
 
     half4 col = half4(frosted, half(1.0h));
-    if (border_w > 0.01f && in.border_color.a > 0.001f) {
+    if (border_w > 0.01f && in.border_color.a > half(0.001h)) {
         half inner_alpha = half(1.0f - smoothstep(-0.55f, 0.55f, d + border_w));
         half border_mask = clamp(half(1.0h) - inner_alpha, half(0.0h), half(1.0h));
-        half4 bcol = half4(in.border_color);
+        half4 bcol = in.border_color;
         half bm = bcol.a * border_mask;
         half inv_bm = half(1.0h) - bm;
         half out_a = fma(col.a, inv_bm, bm);
@@ -718,10 +718,10 @@ struct MfQuadOut {
     float4 position [[position]];
     float2 uv;
     float2 screen_px;
-    float4 tint;
-    float4 clip_rect;
-    float4 rclip_rect;
-    float  rclip_radius;
+    half4  tint [[flat]];
+    float4 clip_rect [[flat]];
+    float4 rclip_rect [[flat]];
+    float  rclip_radius [[flat]];
 };
 
 vertex MfQuadOut mf_quad_vs(uint vid [[vertex_id]],
@@ -740,7 +740,7 @@ vertex MfQuadOut mf_quad_vs(uint vid [[vertex_id]],
     out.position     = float4(ndc, 0.0f, 1.0f);
     out.uv           = mix(q.uv_rect.xy, q.uv_rect.zw, f);
     out.screen_px    = px;
-    out.tint         = q.tint;
+    out.tint         = half4(q.tint);
     out.clip_rect    = q.clip_rect;
     out.rclip_rect   = q.rclip_rect;
     out.rclip_radius = q.rclip_params.x;
@@ -769,8 +769,8 @@ fragment half4 mf_quad_fs(MfQuadOut in [[stage_in]],
 
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     half4 t = tex.sample(s, in.uv);
-    half a = half(in.tint.a) * edge_fade * rclip_a;
-    return half4(t.rgb * half3(in.tint.rgb) * a, t.a * a);
+    half a = in.tint.a * edge_fade * rclip_a;
+    return half4(t.rgb * in.tint.rgb * a, t.a * a);
 }
 
 /* =========================================================================
@@ -789,10 +789,10 @@ struct MfGlyphOut {
     float4 position [[position]];
     float2 uv;
     float2 screen_px;
-    float4 color;
-    float4 clip_rect;
-    float4 rclip_rect;
-    float  rclip_radius;
+    half4  color [[flat]];
+    float4 clip_rect [[flat]];
+    float4 rclip_rect [[flat]];
+    float  rclip_radius [[flat]];
 };
 
 vertex MfGlyphOut mf_atlas_text_vs(uint vid [[vertex_id]],
@@ -805,14 +805,14 @@ vertex MfGlyphOut mf_atlas_text_vs(uint vid [[vertex_id]],
     };
     MfGlyphInstance g = glyphs[iid];
     float2 f = kPos[vid];
-    float2 px = g.pos_size.xy + f * g.pos_size.zw;
+    float2 px = fma(f, g.pos_size.zw, g.pos_size.xy);
     float2 ndc = mf_px_to_ndc(px, u.viewport_size);
 
     MfGlyphOut out;
     out.position     = float4(ndc, 0.0f, 1.0f);
     out.uv           = mix(g.uv_rect.xy, g.uv_rect.zw, f);
     out.screen_px    = px;
-    out.color        = g.color;
+    out.color        = half4(g.color);
     out.clip_rect    = g.clip_rect;
     out.rclip_rect   = g.rclip_rect;
     out.rclip_radius = g.rclip_params.x;
@@ -842,9 +842,9 @@ fragment half4 mf_atlas_text_fs(MfGlyphOut in [[stage_in]],
 
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     half cov = atlasTex.sample(s, in.uv).r;
-    half a = cov * half(in.color.a) * edge_fade * rclip_a;
+    half a = cov * in.color.a * edge_fade * rclip_a;
     if (a <= half(0.002h)) discard_fragment();
-    return half4(half3(in.color.rgb) * a, a);
+    return half4(in.color.rgb * a, a);
 }
 
 /* =========================================================================
@@ -865,13 +865,13 @@ struct MfLineOut {
     float4 position [[position]];
     float2 local;
     float2 screen_px;
-    float  seg_len;
-    float  half_thick;
-    float  dashed;
-    float  dash_offset;
-    float4 color;
-    float4 rclip_rect;
-    float  rclip_radius;
+    float  seg_len [[flat]];
+    float  half_thick [[flat]];
+    float  dashed [[flat]];
+    float  dash_offset [[flat]];
+    half4  color [[flat]];
+    float4 rclip_rect [[flat]];
+    float  rclip_radius [[flat]];
 };
 
 vertex MfLineOut mf_line_vs(uint vid [[vertex_id]],
@@ -906,7 +906,7 @@ vertex MfLineOut mf_line_vs(uint vid [[vertex_id]],
     out.half_thick   = ht;
     out.dashed       = ln.dashed;
     out.dash_offset  = ln.dash_offset - u.time_sec * ln.flow_speed;
-    out.color        = ln.color;
+    out.color        = half4(ln.color);
     out.rclip_rect   = ln.rclip_rect;
     out.rclip_radius = ln.rclip_params.x;
     return out;
@@ -925,7 +925,7 @@ fragment half4 mf_line_fs(MfLineOut in [[stage_in]]) {
     }
     a *= rclip_a;
     if (a <= half(0.002h)) discard_fragment();
-    half4 c = half4(in.color);
+    half4 c = in.color;
     c.a *= a;
     return half4(c.rgb * c.a, c.a);
 }
@@ -944,11 +944,11 @@ struct MfParticleOut {
     float4 position [[position]];
     float2 local;
     float2 screen_px;
-    float  radius;
-    float  ring_w;
-    float4 color;
-    float4 rclip_rect;
-    float  rclip_radius;
+    float  radius [[flat]];
+    float  ring_w [[flat]];
+    half4  color [[flat]];
+    float4 rclip_rect [[flat]];
+    float  rclip_radius [[flat]];
 };
 
 vertex MfParticleOut mf_particle_vs(uint vid [[vertex_id]],
@@ -972,7 +972,7 @@ vertex MfParticleOut mf_particle_vs(uint vid [[vertex_id]],
     out.screen_px    = px;
     out.radius       = r;
     out.ring_w       = pt.pos_size.w;
-    out.color        = pt.color;
+    out.color        = half4(pt.color);
     out.rclip_rect   = pt.rclip_rect;
     out.rclip_radius = pt.rclip_params.x;
     return out;
@@ -995,9 +995,9 @@ fragment half4 mf_particle_fs(MfParticleOut in [[stage_in]]) {
         half halo = half(exp(-norm * norm * 2.8f)) * half(0.55h);
         a = clamp(core + halo, half(0.0h), half(1.0h));
     }
-    half out_a = a * half(in.color.a) * rclip_a;
+    half out_a = a * in.color.a * rclip_a;
     if (out_a <= half(0.002h)) discard_fragment();
-    return half4(half3(in.color.rgb) * out_a, out_a);
+    return half4(in.color.rgb * out_a, out_a);
 }
 
 /* =========================================================================
@@ -1018,8 +1018,8 @@ struct MfVecClipUniforms {
 struct MfVecOut {
     float4 position [[position]];
     float2 screen_px;
-    float4 color;
-    float  edge_aa;
+    half4  color;
+    half   edge_aa;
 };
 
 vertex MfVecOut mf_vec_vs(uint vid [[vertex_id]],
@@ -1030,8 +1030,8 @@ vertex MfVecOut mf_vec_vs(uint vid [[vertex_id]],
     MfVecOut out;
     out.position  = float4(ndc, 0.0f, 1.0f);
     out.screen_px = v.pos;
-    out.color     = v.color;
-    out.edge_aa   = v.edgeAA;
+    out.color     = half4(v.color);
+    out.edge_aa   = half(v.edgeAA);
     return out;
 }
 
@@ -1041,11 +1041,11 @@ fragment half4 mf_vec_fs(MfVecOut in [[stage_in]],
     if (rclip_a <= half(0.002h)) discard_fragment();
 
     /* Analytical smooth edge antialiasing (0 = outer feather edge, 1 = solid interior) */
-    half aa = half(clamp(in.edge_aa, 0.0f, 1.0f));
+    half aa = clamp(in.edge_aa, half(0.0h), half(1.0h));
     half cov = aa * aa * fma(half(-2.0h), aa, half(3.0h));
-    half out_a = clamp(half(in.color.a) * cov * rclip_a, half(0.0h), half(1.0h));
+    half out_a = clamp(in.color.a * cov * rclip_a, half(0.0h), half(1.0h));
     if (out_a <= half(0.002h)) discard_fragment();
-    return half4(half3(in.color.rgb) * out_a, out_a);
+    return half4(in.color.rgb * out_a, out_a);
 }
 
 /* =========================================================================
@@ -1204,9 +1204,9 @@ struct MfCssBoxUniforms {
 struct MfCssBoxOut {
     float4 position [[position]];
     float2 local_px;
-    float2 half_size;
+    float2 half_size [[flat]];
     float2 screen_px;
-    float2 viewport_size;
+    float2 viewport_size [[flat]];
     uint   box_idx [[flat]];
 };
 
@@ -1470,7 +1470,7 @@ struct MfCssImageOut {
     float4 position [[position]];
     float2 uv;
     float2 box_local_px;
-    float2 box_half_size;
+    float2 box_half_size [[flat]];
     float2 screen_px;
     uint   img_idx [[flat]];
 };

@@ -3647,6 +3647,18 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     BOOL anyAnim = NO;
     BOOL foundScrollChrome = NO;
 
+    /* Cache last parent's ancestor clip + shadow active clip stack to avoid redundant walks/pushes */
+    uint32_t cachedParentCid = MF_CSS_INVALID;
+    BOOL cachedParentValid = NO;
+    BOOL cachedParentHasClip = NO;
+    simd_float4 cachedParentClipRect = simd_make_float4(0, 0, 0, 0);
+    float cachedParentClipRad = 0.0f;
+
+    BOOL activeClipPushed = NO;
+    BOOL activeClipRounded = NO;
+    simd_float4 activeClipRect = simd_make_float4(0, 0, 0, 0);
+    float activeClipRad = 0.0f;
+
     for (uint32_t pi = 0; pi < paintCount; pi++) {
         uint32_t cid = items[pi].node_id;
         MfCssLayoutResult lr = mf_css_tree_get_layout(tree, cid);
@@ -3675,7 +3687,20 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 
         simd_float4 clipRect = simd_make_float4(0, 0, 0, 0);
         float clipRad = 0.0f;
-        BOOL hasAncClip = mf_dom_ancestor_clip(tree, cid, &clipRect, &clipRad);
+        BOOL hasAncClip = NO;
+        uint32_t parentCid = mf_css_tree_parent(tree, cid);
+        if (cachedParentValid && parentCid == cachedParentCid) {
+            hasAncClip = cachedParentHasClip;
+            clipRect = cachedParentClipRect;
+            clipRad = cachedParentClipRad;
+        } else {
+            hasAncClip = mf_dom_ancestor_clip(tree, cid, &clipRect, &clipRad);
+            cachedParentCid = parentCid;
+            cachedParentValid = YES;
+            cachedParentHasClip = hasAncClip;
+            cachedParentClipRect = clipRect;
+            cachedParentClipRad = clipRad;
+        }
         if (hasAncClip) {
             if (clipRect.z <= 0.0f || clipRect.w <= 0.0f) continue;
             simd_float4 wBox = mf_dom_box_screen_aabb(lr.world_matrix, lr.border_box);
@@ -3683,8 +3708,27 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                 wBox.y + wBox.w + 4.0f < clipRect.y || wBox.y - 4.0f > clipRect.y + clipRect.w) {
                 continue;
             }
-            if (clipRad > 0.5f) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
-            else                [_gfx pushClipRect:clipRect];
+        }
+        BOOL wantRounded = hasAncClip && (clipRad > 0.5f);
+        BOOL clipChanged = (hasAncClip != activeClipPushed) ||
+                           (hasAncClip && (wantRounded != activeClipRounded ||
+                                           clipRect.x != activeClipRect.x || clipRect.y != activeClipRect.y ||
+                                           clipRect.z != activeClipRect.z || clipRect.w != activeClipRect.w ||
+                                           (wantRounded && clipRad != activeClipRad)));
+        if (clipChanged) {
+            if (activeClipPushed) {
+                if (activeClipRounded) [_gfx popRoundedClipRect];
+                else                   [_gfx popClipRect];
+                activeClipPushed = NO;
+            }
+            if (hasAncClip) {
+                if (wantRounded) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
+                else             [_gfx pushClipRect:clipRect];
+                activeClipPushed = YES;
+                activeClipRounded = wantRounded;
+                activeClipRect = clipRect;
+                activeClipRad = clipRad;
+            }
         }
 
         MfRect b = lr.border_box;
@@ -3870,10 +3914,11 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
             }
         }
 
-        if (hasAncClip) {
-            if (clipRad > 0.5f) [_gfx popRoundedClipRect];
-            else                [_gfx popClipRect];
-        }
+    }
+
+    if (activeClipPushed) {
+        if (activeClipRounded) [_gfx popRoundedClipRect];
+        else                   [_gfx popClipRect];
     }
 
     if (foundScrollChrome) _invTagMask |= MF_DOM_INV_SCROLL_CHROME;

@@ -3104,7 +3104,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     return YES;
 }
 
-- (uint8_t)_cssBlendSlot:(uint8_t)blendMode {
+static inline uint8_t mf_css_blend_slot_inline(uint8_t blendMode) {
     if (blendMode == 1) return 1; /* multiply */
     if (blendMode == 2) return 2; /* screen */
     if (blendMode == 6) return 3; /* plus-lighter */
@@ -3114,85 +3114,85 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 - (void)submitCssBox:(const MfCssBoxUniforms *)box blendMode:(uint8_t)blendMode overlay:(BOOL)overlay {
     if (!box) return;
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
-    simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
-    simd_float4 rclipRect, rclipParams;
-    [self _activeRoundedClipRect:&rclipRect params:&rclipParams];
-
-    MfCssBoxUniforms copy = *box;
-    if (rclipParams.x > 0.01f && copy.rclip_params.x <= 0.01f) {
-        copy.rclip_rect = rclipRect;
-        copy.rclip_params = rclipParams;
+    simd_float4 hwClip = simd_make_float4(0, 0, 0, 0);
+    float rclipRad = 0.0f;
+    if (hasClip) {
+        const MfClipStackEntry *top = &_clipStack[_clipDepth <= MF_MAX_CLIP_STACK ? (_clipDepth - 1) : (MF_MAX_CLIP_STACK - 1)];
+        hwClip = top->rect;
+        rclipRad = top->radius;
     }
 
+    MfCssBoxUniforms *dst = NULL;
+    MfCssDrawCmd *cmd = NULL;
+    uint32_t idx = 0;
     if (overlay) {
         if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssBoxN >= MF_MAX_CSS_CMDS) return;
-        if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
-        if (![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
-        uint32_t idx = (uint32_t)_ovCssBoxN++;
-        _ovCssBoxes[idx] = copy;
-        MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
-        cmd->kind = MF_CSS_CMD_BOX;
-        cmd->blend_mode = [self _cssBlendSlot:blendMode];
-        cmd->has_hw_clip = hasClip;
-        cmd->data_idx = idx;
-        cmd->hw_clip = hwClip;
-        cmd->tex = nil;
+        if (_ovCssCmdN >= _ovCssCmdCap && ![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+        if (_ovCssBoxN >= _ovCssBoxCap && ![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
+        idx = (uint32_t)_ovCssBoxN++;
+        dst = &_ovCssBoxes[idx];
+        cmd = &_ovCssCmds[_ovCssCmdN++];
     } else {
         if (_cssCmdN >= MF_MAX_CSS_CMDS || _cssBoxN >= MF_MAX_CSS_CMDS) return;
-        if (![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
-        if (![self _growCssBoxes:&_cssBoxes cap:&_cssBoxCap count:_cssBoxN]) return;
-        uint32_t idx = (uint32_t)_cssBoxN++;
-        _cssBoxes[idx] = copy;
-        MfCssDrawCmd *cmd = &_cssCmds[_cssCmdN++];
-        cmd->kind = MF_CSS_CMD_BOX;
-        cmd->blend_mode = [self _cssBlendSlot:blendMode];
-        cmd->has_hw_clip = hasClip;
-        cmd->data_idx = idx;
-        cmd->hw_clip = hwClip;
-        cmd->tex = nil;
+        if (_cssCmdN >= _cssCmdCap && ![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
+        if (_cssBoxN >= _cssBoxCap && ![self _growCssBoxes:&_cssBoxes cap:&_cssBoxCap count:_cssBoxN]) return;
+        idx = (uint32_t)_cssBoxN++;
+        dst = &_cssBoxes[idx];
+        cmd = &_cssCmds[_cssCmdN++];
     }
+    *dst = *box;
+    if (rclipRad > 0.01f && dst->rclip_params.x <= 0.01f) {
+        dst->rclip_rect = hwClip;
+        dst->rclip_params = simd_make_float4(rclipRad, 0.0f, 0.0f, 0.0f);
+    }
+    cmd->kind = MF_CSS_CMD_BOX;
+    cmd->blend_mode = mf_css_blend_slot_inline(blendMode);
+    cmd->has_hw_clip = hasClip;
+    cmd->data_idx = idx;
+    cmd->hw_clip = hwClip;
+    cmd->tex = nil;
 }
 
 - (void)submitCssImage:(const MfCssImageUniforms *)img texture:(id<MTLTexture>)tex blendMode:(uint8_t)blendMode overlay:(BOOL)overlay {
     if (!img || !tex) return;
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
-    simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
-    simd_float4 rclipRect, rclipParams;
-    [self _activeRoundedClipRect:&rclipRect params:&rclipParams];
-
-    MfCssImageUniforms copy = *img;
-    if (rclipParams.x > 0.01f && copy.rclip_params.x <= 0.01f) {
-        copy.rclip_rect = rclipRect;
-        copy.rclip_params = rclipParams;
+    simd_float4 hwClip = simd_make_float4(0, 0, 0, 0);
+    float rclipRad = 0.0f;
+    if (hasClip) {
+        const MfClipStackEntry *top = &_clipStack[_clipDepth <= MF_MAX_CLIP_STACK ? (_clipDepth - 1) : (MF_MAX_CLIP_STACK - 1)];
+        hwClip = top->rect;
+        rclipRad = top->radius;
     }
 
+    MfCssImageUniforms *dst = NULL;
+    MfCssDrawCmd *cmd = NULL;
+    uint32_t idx = 0;
     if (overlay) {
         if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssImgN >= MF_MAX_CSS_CMDS) return;
-        if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
-        if (![self _growCssImgs:&_ovCssImgs cap:&_ovCssImgCap count:_ovCssImgN]) return;
-        uint32_t idx = (uint32_t)_ovCssImgN++;
-        _ovCssImgs[idx] = copy;
-        MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
-        cmd->kind = MF_CSS_CMD_IMAGE;
-        cmd->blend_mode = [self _cssBlendSlot:blendMode];
-        cmd->has_hw_clip = hasClip;
-        cmd->data_idx = idx;
-        cmd->hw_clip = hwClip;
-        cmd->tex = tex;
+        if (_ovCssCmdN >= _ovCssCmdCap && ![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+        if (_ovCssImgN >= _ovCssImgCap && ![self _growCssImgs:&_ovCssImgs cap:&_ovCssImgCap count:_ovCssImgN]) return;
+        idx = (uint32_t)_ovCssImgN++;
+        dst = &_ovCssImgs[idx];
+        cmd = &_ovCssCmds[_ovCssCmdN++];
     } else {
         if (_cssCmdN >= MF_MAX_CSS_CMDS || _cssImgN >= MF_MAX_CSS_CMDS) return;
-        if (![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
-        if (![self _growCssImgs:&_cssImgs cap:&_cssImgCap count:_cssImgN]) return;
-        uint32_t idx = (uint32_t)_cssImgN++;
-        _cssImgs[idx] = copy;
-        MfCssDrawCmd *cmd = &_cssCmds[_cssCmdN++];
-        cmd->kind = MF_CSS_CMD_IMAGE;
-        cmd->blend_mode = [self _cssBlendSlot:blendMode];
-        cmd->has_hw_clip = hasClip;
-        cmd->data_idx = idx;
-        cmd->hw_clip = hwClip;
-        cmd->tex = tex;
+        if (_cssCmdN >= _cssCmdCap && ![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
+        if (_cssImgN >= _cssImgCap && ![self _growCssImgs:&_cssImgs cap:&_cssImgCap count:_cssImgN]) return;
+        idx = (uint32_t)_cssImgN++;
+        dst = &_cssImgs[idx];
+        cmd = &_cssCmds[_cssCmdN++];
     }
+    *dst = *img;
+    if (rclipRad > 0.01f && dst->rclip_params.x <= 0.01f) {
+        dst->rclip_rect = hwClip;
+        dst->rclip_params = simd_make_float4(rclipRad, 0.0f, 0.0f, 0.0f);
+    }
+    cmd->kind = MF_CSS_CMD_IMAGE;
+    cmd->blend_mode = mf_css_blend_slot_inline(blendMode);
+    cmd->has_hw_clip = hasClip;
+    cmd->data_idx = idx;
+    cmd->hw_clip = hwClip;
+    cmd->tex = tex;
 }
 
 - (void)submitCssImage:(const MfCssImageUniforms *)img imageId:(uint32_t)imageId blendMode:(uint8_t)blendMode overlay:(BOOL)overlay {
@@ -3209,23 +3209,26 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (strength > _frameBlurStrength) _frameBlurStrength = strength;
 
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
-    simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
-    simd_float4 rclipRect, rclipParams;
-    [self _activeRoundedClipRect:&rclipRect params:&rclipParams];
-
-    MfCssBoxUniforms copy = *box;
-    if (rclipParams.x > 0.01f && copy.rclip_params.x <= 0.01f) {
-        copy.rclip_rect = rclipRect;
-        copy.rclip_params = rclipParams;
+    simd_float4 hwClip = simd_make_float4(0, 0, 0, 0);
+    float rclipRad = 0.0f;
+    if (hasClip) {
+        const MfClipStackEntry *top = &_clipStack[_clipDepth <= MF_MAX_CLIP_STACK ? (_clipDepth - 1) : (MF_MAX_CLIP_STACK - 1)];
+        hwClip = top->rect;
+        rclipRad = top->radius;
     }
 
     /* Backdrop commands always render in overlay layer after Dual-Kawase blur */
     (void)overlay;
     if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssBoxN >= MF_MAX_CSS_CMDS) return;
-    if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
-    if (![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
+    if (_ovCssCmdN >= _ovCssCmdCap && ![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+    if (_ovCssBoxN >= _ovCssBoxCap && ![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
     uint32_t idx = (uint32_t)_ovCssBoxN++;
-    _ovCssBoxes[idx] = copy;
+    MfCssBoxUniforms *dst = &_ovCssBoxes[idx];
+    *dst = *box;
+    if (rclipRad > 0.01f && dst->rclip_params.x <= 0.01f) {
+        dst->rclip_rect = hwClip;
+        dst->rclip_params = simd_make_float4(rclipRad, 0.0f, 0.0f, 0.0f);
+    }
     MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
     cmd->kind = MF_CSS_CMD_BACKDROP;
     cmd->blend_mode = 0;
@@ -3314,13 +3317,125 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 /* =========================================================================
+ * Render Command Encoder State-Shadowing Cache (Zero Redundant Metal Calls)
+ * ========================================================================= */
+typedef struct {
+    __unsafe_unretained id<MTLRenderPipelineState> pipeline;
+    __unsafe_unretained id<MTLBuffer>              vtxBuf1;
+    NSUInteger                                     vtxOff1;
+    __unsafe_unretained id<MTLBuffer>              fragBuf0;
+    NSUInteger                                     fragOff0;
+    __unsafe_unretained id<MTLTexture>             fragTex0;
+    MTLScissorRect                                 scissor;
+    BOOL                                           fuBound;
+    BOOL                                           fragBuf0IsBytes;
+    simd_float4                                    lastVecRclipRect;
+    float                                          lastVecRclipRad;
+    BOOL                                           hasVecRclip;
+} MfMetalEncoderState;
+
+static inline void mf_enc_state_init(MfMetalEncoderState *st, MTLScissorRect fullScissor) {
+    st->pipeline         = nil;
+    st->vtxBuf1          = nil;
+    st->vtxOff1          = NSUIntegerMax;
+    st->fragBuf0         = nil;
+    st->fragOff0         = NSUIntegerMax;
+    st->fragTex0         = nil;
+    st->scissor          = fullScissor;
+    st->fuBound          = NO;
+    st->fragBuf0IsBytes  = NO;
+    st->lastVecRclipRect = simd_make_float4(0, 0, 0, 0);
+    st->lastVecRclipRad  = -1.0f;
+    st->hasVecRclip      = NO;
+}
+
+static inline void mf_enc_set_pipeline(id<MTLRenderCommandEncoder> enc,
+                                       MfMetalEncoderState *st,
+                                       id<MTLRenderPipelineState> pipe) {
+    if (st->pipeline != pipe) {
+        [enc setRenderPipelineState:pipe];
+        st->pipeline = pipe;
+    }
+}
+
+static inline void mf_enc_set_frame_uniforms(id<MTLRenderCommandEncoder> enc,
+                                             MfMetalEncoderState *st,
+                                             const MfFrameUniforms *fu) {
+    if (!st->fuBound) {
+        [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+        st->fuBound = YES;
+    }
+}
+
+static inline void mf_enc_set_vtx_buf1(id<MTLRenderCommandEncoder> enc,
+                                       MfMetalEncoderState *st,
+                                       id<MTLBuffer> buf,
+                                       NSUInteger off) {
+    if (st->vtxBuf1 == buf) {
+        if (st->vtxOff1 != off) {
+            [enc setVertexBufferOffset:off atIndex:1];
+            st->vtxOff1 = off;
+        }
+    } else {
+        [enc setVertexBuffer:buf offset:off atIndex:1];
+        st->vtxBuf1 = buf;
+        st->vtxOff1 = off;
+    }
+}
+
+static inline void mf_enc_set_frag_buf0(id<MTLRenderCommandEncoder> enc,
+                                        MfMetalEncoderState *st,
+                                        id<MTLBuffer> buf,
+                                        NSUInteger off) {
+    if (!st->fragBuf0IsBytes && st->fragBuf0 == buf) {
+        if (st->fragOff0 != off) {
+            [enc setFragmentBufferOffset:off atIndex:0];
+            st->fragOff0 = off;
+        }
+    } else {
+        [enc setFragmentBuffer:buf offset:off atIndex:0];
+        st->fragBuf0 = buf;
+        st->fragOff0 = off;
+        st->fragBuf0IsBytes = NO;
+    }
+}
+
+static inline void mf_enc_set_frag_bytes0(id<MTLRenderCommandEncoder> enc,
+                                          MfMetalEncoderState *st,
+                                          const void *bytes,
+                                          NSUInteger len) {
+    [enc setFragmentBytes:bytes length:len atIndex:0];
+    st->fragBuf0 = nil;
+    st->fragOff0 = NSUIntegerMax;
+    st->fragBuf0IsBytes = YES;
+}
+
+static inline void mf_enc_set_frag_tex0(id<MTLRenderCommandEncoder> enc,
+                                        MfMetalEncoderState *st,
+                                        id<MTLTexture> tex) {
+    if (st->fragTex0 != tex) {
+        [enc setFragmentTexture:tex atIndex:0];
+        st->fragTex0 = tex;
+    }
+}
+
+static inline void mf_enc_set_scissor(id<MTLRenderCommandEncoder> enc,
+                                      MfMetalEncoderState *st,
+                                      MTLScissorRect target) {
+    if (!mf_scissor_eq(st->scissor, target)) {
+        [enc setScissorRect:target];
+        st->scissor = target;
+    }
+}
+
+/* =========================================================================
  * Render Pass Encoding (Base Layer -> Optional Dual-Kawase -> Overlay Layer)
  * ========================================================================= */
 - (void)encodeInstancedBatchesWithEnc:(id<MTLRenderCommandEncoder>)enc
+                                state:(MfMetalEncoderState *)encState
                               batches:(const MfClipBatch *)batches
                                batchN:(int)batchN
                           fullScissor:(MTLScissorRect)fullScissor
-                           curScissor:(MTLScissorRect *)curScissor
                                   rtW:(NSUInteger)rtW
                                   rtH:(NSUInteger)rtH
                             drawCalls:(uint32_t *)drawCalls
@@ -3334,10 +3449,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             target = mf_scissor_from_logical(b->clip, _vpW, _vpH, rtW, rtH, &empty);
             if (empty) continue;
         }
-        if (!mf_scissor_eq(*curScissor, target)) {
-            [enc setScissorRect:target];
-            *curScissor = target;
-        }
+        mf_enc_set_scissor(enc, encState, target);
         [enc drawPrimitives:MTLPrimitiveTypeTriangle
                 vertexStart:0
                 vertexCount:6
@@ -3350,6 +3462,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
 /* filterMode: 0 = all SDF batches (no backdrop texture), 1 = skip backdrop batches, 2 = ONLY backdrop batches, 3 = all with backdrop switching */
 - (void)encodeSdfBatchesWithEnc:(id<MTLRenderCommandEncoder>)enc
+                          state:(MfMetalEncoderState *)encState
                        uniforms:(const MfFrameUniforms *)fu
                         instBuf:(id<MTLBuffer>)instBuf
                          offset:(NSUInteger)off
@@ -3358,31 +3471,14 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                         blurTex:(id<MTLTexture>)blurTex
                      filterMode:(int)filterMode
                     fullScissor:(MTLScissorRect)fullScissor
-                     curScissor:(MTLScissorRect *)curScissor
                             rtW:(NSUInteger)rtW
                             rtH:(NSUInteger)rtH
                       drawCalls:(uint32_t *)drawCalls {
-    int activePipe = -1; /* 0 = sdfPipe, 1 = backdropPipe */
     for (int i = 0; i < batchN; i++) {
         const MfClipBatch *b = &batches[i];
         if (b->count == 0) continue;
         if (filterMode == 1 && b->is_backdrop) continue;
         if (filterMode == 2 && !b->is_backdrop) continue;
-
-        int wantPipe = (b->is_backdrop && blurTex && _backdropPipe) ? 1 : 0;
-        if (wantPipe != activePipe) {
-            if (wantPipe == 1) {
-                [enc setRenderPipelineState:_backdropPipe];
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                [enc setVertexBuffer:instBuf offset:off atIndex:1];
-                [enc setFragmentTexture:blurTex atIndex:0];
-            } else {
-                [enc setRenderPipelineState:_sdfPipe];
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                [enc setVertexBuffer:instBuf offset:off atIndex:1];
-            }
-            activePipe = wantPipe;
-        }
 
         MTLScissorRect target = fullScissor;
         if (b->has_clip) {
@@ -3390,10 +3486,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             target = mf_scissor_from_logical(b->clip, _vpW, _vpH, rtW, rtH, &empty);
             if (empty) continue;
         }
-        if (!mf_scissor_eq(*curScissor, target)) {
-            [enc setScissorRect:target];
-            *curScissor = target;
+
+        if (b->is_backdrop && blurTex && _backdropPipe) {
+            mf_enc_set_pipeline(enc, encState, _backdropPipe);
+            mf_enc_set_frag_tex0(enc, encState, blurTex);
+        } else {
+            mf_enc_set_pipeline(enc, encState, _sdfPipe);
         }
+        mf_enc_set_frame_uniforms(enc, encState, fu);
+        mf_enc_set_vtx_buf1(enc, encState, instBuf, off);
+        mf_enc_set_scissor(enc, encState, target);
         [enc drawPrimitives:MTLPrimitiveTypeTriangle
                 vertexStart:0
                 vertexCount:6
@@ -3404,19 +3506,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)encodeVecBatchesWithEnc:(id<MTLRenderCommandEncoder>)enc
+                          state:(MfMetalEncoderState *)encState
                          idxBuf:(id<MTLBuffer>)idxBuf
                          idxOff:(NSUInteger)idxOff
                         batches:(const MfClipBatch *)batches
                          batchN:(int)batchN
                     fullScissor:(MTLScissorRect)fullScissor
-                     curScissor:(MTLScissorRect *)curScissor
                             rtW:(NSUInteger)rtW
                             rtH:(NSUInteger)rtH
                       drawCalls:(uint32_t *)drawCalls
                    vecDrawCalls:(uint32_t *)vecDrawCalls {
-    BOOL hasBoundClip = NO;
-    simd_float4 lastRclipRect = simd_make_float4(0, 0, 0, 0);
-    float lastRclipRad = -1.0f;
     for (int i = 0; i < batchN; i++) {
         const MfClipBatch *b = &batches[i];
         if (b->count < 3u) continue;
@@ -3426,20 +3525,18 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             target = mf_scissor_from_logical(b->clip, _vpW, _vpH, rtW, rtH, &empty);
             if (empty) continue;
         }
-        if (!mf_scissor_eq(*curScissor, target)) {
-            [enc setScissorRect:target];
-            *curScissor = target;
-        }
-        if (!hasBoundClip || lastRclipRad != b->rclip_radius ||
-            (b->rclip_radius > 0.01f && !mf_float4_eq(lastRclipRect, b->rclip_rect))) {
+        mf_enc_set_scissor(enc, encState, target);
+        if (!encState->hasVecRclip || !encState->fragBuf0IsBytes ||
+            encState->lastVecRclipRad != b->rclip_radius ||
+            (b->rclip_radius > 0.01f && !mf_float4_eq(encState->lastVecRclipRect, b->rclip_rect))) {
             MfVecClipUniforms vc = {
                 b->rclip_rect,
                 simd_make_float4(b->rclip_radius, 0.0f, 0.0f, 0.0f)
             };
-            [enc setFragmentBytes:&vc length:sizeof(vc) atIndex:0];
-            lastRclipRect = b->rclip_rect;
-            lastRclipRad = b->rclip_radius;
-            hasBoundClip = YES;
+            mf_enc_set_frag_bytes0(enc, encState, &vc, sizeof(vc));
+            encState->lastVecRclipRect = b->rclip_rect;
+            encState->lastVecRclipRad = b->rclip_radius;
+            encState->hasVecRclip = YES;
         }
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                         indexCount:(NSUInteger)b->count
@@ -3452,6 +3549,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)encodeLayerWithEnc:(id<MTLRenderCommandEncoder>)enc
+                     state:(MfMetalEncoderState *)encState
                   uniforms:(const MfFrameUniforms *)fu
                    instBuf:(id<MTLBuffer>)instBuf
                 instBufCap:(NSUInteger)instBufCap
@@ -3466,7 +3564,6 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                        rtW:(NSUInteger)rtW
                        rtH:(NSUInteger)rtH
                fullScissor:(MTLScissorRect)fullScissor
-                curScissor:(MTLScissorRect *)curScissor
                  drawCalls:(uint32_t *)drawCalls
             atlasDrawCalls:(uint32_t *)atlasDrawCalls
               vecDrawCalls:(uint32_t *)vecDrawCalls
@@ -3486,8 +3583,6 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                      quads:(const MfQueuedQuad *)quads quadN:(int)quadN {
     uint8_t *dst = instBuf ? (uint8_t *)instBuf.contents : NULL;
     if (outSdfOff) *outSdfOff = 0;
-    BOOL fuBound = NO;
-    BOOL instBufBound = NO;
 
     if (sdfN > 0 && sdfBN > 0 && _sdfPipe && dst && sdf && sdfB) {
         NSUInteger bytes = (NSUInteger)sdfN * sizeof(MfSdfInstance);
@@ -3495,12 +3590,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         if (off + bytes <= instBufCap) {
             memcpy(dst + off, sdf, bytes);
             if (outSdfOff) *outSdfOff = off;
-            [self encodeSdfBatchesWithEnc:enc uniforms:fu instBuf:instBuf offset:off
+            [self encodeSdfBatchesWithEnc:enc state:encState uniforms:fu instBuf:instBuf offset:off
                                   batches:sdfB batchN:sdfBN blurTex:blurTex filterMode:sdfFilterMode
-                              fullScissor:fullScissor curScissor:curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+                              fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
             *bufOffset = off + mf_align256(bytes);
-            fuBound = YES;
-            instBufBound = YES;
         }
     }
     if (vecVtxN > 0u && vecIdxN >= 3u && vecBN > 0 && _vecPipe && vecVtxBuf && vecIdxBuf && vecVerts && vecIndices && vecB) {
@@ -3513,16 +3606,12 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         if (vDst && iDst && vOff + vBytes <= vecVtxBufCap && iOff + iBytes <= vecIdxBufCap) {
             memcpy(vDst + vOff, vecVerts, vBytes);
             memcpy(iDst + iOff, vecIndices, iBytes);
-            [enc setRenderPipelineState:_vecPipe];
-            if (!fuBound) {
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                fuBound = YES;
-            }
-            [enc setVertexBuffer:vecVtxBuf offset:vOff atIndex:1];
-            instBufBound = NO;
-            [self encodeVecBatchesWithEnc:enc idxBuf:vecIdxBuf idxOff:iOff
+            mf_enc_set_pipeline(enc, encState, _vecPipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, vecVtxBuf, vOff);
+            [self encodeVecBatchesWithEnc:enc state:encState idxBuf:vecIdxBuf idxOff:iOff
                                   batches:vecB batchN:vecBN
-                              fullScissor:fullScissor curScissor:curScissor
+                              fullScissor:fullScissor
                                       rtW:rtW rtH:rtH drawCalls:drawCalls vecDrawCalls:vecDrawCalls];
             *vecVtxOffset = vOff + mf_align256(vBytes);
             *vecIdxOffset = iOff + mf_align256(iBytes);
@@ -3533,15 +3622,11 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         NSUInteger off = *bufOffset;
         if (off + bytes <= instBufCap) {
             memcpy(dst + off, lines, bytes);
-            [enc setRenderPipelineState:_linePipe];
-            if (!fuBound) {
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                fuBound = YES;
-            }
-            if (instBufBound) [enc setVertexBufferOffset:off atIndex:1];
-            else { [enc setVertexBuffer:instBuf offset:off atIndex:1]; instBufBound = YES; }
-            [self encodeInstancedBatchesWithEnc:enc batches:lineB batchN:lineBN
-                                    fullScissor:fullScissor curScissor:curScissor
+            mf_enc_set_pipeline(enc, encState, _linePipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, instBuf, off);
+            [self encodeInstancedBatchesWithEnc:enc state:encState batches:lineB batchN:lineBN
+                                    fullScissor:fullScissor
                                             rtW:rtW rtH:rtH drawCalls:drawCalls trackSecondary:NULL];
             *bufOffset = off + mf_align256(bytes);
         }
@@ -3551,15 +3636,11 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         NSUInteger off = *bufOffset;
         if (off + bytes <= instBufCap) {
             memcpy(dst + off, parts, bytes);
-            [enc setRenderPipelineState:_particlePipe];
-            if (!fuBound) {
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                fuBound = YES;
-            }
-            if (instBufBound) [enc setVertexBufferOffset:off atIndex:1];
-            else { [enc setVertexBuffer:instBuf offset:off atIndex:1]; instBufBound = YES; }
-            [self encodeInstancedBatchesWithEnc:enc batches:partB batchN:partBN
-                                    fullScissor:fullScissor curScissor:curScissor
+            mf_enc_set_pipeline(enc, encState, _particlePipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, instBuf, off);
+            [self encodeInstancedBatchesWithEnc:enc state:encState batches:partB batchN:partBN
+                                    fullScissor:fullScissor
                                             rtW:rtW rtH:rtH drawCalls:drawCalls trackSecondary:NULL];
             *bufOffset = off + mf_align256(bytes);
         }
@@ -3569,16 +3650,12 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         NSUInteger off = *bufOffset;
         if (off + bytes <= instBufCap) {
             memcpy(dst + off, glyphs, bytes);
-            [enc setRenderPipelineState:_atlasTextPipe];
-            if (!fuBound) {
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                fuBound = YES;
-            }
-            if (instBufBound) [enc setVertexBufferOffset:off atIndex:1];
-            else { [enc setVertexBuffer:instBuf offset:off atIndex:1]; instBufBound = YES; }
-            [enc setFragmentTexture:_atlasTex atIndex:0];
-            [self encodeInstancedBatchesWithEnc:enc batches:glyphB batchN:glyphBN
-                                    fullScissor:fullScissor curScissor:curScissor
+            mf_enc_set_pipeline(enc, encState, _atlasTextPipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, instBuf, off);
+            mf_enc_set_frag_tex0(enc, encState, _atlasTex);
+            [self encodeInstancedBatchesWithEnc:enc state:encState batches:glyphB batchN:glyphBN
+                                    fullScissor:fullScissor
                                             rtW:rtW rtH:rtH drawCalls:drawCalls trackSecondary:atlasDrawCalls];
             *bufOffset = off + mf_align256(bytes);
         }
@@ -3591,13 +3668,9 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             for (int i = 0; i < quadN; i++) {
                 qDst[i] = quads[i].q;
             }
-            [enc setRenderPipelineState:_quadPipe];
-            if (!fuBound) {
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-            }
-            if (instBufBound) [enc setVertexBufferOffset:off atIndex:1];
-            else { [enc setVertexBuffer:instBuf offset:off atIndex:1]; }
-            id<MTLTexture> lastTex = nil;
+            mf_enc_set_pipeline(enc, encState, _quadPipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, instBuf, off);
             for (int i = 0; i < quadN; i++) {
                 if (!quads[i].tex) continue;
                 MTLScissorRect target = fullScissor;
@@ -3606,24 +3679,22 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                     target = mf_scissor_from_logical(quads[i].hw_clip, _vpW, _vpH, rtW, rtH, &empty);
                     if (empty) continue;
                 }
-                if (!mf_scissor_eq(*curScissor, target)) {
-                    [enc setScissorRect:target];
-                    *curScissor = target;
-                }
-                if (quads[i].tex != lastTex) {
-                    [enc setFragmentTexture:quads[i].tex atIndex:0];
-                    lastTex = quads[i].tex;
-                }
+                mf_enc_set_scissor(enc, encState, target);
+                mf_enc_set_frag_tex0(enc, encState, quads[i].tex);
                 int startIdx = i;
                 NSUInteger runLen = 1;
                 while (i + 1 < quadN && quads[i + 1].tex == quads[startIdx].tex) {
-                    MTLScissorRect nxTarget = fullScissor;
-                    if (quads[i + 1].has_hw_clip) {
-                        BOOL nxEmpty = NO;
-                        nxTarget = mf_scissor_from_logical(quads[i + 1].hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
-                        if (nxEmpty) break;
+                    const MfQueuedQuad *nx = &quads[i + 1];
+                    if (nx->has_hw_clip != quads[startIdx].has_hw_clip ||
+                        (nx->has_hw_clip && !mf_float4_eq(nx->hw_clip, quads[startIdx].hw_clip))) {
+                        MTLScissorRect nxTarget = fullScissor;
+                        if (nx->has_hw_clip) {
+                            BOOL nxEmpty = NO;
+                            nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                            if (nxEmpty) break;
+                        }
+                        if (!mf_scissor_eq(target, nxTarget)) break;
                     }
-                    if (!mf_scissor_eq(target, nxTarget)) break;
                     runLen++;
                     i++;
                 }
@@ -3640,6 +3711,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)encodeCssQueueWithEnc:(id<MTLRenderCommandEncoder>)enc
+                        state:(MfMetalEncoderState *)encState
                      uniforms:(const MfFrameUniforms *)fu
                        cssBuf:(id<MTLBuffer>)cssBuf
                     cssBufCap:(NSUInteger)cssBufCap
@@ -3649,7 +3721,6 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                          imgs:(const MfCssImageUniforms *)imgs imgN:(int)imgN
                       blurTex:(id<MTLTexture>)blurTex
                   fullScissor:(MTLScissorRect)fullScissor
-                   curScissor:(MTLScissorRect *)curScissor
                           rtW:(NSUInteger)rtW
                           rtH:(NSUInteger)rtH
                     drawCalls:(uint32_t *)drawCalls {
@@ -3681,12 +3752,6 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         }
     }
 
-    id<MTLRenderPipelineState> activePipe = nil;
-    int activeBufKind = -1; /* 0 = boxes, 1 = imgs */
-    BOOL cssBufBound = NO;
-    id<MTLTexture> activeTex = nil;
-    BOOL fuBound = NO;
-
     for (int i = 0; i < cmdN; i++) {
         const MfCssDrawCmd *c = &cmds[i];
         MTLScissorRect target = fullScissor;
@@ -3695,33 +3760,15 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             target = mf_scissor_from_logical(c->hw_clip, _vpW, _vpH, rtW, rtH, &empty);
             if (empty) continue;
         }
-        if (!mf_scissor_eq(*curScissor, target)) {
-            [enc setScissorRect:target];
-            *curScissor = target;
-        }
 
         if (c->kind == MF_CSS_CMD_BOX) {
             id<MTLRenderPipelineState> want = _cssBoxPipe[c->blend_mode & 3u];
             if (!want || !hasBoxes || c->data_idx >= (uint32_t)boxN) continue;
-            if (want != activePipe) {
-                [enc setRenderPipelineState:want];
-                activePipe = want;
-                if (!fuBound) {
-                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                    fuBound = YES;
-                }
-            }
-            if (activeBufKind != 0) {
-                if (!cssBufBound) {
-                    [enc setVertexBuffer:cssBuf offset:boxOff atIndex:1];
-                    [enc setFragmentBuffer:cssBuf offset:boxOff atIndex:0];
-                    cssBufBound = YES;
-                } else {
-                    [enc setVertexBufferOffset:boxOff atIndex:1];
-                    [enc setFragmentBufferOffset:boxOff atIndex:0];
-                }
-                activeBufKind = 0;
-            }
+            mf_enc_set_scissor(enc, encState, target);
+            mf_enc_set_pipeline(enc, encState, want);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, cssBuf, boxOff);
+            mf_enc_set_frag_buf0(enc, encState, cssBuf, boxOff);
             /* Batch consecutive CSS boxes with matching blend mode, scissor & contiguous indices */
             uint32_t startIdx = c->data_idx;
             NSUInteger runLen = 1;
@@ -3733,13 +3780,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                     nx->data_idx >= (uint32_t)boxN) {
                     break;
                 }
-                MTLScissorRect nxTarget = fullScissor;
-                if (nx->has_hw_clip) {
-                    BOOL nxEmpty = NO;
-                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
-                    if (nxEmpty) break;
+                if (nx->has_hw_clip != c->has_hw_clip ||
+                    (nx->has_hw_clip && !mf_float4_eq(nx->hw_clip, c->hw_clip))) {
+                    MTLScissorRect nxTarget = fullScissor;
+                    if (nx->has_hw_clip) {
+                        BOOL nxEmpty = NO;
+                        nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                        if (nxEmpty) break;
+                    }
+                    if (!mf_scissor_eq(target, nxTarget)) break;
                 }
-                if (!mf_scissor_eq(target, nxTarget)) break;
                 runLen++;
                 i++;
             }
@@ -3752,29 +3802,12 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         } else if (c->kind == MF_CSS_CMD_IMAGE) {
             id<MTLRenderPipelineState> want = _cssImagePipe[c->blend_mode & 3u];
             if (!want || !hasImgs || !c->tex || c->data_idx >= (uint32_t)imgN) continue;
-            if (want != activePipe) {
-                [enc setRenderPipelineState:want];
-                activePipe = want;
-                if (!fuBound) {
-                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                    fuBound = YES;
-                }
-            }
-            if (activeBufKind != 1) {
-                if (!cssBufBound) {
-                    [enc setVertexBuffer:cssBuf offset:imgOff atIndex:1];
-                    [enc setFragmentBuffer:cssBuf offset:imgOff atIndex:0];
-                    cssBufBound = YES;
-                } else {
-                    [enc setVertexBufferOffset:imgOff atIndex:1];
-                    [enc setFragmentBufferOffset:imgOff atIndex:0];
-                }
-                activeBufKind = 1;
-            }
-            if (c->tex != activeTex) {
-                [enc setFragmentTexture:c->tex atIndex:0];
-                activeTex = c->tex;
-            }
+            mf_enc_set_scissor(enc, encState, target);
+            mf_enc_set_pipeline(enc, encState, want);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, cssBuf, imgOff);
+            mf_enc_set_frag_buf0(enc, encState, cssBuf, imgOff);
+            mf_enc_set_frag_tex0(enc, encState, c->tex);
             uint32_t startIdx = c->data_idx;
             NSUInteger runLen = 1;
             while (i + 1 < cmdN) {
@@ -3786,13 +3819,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                     nx->data_idx >= (uint32_t)imgN) {
                     break;
                 }
-                MTLScissorRect nxTarget = fullScissor;
-                if (nx->has_hw_clip) {
-                    BOOL nxEmpty = NO;
-                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
-                    if (nxEmpty) break;
+                if (nx->has_hw_clip != c->has_hw_clip ||
+                    (nx->has_hw_clip && !mf_float4_eq(nx->hw_clip, c->hw_clip))) {
+                    MTLScissorRect nxTarget = fullScissor;
+                    if (nx->has_hw_clip) {
+                        BOOL nxEmpty = NO;
+                        nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                        if (nxEmpty) break;
+                    }
+                    if (!mf_scissor_eq(target, nxTarget)) break;
                 }
-                if (!mf_scissor_eq(target, nxTarget)) break;
                 runLen++;
                 i++;
             }
@@ -3804,29 +3840,12 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             (*drawCalls)++;
         } else if (c->kind == MF_CSS_CMD_BACKDROP) {
             if (!_cssBackdropPipe || !hasBoxes || !blurTex || c->data_idx >= (uint32_t)boxN) continue;
-            if (_cssBackdropPipe != activePipe) {
-                [enc setRenderPipelineState:_cssBackdropPipe];
-                activePipe = _cssBackdropPipe;
-                if (!fuBound) {
-                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                    fuBound = YES;
-                }
-            }
-            if (activeBufKind != 0) {
-                if (!cssBufBound) {
-                    [enc setVertexBuffer:cssBuf offset:boxOff atIndex:1];
-                    [enc setFragmentBuffer:cssBuf offset:boxOff atIndex:0];
-                    cssBufBound = YES;
-                } else {
-                    [enc setVertexBufferOffset:boxOff atIndex:1];
-                    [enc setFragmentBufferOffset:boxOff atIndex:0];
-                }
-                activeBufKind = 0;
-            }
-            if (blurTex != activeTex) {
-                [enc setFragmentTexture:blurTex atIndex:0];
-                activeTex = blurTex;
-            }
+            mf_enc_set_scissor(enc, encState, target);
+            mf_enc_set_pipeline(enc, encState, _cssBackdropPipe);
+            mf_enc_set_frame_uniforms(enc, encState, fu);
+            mf_enc_set_vtx_buf1(enc, encState, cssBuf, boxOff);
+            mf_enc_set_frag_buf0(enc, encState, cssBuf, boxOff);
+            mf_enc_set_frag_tex0(enc, encState, blurTex);
             uint32_t startIdx = c->data_idx;
             NSUInteger runLen = 1;
             while (i + 1 < cmdN) {
@@ -3836,13 +3855,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                     nx->data_idx >= (uint32_t)boxN) {
                     break;
                 }
-                MTLScissorRect nxTarget = fullScissor;
-                if (nx->has_hw_clip) {
-                    BOOL nxEmpty = NO;
-                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
-                    if (nxEmpty) break;
+                if (nx->has_hw_clip != c->has_hw_clip ||
+                    (nx->has_hw_clip && !mf_float4_eq(nx->hw_clip, c->hw_clip))) {
+                    MTLScissorRect nxTarget = fullScissor;
+                    if (nx->has_hw_clip) {
+                        BOOL nxEmpty = NO;
+                        nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                        if (nxEmpty) break;
+                    }
+                    if (!mf_scissor_eq(target, nxTarget)) break;
                 }
-                if (!mf_scissor_eq(target, nxTarget)) break;
                 runLen++;
                 i++;
             }
@@ -3922,12 +3944,13 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:_mainRpd];
         _mainRpd.colorAttachments[0].texture = nil;
-        MTLScissorRect curScissor = fullScissor;
-        [self encodeLayerWithEnc:enc uniforms:fu
+        MfMetalEncoderState encState;
+        mf_enc_state_init(&encState, fullScissor);
+        [self encodeLayerWithEnc:enc state:&encState uniforms:fu
                          instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
                        vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
                        vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
-                             rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
+                             rtW:rtW rtH:rtH fullScissor:fullScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:0
                              sdf:_sdf sdfN:_sdfN sdfBatches:_sdfBatches sdfBatchN:_sdfBatchN
@@ -3936,19 +3959,19 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                            parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
                           glyphs:_glyphs glyphN:_glyphN glyphBatches:_glyphBatches glyphBatchN:_glyphBatchN
                            quads:_quads quadN:_quadN];
-        [self encodeCssQueueWithEnc:enc uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+        [self encodeCssQueueWithEnc:enc state:&encState uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
                                cmds:_cssCmds cmdN:_cssCmdN
                               boxes:_cssBoxes boxN:_cssBoxN imgs:_cssImgs imgN:_cssImgN blurTex:nil
-                        fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
-        [self encodeCssQueueWithEnc:enc uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+                        fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+        [self encodeCssQueueWithEnc:enc state:&encState uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
                                cmds:_ovCssCmds cmdN:_ovCssCmdN
                               boxes:_ovCssBoxes boxN:_ovCssBoxN imgs:_ovCssImgs imgN:_ovCssImgN blurTex:nil
-                        fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
-        [self encodeLayerWithEnc:enc uniforms:fu
+                        fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+        [self encodeLayerWithEnc:enc state:&encState uniforms:fu
                          instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
                        vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
                        vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
-                             rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
+                             rtW:rtW rtH:rtH fullScissor:fullScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:0
                              sdf:_ovSdf sdfN:_ovSdfN sdfBatches:_ovSdfBatches sdfBatchN:_ovSdfBatchN
@@ -3976,12 +3999,13 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
         id<MTLRenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:_mainRpd];
         _mainRpd.colorAttachments[0].texture = nil;
-        MTLScissorRect curScissor = fullScissor;
-        [self encodeLayerWithEnc:enc1 uniforms:fu
+        MfMetalEncoderState encState1;
+        mf_enc_state_init(&encState1, fullScissor);
+        [self encodeLayerWithEnc:enc1 state:&encState1 uniforms:fu
                          instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
                        vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
                        vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:&baseSdfOff
-                             rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
+                             rtW:rtW rtH:rtH fullScissor:fullScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:1
                              sdf:_sdf sdfN:_sdfN sdfBatches:_sdfBatches sdfBatchN:_sdfBatchN
@@ -3990,10 +4014,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                            parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
                           glyphs:_glyphs glyphN:_glyphN glyphBatches:_glyphBatches glyphBatchN:_glyphBatchN
                            quads:_quads quadN:_quadN];
-        [self encodeCssQueueWithEnc:enc1 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+        [self encodeCssQueueWithEnc:enc1 state:&encState1 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
                                cmds:_cssCmds cmdN:_cssCmdN
                               boxes:_cssBoxes boxN:_cssBoxN imgs:_cssImgs imgN:_cssImgN blurTex:nil
-                        fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+                        fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
         [enc1 endEncoding];
     }
 
@@ -4055,27 +4079,28 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         _compositeRpd.colorAttachments[0].texture = targetTex;
         id<MTLRenderCommandEncoder> enc5 = [cb renderCommandEncoderWithDescriptor:_compositeRpd];
         _compositeRpd.colorAttachments[0].texture = nil;
-        [enc5 setRenderPipelineState:_blitPipe];
-        [enc5 setFragmentTexture:_sceneTex atIndex:0];
+        MfMetalEncoderState encState5;
+        mf_enc_state_init(&encState5, fullScissor);
+        mf_enc_set_pipeline(enc5, &encState5, _blitPipe);
+        mf_enc_set_frag_tex0(enc5, &encState5, _sceneTex);
         [enc5 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
         (*drawCalls)++;
 
-        MTLScissorRect curScissor = fullScissor;
         if (_hasBaseBackdropBlur && _sdfN > 0 && _sdfBatchN > 0 && instBuf && _sdfBatches) {
-            [self encodeSdfBatchesWithEnc:enc5 uniforms:fu instBuf:instBuf offset:baseSdfOff
+            [self encodeSdfBatchesWithEnc:enc5 state:&encState5 uniforms:fu instBuf:instBuf offset:baseSdfOff
                                   batches:_sdfBatches batchN:_sdfBatchN blurTex:_blurHalfTex filterMode:2
-                              fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+                              fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
         }
-        [self encodeCssQueueWithEnc:enc5 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+        [self encodeCssQueueWithEnc:enc5 state:&encState5 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
                                cmds:_ovCssCmds cmdN:_ovCssCmdN
                               boxes:_ovCssBoxes boxN:_ovCssBoxN imgs:_ovCssImgs imgN:_ovCssImgN blurTex:_blurHalfTex
-                        fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
+                        fullScissor:fullScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
 
-        [self encodeLayerWithEnc:enc5 uniforms:fu
+        [self encodeLayerWithEnc:enc5 state:&encState5 uniforms:fu
                          instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
                        vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
                        vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
-                             rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
+                             rtW:rtW rtH:rtH fullScissor:fullScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:_blurHalfTex sdfFilterMode:3
                              sdf:_ovSdf sdfN:_ovSdfN sdfBatches:_ovSdfBatches sdfBatchN:_ovSdfBatchN

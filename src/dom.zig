@@ -32,32 +32,53 @@ const ATTR_VAL_CAP: usize = 64;
 
 // Compact deterministic slab capacities (Slab 0 lives inline inside `Dom`;
 // overflow slabs allocate lazily at most once and are reused across `clear()`).
-const INLINE_SLAB_SHIFT = 3;
-const INLINE_SLAB_SIZE: usize = 1 << INLINE_SLAB_SHIFT; // 8 inline styles (~32.5 KB)
-const MAX_INLINE_SLABS: usize = MAX_DOM_NODES / INLINE_SLAB_SIZE; // 64 * 8 = 512
+const INLINE_SLAB_SHIFT = 2;
+const INLINE_SLAB_SIZE: usize = 1 << INLINE_SLAB_SHIFT; // 4 inline styles (~16.3 KB)
+const MAX_INLINE_SLABS: usize = MAX_DOM_NODES / INLINE_SLAB_SIZE; // 128 * 4 = 512
 
-const SMALL_TEXT_SLAB_SHIFT = 7;
-const SMALL_TEXT_SLAB_SIZE: usize = 1 << SMALL_TEXT_SLAB_SHIFT; // 128 * 64B = 8 KB
-const MAX_SMALL_TEXT_SLABS: usize = MAX_DOM_NODES / SMALL_TEXT_SLAB_SIZE; // 4 * 128 = 512
+const SMALL_TEXT_SLAB_SHIFT = 6;
+const SMALL_TEXT_SLAB_SIZE: usize = 1 << SMALL_TEXT_SLAB_SHIFT; // 64 * 64B = 4 KB
+const MAX_SMALL_TEXT_SLABS: usize = MAX_DOM_NODES / SMALL_TEXT_SLAB_SIZE; // 8 * 64 = 512
 
-const LARGE_TEXT_SLAB_SHIFT = 4;
-const LARGE_TEXT_SLAB_SIZE: usize = 1 << LARGE_TEXT_SLAB_SHIFT; // 16 * 512B = 8 KB
-const MAX_LARGE_TEXT_SLABS: usize = MAX_DOM_NODES / LARGE_TEXT_SLAB_SIZE; // 32 * 16 = 512
+const LARGE_TEXT_SLAB_SHIFT = 3;
+const LARGE_TEXT_SLAB_SIZE: usize = 1 << LARGE_TEXT_SLAB_SHIFT; // 8 * 512B = 4 KB
+const MAX_LARGE_TEXT_SLABS: usize = MAX_DOM_NODES / LARGE_TEXT_SLAB_SIZE; // 64 * 8 = 512
 const LARGE_TEXT_BIT: u16 = 0x8000;
 const TEXT_SLOT_MASK: u16 = 0x7FFF;
 
-const ID_SLAB_SHIFT = 7;
-const ID_SLAB_SIZE: usize = 1 << ID_SLAB_SHIFT; // 128 * 48B = 6 KB
-const MAX_ID_SLABS: usize = MAX_DOM_NODES / ID_SLAB_SIZE; // 4 * 128 = 512
+const ID_SLAB_SHIFT = 5;
+const ID_SLAB_SIZE: usize = 1 << ID_SLAB_SHIFT; // 32 * 48B = 1.5 KB
+const MAX_ID_SLABS: usize = MAX_DOM_NODES / ID_SLAB_SIZE; // 16 * 32 = 512
 
-const PH_SLAB_SHIFT = 5;
-const PH_SLAB_SIZE: usize = 1 << PH_SLAB_SHIFT; // 32 * 64B = 2 KB
-const MAX_PH_SLABS: usize = MAX_DOM_NODES / PH_SLAB_SIZE; // 16 * 32 = 512
+const PH_SLAB_SHIFT = 4;
+const PH_SLAB_SIZE: usize = 1 << PH_SLAB_SHIFT; // 16 * 64B = 1 KB
+const MAX_PH_SLABS: usize = MAX_DOM_NODES / PH_SLAB_SIZE; // 32 * 16 = 512
 
-const ATTR_SLAB_SHIFT = 7;
-const ATTR_SLAB_SIZE: usize = 1 << ATTR_SLAB_SHIFT; // 128 * 92B = 11.5 KB
-const MAX_ATTR_SLABS: usize = 8; // 8 * 128 = 1024 total attributes
+const ATTR_SLAB_SHIFT = 6;
+const ATTR_SLAB_SIZE: usize = 1 << ATTR_SLAB_SHIFT; // 64 * 92B = 5.8 KB
+const MAX_ATTR_SLABS: usize = 16; // 16 * 64 = 1024 total attributes
 const MAX_ATTR_POOL: usize = ATTR_SLAB_SIZE * MAX_ATTR_SLABS;
+
+const POOL_BITSET_WORDS: usize = MAX_DOM_NODES / 64; // 8 * u64 = 64B (8x smaller than [512]u8)
+
+inline fn bitsetAlloc(words: *[POOL_BITSET_WORDS]u64) u16 {
+    for (words, 0..) |*w, wi| {
+        const inv = ~w.*;
+        if (inv != 0) {
+            const bit: u6 = @intCast(@ctz(inv));
+            w.* |= (@as(u64, 1) << bit);
+            return @intCast((wi << 6) | @as(usize, bit));
+        }
+    }
+    return NO_POOL;
+}
+
+inline fn bitsetFree(words: *[POOL_BITSET_WORDS]u64, idx: u16) void {
+    if (idx >= MAX_DOM_NODES) return;
+    const wi = idx >> 6;
+    const bit: u6 = @intCast(idx & 63);
+    words[wi] &= ~(@as(u64, 1) << bit);
+}
 
 const EMPTY_CSTR: [1:0]u8 = .{0};
 
@@ -283,19 +304,19 @@ pub const Dom = struct {
 
     small_text_inline: [SMALL_TEXT_SLAB_SIZE][SMALL_TEXT_CAP]u8 = @splat(@splat(0)),
     small_text_overflow: [MAX_SMALL_TEXT_SLABS - 1]?*[SMALL_TEXT_SLAB_SIZE][SMALL_TEXT_CAP]u8 = @splat(null),
-    small_text_used: [MAX_DOM_NODES]u8 = @splat(0),
+    small_text_used: [POOL_BITSET_WORDS]u64 = @splat(0),
 
     large_text_inline: [LARGE_TEXT_SLAB_SIZE][TEXT_BUF_CAP]u8 = @splat(@splat(0)),
     large_text_overflow: [MAX_LARGE_TEXT_SLABS - 1]?*[LARGE_TEXT_SLAB_SIZE][TEXT_BUF_CAP]u8 = @splat(null),
-    large_text_used: [MAX_DOM_NODES]u8 = @splat(0),
+    large_text_used: [POOL_BITSET_WORDS]u64 = @splat(0),
 
     id_inline: [ID_SLAB_SIZE][SHORT_STR_CAP]u8 = @splat(@splat(0)),
     id_overflow: [MAX_ID_SLABS - 1]?*[ID_SLAB_SIZE][SHORT_STR_CAP]u8 = @splat(null),
-    id_used: [MAX_DOM_NODES]u8 = @splat(0),
+    id_used: [POOL_BITSET_WORDS]u64 = @splat(0),
 
     ph_inline: [PH_SLAB_SIZE][PLACEHOLDER_CAP]u8 = @splat(@splat(0)),
     ph_overflow: [MAX_PH_SLABS - 1]?*[PH_SLAB_SIZE][PLACEHOLDER_CAP]u8 = @splat(null),
-    ph_used: [MAX_DOM_NODES]u8 = @splat(0),
+    ph_used: [POOL_BITSET_WORDS]u64 = @splat(0),
 
     attr_inline: [ATTR_SLAB_SIZE]AttrPoolEntry = @splat(.{}),
     attr_overflow: [MAX_ATTR_SLABS - 1]?*[ATTR_SLAB_SIZE]AttrPoolEntry = @splat(null),
@@ -567,32 +588,30 @@ pub const Dom = struct {
         const idx = slot & TEXT_SLOT_MASK;
         if (idx >= MAX_DOM_NODES) return;
         if ((slot & LARGE_TEXT_BIT) != 0) {
-            self.large_text_used[idx] = 0;
+            bitsetFree(&self.large_text_used, idx);
         } else {
-            self.small_text_used[idx] = 0;
+            bitsetFree(&self.small_text_used, idx);
         }
     }
 
     fn allocSmallTextSlot(self: *Dom) u16 {
-        for (0..MAX_DOM_NODES) |i| {
-            if (self.small_text_used[i] == 0) {
-                if (self.smallTextBufMut(@intCast(i)) == null) return NO_POOL;
-                self.small_text_used[i] = 1;
-                return @intCast(i);
-            }
+        const idx = bitsetAlloc(&self.small_text_used);
+        if (idx == NO_POOL) return NO_POOL;
+        if (self.smallTextBufMut(idx) == null) {
+            bitsetFree(&self.small_text_used, idx);
+            return NO_POOL;
         }
-        return NO_POOL;
+        return idx;
     }
 
     fn allocLargeTextSlot(self: *Dom) u16 {
-        for (0..MAX_DOM_NODES) |i| {
-            if (self.large_text_used[i] == 0) {
-                if (self.largeTextBufMut(@intCast(i)) == null) return NO_POOL;
-                self.large_text_used[i] = 1;
-                return @as(u16, @intCast(i)) | LARGE_TEXT_BIT;
-            }
+        const idx = bitsetAlloc(&self.large_text_used);
+        if (idx == NO_POOL) return NO_POOL;
+        if (self.largeTextBufMut(idx) == null) {
+            bitsetFree(&self.large_text_used, idx);
+            return NO_POOL;
         }
-        return NO_POOL;
+        return idx | LARGE_TEXT_BIT;
     }
 
     pub fn nodeTextSlice(self: *const Dom, id: u32) []const u8 {
@@ -869,10 +888,10 @@ pub const Dom = struct {
         self.freeInlineStyleSlot(self.nodes[node_id].inline_style_idx);
         self.freeTextSlot(self.nodes[node_id].text_slot);
         if (self.nodes[node_id].id_slot != NO_POOL and self.nodes[node_id].id_slot < MAX_DOM_NODES) {
-            self.id_used[self.nodes[node_id].id_slot] = 0;
+            bitsetFree(&self.id_used, self.nodes[node_id].id_slot);
         }
         if (self.nodes[node_id].placeholder_slot != NO_POOL and self.nodes[node_id].placeholder_slot < MAX_DOM_NODES) {
-            self.ph_used[self.nodes[node_id].placeholder_slot] = 0;
+            bitsetFree(&self.ph_used, self.nodes[node_id].placeholder_slot);
         }
         self.freeNodeAttrs(node_id);
 
@@ -1757,7 +1776,7 @@ pub const Dom = struct {
         const n = clampUtf8Len(str, SHORT_STR_CAP - 1);
         if (n == 0) {
             if (self.nodes[id].id_slot != NO_POOL and self.nodes[id].id_slot < MAX_DOM_NODES) {
-                self.id_used[self.nodes[id].id_slot] = 0;
+                bitsetFree(&self.id_used, self.nodes[id].id_slot);
             }
             self.nodes[id].id_slot = NO_POOL;
             self.nodes[id].id_hash = 0;
@@ -1766,13 +1785,7 @@ pub const Dom = struct {
         }
         var slot = self.nodes[id].id_slot;
         if (slot == NO_POOL) {
-            for (0..MAX_DOM_NODES) |i| {
-                if (self.id_used[i] == 0) {
-                    slot = @intCast(i);
-                    self.id_used[i] = 1;
-                    break;
-                }
-            }
+            slot = bitsetAlloc(&self.id_used);
             if (slot == NO_POOL) return false;
             self.nodes[id].id_slot = slot;
         }
@@ -1989,7 +2002,7 @@ pub const Dom = struct {
         const n = clampUtf8Len(ph, PLACEHOLDER_CAP - 1);
         if (n == 0) {
             if (self.nodes[id].placeholder_slot != NO_POOL and self.nodes[id].placeholder_slot < MAX_DOM_NODES) {
-                self.ph_used[self.nodes[id].placeholder_slot] = 0;
+                bitsetFree(&self.ph_used, self.nodes[id].placeholder_slot);
             }
             self.nodes[id].placeholder_slot = NO_POOL;
             self.dirty = true;
@@ -1997,13 +2010,7 @@ pub const Dom = struct {
         }
         var slot = self.nodes[id].placeholder_slot;
         if (slot == NO_POOL) {
-            for (0..MAX_DOM_NODES) |i| {
-                if (self.ph_used[i] == 0) {
-                    slot = @intCast(i);
-                    self.ph_used[i] = 1;
-                    break;
-                }
-            }
+            slot = bitsetAlloc(&self.ph_used);
             if (slot == NO_POOL) return false;
             self.nodes[id].placeholder_slot = slot;
         }
