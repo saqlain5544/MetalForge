@@ -3249,6 +3249,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     snprintf(hbuf, sizeof(hbuf), "%.1f", angDeg);
     mf_dom_set_attr(_dom, did, "hue", hbuf);
     mf_dom_set_value_f32(_dom, did, angDeg);
+    mf_dom_emit(_dom, did, MF_EVT_INPUT, (float)pt.x, (float)pt.y, angDeg, false);
     [_gfx wake];
     return YES;
 }
@@ -3275,6 +3276,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     MfDomSplitSyncSlot *sl = [self _splitSyncSlotForNode:did];
     sl->ratio = ratio;
     sl->vertical = vert;
+    mf_dom_emit(_dom, did, MF_EVT_INPUT, (float)pt.x, (float)pt.y, ratio, false);
     [_gfx wake];
     return YES;
 }

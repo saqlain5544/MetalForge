@@ -2198,6 +2198,28 @@ pub const Dom = struct {
         }
     }
 
+    pub fn emit(
+        self: *Dom,
+        target_id: u32,
+        kind: EventKind,
+        x: f32,
+        y: f32,
+        value_f32: f32,
+        checked: bool,
+    ) bool {
+        if (target_id == DOM_INVALID or target_id >= MAX_DOM_NODES or !self.nodes[target_id].used) return false;
+        var ev = DomEvent{
+            .kind = @intFromEnum(kind),
+            .target_id = target_id,
+            .x = if (std.math.isFinite(x)) x else 0.0,
+            .y = if (std.math.isFinite(y)) y else 0.0,
+            .value_f32 = if (std.math.isFinite(value_f32)) value_f32 else 0.0,
+            .checked = checked,
+        };
+        self.dispatchBubbling(target_id, &ev);
+        return true;
+    }
+
     pub fn focusNode(self: *Dom, id: u32) void {
         const next_f = if (id != DOM_INVALID and self.isFocusable(id)) id else DOM_INVALID;
         if (self.focused_id == next_f) return;
@@ -4264,6 +4286,19 @@ export fn mf_dom_off(d_opt: ?*Dom, id: u32, kind_raw: u32) void {
     const d = d_opt orelse return;
     d.off(id, T.enumFromU32(EventKind, kind_raw, .click));
 }
+export fn mf_dom_emit(
+    d_opt: ?*Dom,
+    target_id: u32,
+    kind_raw: u32,
+    x: f32,
+    y: f32,
+    value_f32: f32,
+    checked: bool,
+) bool {
+    const d = d_opt orelse return false;
+    if (kind_raw > @intFromEnum(EventKind.scroll)) return false;
+    return d.emit(target_id, T.enumFromU32(EventKind, kind_raw, .click), x, y, value_f32, checked);
+}
 export fn mf_dom_focus(d_opt: ?*Dom, id: u32) void {
     if (d_opt) |d| d.focusNode(id);
 }
@@ -4597,7 +4632,7 @@ fn testAttachmentDtor(_: ?*anyopaque) callconv(.c) void {
 }
 
 test "Unified DOM APIs: <mf-*> tags, attachments, layouts, springs/keyframes, OKLCH themes, signals & a11y" {
-    try std.testing.expect(@sizeOf(DomNode) <= 160);
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(DomNode));
     try std.testing.expect(@sizeOf(Dom) <= 620 * 1024);
 
     const dom = mf_dom_create() orelse return error.OutOfMemory;
@@ -4645,4 +4680,12 @@ test "Unified DOM APIs: <mf-*> tags, attachments, layouts, springs/keyframes, OK
     const m_idx = a11y_tree.findById(@as(u64, m) + 1);
     try std.testing.expect(m_idx >= 0);
     try std.testing.expectEqual(a11y.Role.dialog, a11y_tree.nodes[@intCast(m_idx)].role);
+
+    // 3. Synthetic event emission & bubbling (mf_dom_emit)
+    g_click_count = 0;
+    try std.testing.expect(dom.on(r, .input, &onTestClick, null));
+    try std.testing.expect(mf_dom_emit(dom, cw, @intFromEnum(EventKind.input), 12.0, 34.0, 210.0, false));
+    try std.testing.expectEqual(@as(u32, 1), g_click_count);
+    try std.testing.expect(!mf_dom_emit(dom, DOM_INVALID, @intFromEnum(EventKind.input), 0, 0, 0, false));
+    try std.testing.expect(!mf_dom_emit(dom, cw, 99, 0, 0, 0, false));
 }

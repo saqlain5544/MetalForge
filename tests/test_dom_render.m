@@ -33,6 +33,27 @@ static void on_deploy_click(MfDom *dom, MfDomEvent *e, void *ud) {
     }
 }
 
+typedef struct {
+    uint32_t count;
+    uint32_t last_target;
+    uint32_t last_current;
+    float    last_x;
+    float    last_y;
+    float    last_val;
+} NativeInputRec;
+
+static void on_native_input(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)dom;
+    NativeInputRec *rec = (NativeInputRec *)ud;
+    if (!rec || !e) return;
+    rec->count++;
+    rec->last_target  = e->target_id;
+    rec->last_current = e->current_target_id;
+    rec->last_x       = e->x;
+    rec->last_y       = e->y;
+    rec->last_val     = e->value_f32;
+}
+
 int main(void) {
     @autoreleasepool {
         printf("[test_dom_render] Running Zero-GC Declarative HTML+CSS Metal GPU App verification...\n");
@@ -506,15 +527,28 @@ int main(void) {
         [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.65];
         CHECK(mf_dom_get_layout(host.dom, modId).visible == false);
 
-        /* 1. Color wheel drag updates hue (`value_f32` + `hue` attr) */
+        /* 1. Color wheel drag updates hue (`value_f32` + `hue` attr) & emits bubbling MF_EVT_INPUT */
+        NativeInputRec cwRec = { 0 };
+        NativeInputRec rootRec = { 0 };
+        uint32_t mfRootId = mf_dom_root(host.dom);
+        CHECK(mf_dom_on(host.dom, cwId, MF_EVT_INPUT, on_native_input, &cwRec));
+        CHECK(mf_dom_on(host.dom, mfRootId, MF_EVT_INPUT, on_native_input, &rootRec));
         MfRect cwR = mf_dom_get_layout(host.dom, cwId).content_box;
+        NSPoint cwDragPt = NSMakePoint(cwR.x + cwR.w * 0.5f, cwR.y + cwR.h * 0.88f);
         CHECK([host handleMouseDownAt:NSMakePoint(cwR.x + cwR.w * 0.85f, cwR.y + cwR.h * 0.5f)] == YES);
-        CHECK([host handleMouseDraggedAt:NSMakePoint(cwR.x + cwR.w * 0.5f, cwR.y + cwR.h * 0.88f)] == YES);
-        CHECK([host handleMouseUpAt:NSMakePoint(cwR.x + cwR.w * 0.5f, cwR.y + cwR.h * 0.88f)] == YES);
+        CHECK([host handleMouseDraggedAt:cwDragPt] == YES);
+        CHECK([host handleMouseUpAt:cwDragPt] == YES);
         float newHue = mf_dom_get_value_f32(host.dom, cwId);
         CHECK(newHue > 70.0f && newHue < 110.0f);
         const char *hueAttr = mf_dom_get_attr(host.dom, cwId, "hue");
         CHECK(hueAttr != NULL && fabsf(strtof(hueAttr, NULL) - newHue) < 1.0f);
+        CHECK(cwRec.count >= 3u);
+        CHECK(cwRec.last_target == cwId && cwRec.last_current == cwId);
+        CHECK(fabsf(cwRec.last_val - newHue) < 1e-3f);
+        CHECK(fabsf(cwRec.last_x - (float)cwDragPt.x) < 1e-3f && fabsf(cwRec.last_y - (float)cwDragPt.y) < 1e-3f);
+        CHECK(rootRec.count >= 3u && rootRec.last_target == cwId && rootRec.last_current == mfRootId);
+        mf_dom_off(host.dom, cwId, MF_EVT_INPUT);
+        mf_dom_off(host.dom, mfRootId, MF_EVT_INPUT);
 
         /* 2. Canvas pointer drag adds stroke & scroll wheel zooms */
         uint32_t cvId = mf_dom_get_by_id(host.dom, "cv");
@@ -543,9 +577,11 @@ int main(void) {
         CHECK([host spawnParticlesAt:simd_make_float2((float)xpPt.x, (float)xpPt.y) forNodeId:ptId confetti:YES] == YES);
         CHECK([host spawnRippleAt:simd_make_float2((float)xpPt.x, (float)xpPt.y) forNodeId:ptId] == YES);
 
-        /* 4. Split-pane drag adjusts ratio & updates CSS Grid children */
+        /* 4. Split-pane drag adjusts ratio, updates CSS Grid children & emits MF_EVT_INPUT */
         uint32_t spId = mf_dom_get_by_id(host.dom, "sp");
         uint32_t spA  = mf_dom_get_by_id(host.dom, "sp-a");
+        NativeInputRec spRec = { 0 };
+        CHECK(mf_dom_on(host.dom, spId, MF_EVT_INPUT, on_native_input, &spRec));
         MfRect spR = mf_dom_get_layout(host.dom, spId).content_box;
         float spAWBefore = mf_dom_get_layout(host.dom, spA).border_box.w;
         NSPoint divMid = NSMakePoint(spR.x + spR.w * 0.5f, spR.y + spR.h * 0.5f);
@@ -555,6 +591,8 @@ int main(void) {
         CHECK([host handleMouseUpAt:divDst] == YES);
         float spRatio = mf_dom_get_value_f32(host.dom, spId);
         CHECK(spRatio > 0.65f && spRatio < 0.80f);
+        CHECK(spRec.count >= 3u && spRec.last_target == spId && fabsf(spRec.last_val - spRatio) < 1e-3f);
+        mf_dom_off(host.dom, spId, MF_EVT_INPUT);
         [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.70];
         CHECK(mf_dom_get_layout(host.dom, spA).border_box.w > spAWBefore + 10.0f);
 

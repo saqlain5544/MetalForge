@@ -22,8 +22,8 @@ Build complete, production-grade native macOS Apple Silicon applications — Saa
 
 MetalForge v6.0.0 unifies every subsystem in the framework under a single cohesive DOM surface:
 
-- **394 unique `mf_dom_*` functions** with **zero symbol collisions**:
-  - **107 core DOM APIs** in [`include/mf_dom.h`](../include/mf_dom.h) (`src/dom.zig`): lifecycle, CSS/HTML parsing, tree manipulation, interactive controls, W3C event bubbling, CSS Grid L2 layout, 32-slot zero-leak node attachments, programmatic layout builders, spring/keyframe animations, OKLCH/Any-Style themes, 64-slot reactive signal bindings, and VoiceOver accessibility sync.
+- **395 unique `mf_dom_*` functions** with **zero symbol collisions**:
+  - **108 core DOM APIs** in [`include/mf_dom.h`](../include/mf_dom.h) (`src/dom.zig`): lifecycle, CSS/HTML parsing, tree manipulation, interactive controls, W3C event bubbling & synthetic `mf_dom_emit`, CSS Grid L2 layout, 32-slot zero-leak node attachments, programmatic layout builders, spring/keyframe animations, OKLCH/Any-Style themes, 64-slot reactive signal bindings, and VoiceOver accessibility sync.
   - **287 unified tool & subsystem APIs** in [`include/mf_dom_tools.h`](../include/mf_dom_tools.h) (`src/dom_tools.zig`, 76 Zig C-ABI exports + 211 zero-overhead C `static inline` facades): 2D BVH spatial index, XPBD physics, GPU particles/ripples/shake, GPU drawing canvas, DAG node-graph, gap-buffer code editor, SVG parser/tessellator, charts/LTTB/FFT, reactive signal store, 48kHz multi-bus audio DSP + live spectrum, OKLCH/Any-Style math, chord keymaps, virtual list/split-pane math, profiler/safety auditor, 128B memory pools, lock-free concurrency/radix/scans, ARM64 NEON SIMD, computational geometry/One-Euro filter, statistical math, UTF-8 BiDi/clusters, and macOS platform helpers.
 - **61 semantic & native element tags (`MfDomTag` `0..60`)**, including **18 `<mf-*>` native tool & overlay elements (`43..60`)** rendered directly by Metal GPU pipelines inside `MFDomHost`.
 - **Zero-bloat compact memory footprint**: `sizeof(DomNode) == 152 B` and base `sizeof(MfDom) == 589,488 B` (`575.7 KiB`) for up to `MF_DOM_MAX_NODES = 512` nodes, backed by reusable 64 B / 512 B NUL-terminated slabs, a lazy `MfCssAnimator` (allocated only when transitions or `@keyframes` are used), a 32-slot attachment table (`MF_DOM_MAX_ATTACHMENTS = 32`), and a 64-slot signal-binding table (`MF_DOM_MAX_SIGNAL_BINDINGS = 64`).
@@ -488,6 +488,14 @@ static void on_wheel_change(MfDom *dom, MfDomEvent *evt, void *ud) {
 
 Events bubble from `evt->target_id` up through ancestors (`evt->current_target_id`). Set `evt->stop_propagation = true` to halt bubbling or `evt->prevent_default = true` to cancel default control behavior.
 
+You can also dispatch synthetic bubbling events directly from C/Zig or custom hosts using `mf_dom_emit` (used internally by `MFDomHost` to emit `MF_EVT_INPUT` when dragging `<mf-color-wheel>` hue or `<mf-split-pane>` ratios):
+
+```c
+/* Bubbles a synthetic MfDomEvent from target_id up through its ancestors.
+ * Returns true if target_id is valid and live (sanitizes non-finite floats to 0). */
+bool ok = mf_dom_emit(dom, target_id, MF_EVT_INPUT, ptr_x, ptr_y, value_f32, false);
+```
+
 Query nodes using `#id`, `.class`, `tag`, compound selectors (`button.cta.primary`), or comma-separated lists:
 
 ```c
@@ -740,7 +748,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
   ```html
   <mf-color-wheel id="picker" lightness="0.72" chroma="0.22" hue="255" wheel-style="0" />
   ```
-- **Attributes & Behavior**: `lightness` (`0..1`), `chroma` (`0..0.35`), `hue` (`0..360`), `wheel-style` (`0` = full Hue-Chroma disc, `1` = hue ring + inner swatch, `2` = annular hue ring). Rendered in a single Metal SDF quad (`MF_MAT_OKLCH_WHEEL`). Clicking/dragging updates the node's `value_f32` (hue in degrees) and fires `MF_EVT_INPUT` / `MF_EVT_CHANGE`.
+- **Attributes & Behavior**: `lightness` (`0..1`), `chroma` (`0..0.35`), `hue` (`0..360`), `wheel-style` (`0` = full Hue-Chroma disc, `1` = hue ring + inner swatch, `2` = annular hue ring). Rendered in a single Metal SDF quad (`MF_MAT_OKLCH_WHEEL`). Clicking/dragging updates the node's `value_f32` (hue in degrees) and `hue`/`chroma` attributes, and emits a bubbling `MF_EVT_INPUT` via `mf_dom_emit` with `event->value_f32 == hue`.
 
 #### 9. `<mf-xpbd>` (`MF_TAG_MF_XPBD = 51`) — Interactive 2D XPBD Elastic Physics Stage
 - **HTML**:
@@ -764,7 +772,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
     <main>Right Pane</main>
   </mf-split-pane>
   ```
-- **Attributes & Behavior**: `direction="horizontal|vertical"`, `ratio="0.1..0.9"`. Renders a tactile grab handle between its first two child elements and adjusts the CSS Grid track ratio live while dragging.
+- **Attributes & Behavior**: `direction="horizontal|vertical"`, `ratio="0.1..0.9"`. Renders a tactile grab handle between its first two child elements, adjusts the CSS Grid track ratio and `value_f32` live while dragging, and emits a bubbling `MF_EVT_INPUT` via `mf_dom_emit` with `event->value_f32 == ratio`.
 
 #### 12. `<mf-virtual-list>` (`MF_TAG_MF_VIRTUAL_LIST = 54`) — O(1) Million-Row Virtualized List
 - **HTML**:

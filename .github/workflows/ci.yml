@@ -39,7 +39,7 @@ jobs:
       - name: Zig Unit Tests (ReleaseFast)
         run: zig build test -Doptimize=ReleaseFast
 
-      - name: Full Verification (Zig + 17 C/ObjC -Werror Suites + Showcase & Studio GPU Snapshots)
+      - name: Full Verification (Zig + 18 C/ObjC -Werror Suites + Showcase & Studio GPU Snapshots)
         run: zig build verify-all -Doptimize=ReleaseFast
 
       - name: Core Microbenchmarks (ReleaseFast)
@@ -68,12 +68,19 @@ jobs:
               MfColor4 c = mf_oklch_to_srgb((MfOklch){ 0.65f, 0.22f, 250.0f, 1.0f });
               MfDom *dom = mf_dom_create();
               if (!dom) return 2;
-              const char *html = "<div style='display:grid;padding:8px;'>Hello v6</div>";
-              mf_dom_mount_html(dom, MF_DOM_INVALID, html, strlen(html));
+              const char *html = "<div id='root'><div>Hello v6</div><div>Unified DOM</div></div>";
+              uint32_t root = mf_dom_mount_html(dom, MF_DOM_INVALID, html, strlen(html));
+              if (root == MF_DOM_INVALID) return 3;
+              if (!mf_dom_set_grid_layout(dom, root, "1fr 1fr", "auto", 8.0f)) return 4;
               mf_dom_update_and_layout(dom, 320.0f, 200.0f, 1.0f / 60.0f);
+              MfBvh2D *bvh = mf_dom_bvh_create();
+              if (!bvh) return 5;
+              uint32_t indexed = mf_dom_bvh_build_from_dom(dom, bvh);
+              mf_dom_bvh_destroy(bvh);
               mf_dom_destroy(dom);
-              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f) dom=ok\n",
-                     mf_version_string(), mf_abi_version(), c.r, c.g, c.b);
+              if (indexed < 3u) return 6;
+              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f) dom=ok bvh=%u\n",
+                     mf_version_string(), mf_abi_version(), c.r, c.g, c.b, indexed);
               return 0;
           }
           EOF

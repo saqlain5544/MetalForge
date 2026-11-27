@@ -1144,6 +1144,104 @@ static void test_signal_bindings_and_a11y_sync(void) {
     CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
 }
 
+/* =========================================================================
+ * 12. Synthetic Bubbling Event Emission (mf_dom_emit)
+ * ========================================================================= */
+typedef struct {
+    uint32_t order[8];
+    uint32_t count;
+    uint32_t last_kind;
+    uint32_t last_target;
+    float    last_x;
+    float    last_y;
+    float    last_val;
+    bool     last_checked;
+    uint32_t stop_at_id;
+} EmitCapture;
+
+static void on_emit_capture(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)dom;
+    EmitCapture *cap = (EmitCapture *)ud;
+    if (cap->count < 8) cap->order[cap->count] = e->current_target_id;
+    cap->count++;
+    cap->last_kind    = e->kind;
+    cap->last_target  = e->target_id;
+    cap->last_x       = e->x;
+    cap->last_y       = e->y;
+    cap->last_val     = e->value_f32;
+    cap->last_checked = e->checked;
+    if (cap->stop_at_id != MF_DOM_INVALID && e->current_target_id == cap->stop_at_id) {
+        e->stop_propagation = true;
+    }
+}
+
+static void test_synthetic_emit_bubbling(void) {
+    MfDom *dom = mf_dom_create();
+    CHECK(dom != NULL);
+    const char *html =
+        "<div id='gp'><section id='par'><mf-color-wheel id='cw' /><span id='quiet'>Q</span></section></div>";
+    uint32_t gp    = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    uint32_t par   = mf_dom_get_by_id(dom, "par");
+    uint32_t cw    = mf_dom_get_by_id(dom, "cw");
+    uint32_t quiet = mf_dom_get_by_id(dom, "quiet");
+    CHECK(gp != MF_DOM_INVALID && par != MF_DOM_INVALID && cw != MF_DOM_INVALID && quiet != MF_DOM_INVALID);
+
+    EmitCapture cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.stop_at_id = MF_DOM_INVALID;
+    CHECK(mf_dom_on(dom, cw,  MF_EVT_INPUT, on_emit_capture, &cap));
+    CHECK(mf_dom_on(dom, par, MF_EVT_INPUT, on_emit_capture, &cap));
+    CHECK(mf_dom_on(dom, gp,  MF_EVT_INPUT, on_emit_capture, &cap));
+
+    /* Bubbles cw -> par -> gp with exact payload */
+    CHECK(mf_dom_emit(dom, cw, MF_EVT_INPUT, 123.5f, 45.25f, 215.0f, true));
+    CHECK(cap.count == 3);
+    CHECK(cap.order[0] == cw && cap.order[1] == par && cap.order[2] == gp);
+    CHECK(cap.last_kind == MF_EVT_INPUT);
+    CHECK(cap.last_target == cw);
+    CHECK_NEAR(cap.last_x, 123.5f, 1e-4f);
+    CHECK_NEAR(cap.last_y, 45.25f, 1e-4f);
+    CHECK_NEAR(cap.last_val, 215.0f, 1e-4f);
+    CHECK(cap.last_checked == true);
+
+    /* stop_propagation on parent halts bubbling before gp */
+    memset(&cap, 0, sizeof(cap));
+    cap.stop_at_id = par;
+    CHECK(mf_dom_emit(dom, cw, MF_EVT_INPUT, 10.0f, 20.0f, 0.72f, false));
+    CHECK(cap.count == 2);
+    CHECK(cap.order[0] == cw && cap.order[1] == par);
+    CHECK_NEAR(cap.last_val, 0.72f, 1e-4f);
+    CHECK(cap.last_checked == false);
+
+    /* NaN/Inf floats sanitize cleanly to 0.0f */
+    memset(&cap, 0, sizeof(cap));
+    cap.stop_at_id = cw;
+    CHECK(mf_dom_emit(dom, cw, MF_EVT_INPUT, NAN, INFINITY, -INFINITY, false));
+    CHECK(cap.count == 1);
+    CHECK(isfinite(cap.last_x) && cap.last_x == 0.0f);
+    CHECK(isfinite(cap.last_y) && cap.last_y == 0.0f);
+    CHECK(isfinite(cap.last_val) && cap.last_val == 0.0f);
+
+    /* Valid live node with no listener for event kind still returns true */
+    CHECK(mf_dom_emit(dom, quiet, MF_EVT_CHANGE, 1.0f, 2.0f, 3.0f, false));
+
+    /* Guardrails: NULL dom, invalid/out-of-range/dead node, invalid event kind */
+    memset(&cap, 0, sizeof(cap));
+    cap.stop_at_id = MF_DOM_INVALID;
+    CHECK(!mf_dom_emit(NULL, cw, MF_EVT_INPUT, 0.0f, 0.0f, 0.0f, false));
+    CHECK(!mf_dom_emit(dom, MF_DOM_INVALID, MF_EVT_INPUT, 0.0f, 0.0f, 0.0f, false));
+    CHECK(!mf_dom_emit(dom, MF_DOM_MAX_NODES + 5u, MF_EVT_INPUT, 0.0f, 0.0f, 0.0f, false));
+    CHECK(!mf_dom_emit(dom, cw, (MfDomEventKind)99u, 0.0f, 0.0f, 0.0f, false));
+    CHECK(mf_dom_remove_node(dom, cw));
+    CHECK(!mf_dom_emit(dom, cw, MF_EVT_INPUT, 0.0f, 0.0f, 0.0f, false));
+    CHECK(cap.count == 0);
+
+    mf_dom_destroy(dom);
+
+    MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
+    CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
+}
+
 int main(void) {
     printf("[test_dom] Running Zero-GC HTML/CSS DOM, Auto-Wrapping & W3C Event Runtime suite...\n");
     test_css_parser();
@@ -1157,6 +1255,7 @@ int main(void) {
     test_animations_springs_keyframes();
     test_vars_themes_and_oklch_seed();
     test_signal_bindings_and_a11y_sync();
+    test_synthetic_emit_bubbling();
     printf("[test_dom] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

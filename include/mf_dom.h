@@ -274,6 +274,8 @@ uint32_t mf_dom_query_selector_all(const MfDom *dom, const char *selector,
  * ========================================================================= */
 bool     mf_dom_on(MfDom *dom, uint32_t node_id, MfDomEventKind kind, MfDomEventFn fn, void *userdata);
 void     mf_dom_off(MfDom *dom, uint32_t node_id, MfDomEventKind kind);
+bool     mf_dom_emit(MfDom *dom, uint32_t target_id, MfDomEventKind kind,
+                     float x, float y, float value_f32, bool checked);
 void     mf_dom_focus(MfDom *dom, uint32_t node_id);
 uint32_t mf_dom_focused_node(const MfDom *dom);
 uint32_t mf_dom_hovered_node(const MfDom *dom);
