@@ -479,6 +479,53 @@ inline fn fastTanh1(x_in: f32) f32 {
 
 const Vec2 = @Vector(2, f32);
 const Vec4 = @Vector(4, f32);
+const Vec4u = @Vector(4, u32);
+const Vec4i = @Vector(4, i32);
+
+/// Fast 4-wide SIMD sin(x) for any finite radians (< 2e-6 max error, ~-114 dB SNR).
+inline fn fastSinVec4(x_in: Vec4) Vec4 {
+    const inv_2pi: Vec4 = @splat(1.0 / (2.0 * math.pi));
+    const two_pi: Vec4 = @splat(2.0 * math.pi);
+    const pi_v: Vec4 = @splat(math.pi);
+    const half_pi: Vec4 = @splat(0.5 * math.pi);
+    const neg_half_pi: Vec4 = @splat(-0.5 * math.pi);
+
+    // Range-reduce to [-pi, pi]
+    var x = x_in - @round(x_in * inv_2pi) * two_pi;
+    // Fold into [-pi/2, pi/2] using sin(pi - x) = sin(x), sin(-pi - x) = sin(x)
+    x = @select(f32, x > half_pi, pi_v - x, x);
+    x = @select(f32, x < neg_half_pi, -pi_v - x, x);
+
+    const x2 = x * x;
+    const c1: Vec4 = @splat(-0.16666667);
+    const c2: Vec4 = @splat(0.0083333338);
+    const c3: Vec4 = @splat(-0.0001984127);
+    const c4: Vec4 = @splat(2.7557319e-6);
+    return x * (@as(Vec4, @splat(1.0)) + x2 * (c1 + x2 * (c2 + x2 * (c3 + x2 * c4))));
+}
+
+/// Fast 4-wide SIMD log2(x) for positive finite f32 (max error < 0.0005, ~0.003 dB).
+inline fn fastLog2Vec4(x: Vec4) Vec4 {
+    const bits: Vec4u = @bitCast(x);
+    const exp_i: Vec4i = @as(Vec4i, @intCast((bits >> @as(Vec4u, @splat(23))) & @as(Vec4u, @splat(0xFF)))) - @as(Vec4i, @splat(127));
+    const m_bits = (bits & @as(Vec4u, @splat(0x007FFFFF))) | @as(Vec4u, @splat(0x3F800000));
+    const m: Vec4 = @bitCast(m_bits);
+    const f = m - @as(Vec4, @splat(1.0));
+    const poly = f * (@as(Vec4, @splat(1.44254494)) + f * (@as(Vec4, @splat(-0.71814526)) + f * (@as(Vec4, @splat(0.45754920)) + f * @as(Vec4, @splat(-0.18194888)))));
+    return @as(Vec4, @floatFromInt(exp_i)) + poly;
+}
+
+/// Fast 4-wide SIMD exp2(x) clamped to [-120, 120] (max rel error < 0.0002, ~0.002 dB).
+inline fn fastExp2Vec4(x_in: Vec4) Vec4 {
+    const x = @min(@as(Vec4, @splat(120.0)), @max(@as(Vec4, @splat(-120.0)), x_in));
+    const fl = @floor(x);
+    const i: Vec4i = @intFromFloat(fl);
+    const f = x - fl;
+    const p = @as(Vec4, @splat(1.0)) + f * (@as(Vec4, @splat(0.69314718)) + f * (@as(Vec4, @splat(0.24022651)) + f * (@as(Vec4, @splat(0.05550411)) + f * @as(Vec4, @splat(0.00961813)))));
+    const scale_bits: Vec4u = @as(Vec4u, @intCast(i + @as(Vec4i, @splat(127)))) << @as(Vec4u, @splat(23));
+    const scale: Vec4 = @bitCast(scale_bits);
+    return p * scale;
+}
 
 /// Fast finite clamp without branchy isFinite for RT DSP inner loops.
 inline fn fastClamp4(x: f32) f32 {
@@ -1542,6 +1589,42 @@ fn renderFmVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
 
     const p_end = p + @as(i32, @intCast(max_steps));
     if (p >= 144 and p_end <= v.total_samples - 256) {
+        // 4-wide NEON vectorized FM synthesis (4 parallel fastSinVec4 evaluations per iter!)
+        const two_pi_v: Vec4 = @splat(two_pi);
+        const mod_idx_v: Vec4 = @splat(mod_idx);
+        const gl_v: Vec4 = @splat(gl);
+        const gr_v: Vec4 = @splat(gr);
+        const dt_c4: Vec4 = @splat(dt_car * 4.0);
+        const dt_m4: Vec4 = @splat(dt_mod * 4.0);
+        const c_m2 = car_mul * car_mul;
+        const c_m3 = c_m2 * car_mul;
+        const c_m4 = c_m2 * c_m2;
+        const m_m2 = mod_mul * mod_mul;
+        const m_m3 = m_m2 * mod_mul;
+        const m_m4 = m_m2 * m_m2;
+        const car_mul4: Vec4 = @splat(c_m4);
+        const mod_mul4: Vec4 = @splat(m_m4);
+
+        var cp_v = Vec4{ cp, cp + dt_car, cp + 2.0 * dt_car, cp + 3.0 * dt_car };
+        var mp_v = Vec4{ mp, mp + dt_mod, mp + 2.0 * dt_mod, mp + 3.0 * dt_mod };
+        var ce_v = Vec4{ car_env, car_env * car_mul, car_env * c_m2, car_env * c_m3 };
+        var me_v = Vec4{ mod_env, mod_env * mod_mul, mod_env * m_m2, mod_env * m_m3 };
+
+        while (k + 4 <= end_k) : (k += 4) {
+            const mod_sig = fastSinVec4(mp_v * two_pi_v) * mod_idx_v * me_v;
+            const sig = fastSinVec4(cp_v * two_pi_v + mod_sig) * ce_v;
+            dst_l[k..][0..4].* = @as(Vec4, dst_l[k..][0..4].*) + sig * gl_v;
+            dst_r[k..][0..4].* = @as(Vec4, dst_r[k..][0..4].*) + sig * gr_v;
+
+            cp_v += dt_c4;
+            mp_v += dt_m4;
+            ce_v *= car_mul4;
+            me_v *= mod_mul4;
+        }
+        cp = cp_v[0] - @floor(cp_v[0]);
+        mp = mp_v[0] - @floor(mp_v[0]);
+        car_env = ce_v[0];
+        mod_env = me_v[0];
         while (k < end_k) : (k += 1) {
             const mod_sig = @sin(mp * two_pi) * mod_idx * mod_env;
             const sig = @sin(cp * two_pi + mod_sig) * car_env;
@@ -2351,22 +2434,61 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
             }
         }
 
-        // 8. Studio FX Stage D: Soft-Knee Dynamics Compressor / Limiter (fast log2/exp2 + below-knee bypass)
+        // 8. Studio FX Stage D: Soft-Knee Dynamics Compressor / Limiter (4-wide SIMD gain reduction!)
         if (comp_enabled) {
             const log2_to_db: f32 = 20.0 / math.log2(10.0);
             const db_to_log2: f32 = math.log2(10.0) / 20.0;
             const inv_2knee: f32 = 1.0 / (2.0 * comp_knee_w);
+            var env_buf: [CHUNK]f32 = undefined;
             var env = g_comp_env;
-            for (0..blk_n) |k| {
-                const sl = bus_l[0][k];
-                const sr = bus_r[0][k];
-                const det = @max(@abs(sl), @abs(sr));
+            for (0..blk_n) |ci| {
+                const det = @max(@abs(bus_l[0][ci]), @abs(bus_r[0][ci]));
                 const coeff = if (det > env) comp_atk_c else comp_rel_c;
                 env = det + coeff * (env - det);
+                env_buf[ci] = env;
+            }
+            g_comp_env = flushDenormal(env);
 
+            const thresh_lin_v: Vec4 = @splat(@max(comp_thresh_lin_below, 1.0e-6));
+            const makeup_lin_v: Vec4 = @splat(comp_makeup_lin);
+            const log2_db_v: Vec4 = @splat(log2_to_db);
+            const db_log2_v: Vec4 = @splat(db_to_log2);
+            const thresh_v: Vec4 = @splat(comp_thresh);
+            const half_w_v: Vec4 = @splat(comp_half_w);
+            const knee_w_v: Vec4 = @splat(comp_knee_w);
+            const slope_v: Vec4 = @splat(comp_slope);
+            const inv_2k_v: Vec4 = @splat(inv_2knee);
+            const makeup_v: Vec4 = @splat(comp_makeup);
+            const zero_v: Vec4 = @splat(0.0);
+            const two_v: Vec4 = @splat(2.0);
+            const lim_hi: Vec4 = @splat(2.5);
+            const lim_lo: Vec4 = @splat(-2.5);
+
+            var ci: usize = 0;
+            while (ci + 4 <= blk_n) : (ci += 4) {
+                const ev: Vec4 = env_buf[ci..][0..4].*;
+                var g_v: Vec4 = makeup_lin_v;
+                if (@reduce(.Or, ev > thresh_lin_v)) {
+                    const ev_safe = @max(ev, thresh_lin_v);
+                    const env_db = log2_db_v * fastLog2Vec4(ev_safe);
+                    const over = env_db - thresh_v;
+                    const t = over + half_w_v;
+                    const knee_gr = slope_v * (t * t) * inv_2k_v;
+                    const over_gr = @select(f32, over > zero_v, slope_v * over, zero_v);
+                    const gr_db = @select(f32, two_v * @abs(over) <= knee_w_v, knee_gr, over_gr);
+                    const comp_g = fastExp2Vec4((gr_db + makeup_v) * db_log2_v);
+                    g_v = @select(f32, ev > thresh_lin_v, comp_g, makeup_lin_v);
+                }
+                const cl = @as(Vec4, bus_l[0][ci..][0..4].*) * g_v;
+                const cr = @as(Vec4, bus_r[0][ci..][0..4].*) * g_v;
+                bus_l[0][ci..][0..4].* = @select(f32, cl == cl, @min(lim_hi, @max(lim_lo, cl)), zero_v);
+                bus_r[0][ci..][0..4].* = @select(f32, cr == cr, @min(lim_hi, @max(lim_lo, cr)), zero_v);
+            }
+            while (ci < blk_n) : (ci += 1) {
+                const e = env_buf[ci];
                 var gain_lin: f32 = comp_makeup_lin;
-                if (env > comp_thresh_lin_below and env > 1.0e-6) {
-                    const env_db = log2_to_db * fastLog2Pos(env);
+                if (e > comp_thresh_lin_below and e > 1.0e-6) {
+                    const env_db = log2_to_db * fastLog2Pos(e);
                     const over = env_db - comp_thresh;
                     var gr_db: f32 = 0.0;
                     if (2.0 * @abs(over) <= comp_knee_w) {
@@ -2377,94 +2499,69 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                     }
                     gain_lin = fastExp2((gr_db + comp_makeup) * db_to_log2);
                 }
-                const cl = sl * gain_lin;
-                const cr = sr * gain_lin;
-                bus_l[0][k] = if (cl == cl) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cl)) else 0.0;
-                bus_r[0][k] = if (cr == cr) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cr)) else 0.0;
+                const cl = bus_l[0][ci] * gain_lin;
+                const cr = bus_r[0][ci] * gain_lin;
+                bus_l[0][ci] = if (cl == cl) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cl)) else 0.0;
+                bus_r[0][ci] = if (cr == cr) @min(@as(f32, 2.5), @max(@as(f32, -2.5), cr)) else 0.0;
             }
-            g_comp_env = flushDenormal(env);
         }
 
-        // 9. SIMD-assisted output soft-clipping, denormal flush, and Master metering
+        // 9. Single-pass SIMD output soft-clipping, denormal flush, and Master peak/RMS metering
         var k: usize = 0;
         if (out_r) |r| {
+            var pk_l_v: Vec4 = @splat(b_peak_l[0]);
+            var pk_r_v: Vec4 = @splat(b_peak_r[0]);
+            var s2_l_v: Vec4 = @splat(0.0);
+            var s2_r_v: Vec4 = @splat(0.0);
             while (k + 4 <= blk_n) : (k += 4) {
                 const cl = fastTanh4(bus_l[0][k..][0..4].*);
                 const cr = fastTanh4(bus_r[0][k..][0..4].*);
                 out_l[offset + k ..][0..4].* = cl;
                 r[offset + k ..][0..4].* = cr;
-                if (comptime !use_arm64_asm) {
-                    b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cl)));
-                    b_peak_r[0] = @max(b_peak_r[0], @reduce(.Max, @abs(cr)));
-                    b_sum2_l[0] += @reduce(.Add, cl * cl);
-                    b_sum2_r[0] += @reduce(.Add, cr * cr);
-                }
+                pk_l_v = @max(pk_l_v, @abs(cl));
+                pk_r_v = @max(pk_r_v, @abs(cr));
+                s2_l_v += cl * cl;
+                s2_r_v += cr * cr;
             }
+            b_peak_l[0] = @reduce(.Max, pk_l_v);
+            b_peak_r[0] = @reduce(.Max, pk_r_v);
+            b_sum2_l[0] += @reduce(.Add, s2_l_v);
+            b_sum2_r[0] += @reduce(.Add, s2_r_v);
             while (k < blk_n) : (k += 1) {
                 const cl = fastTanh1(bus_l[0][k]);
                 const cr = fastTanh1(bus_r[0][k]);
                 out_l[offset + k] = cl;
                 r[offset + k] = cr;
-                if (comptime !use_arm64_asm) {
-                    b_peak_l[0] = @max(b_peak_l[0], @abs(cl));
-                    b_peak_r[0] = @max(b_peak_r[0], @abs(cr));
-                    b_sum2_l[0] += cl * cl;
-                    b_sum2_r[0] += cr * cr;
-                }
+                b_peak_l[0] = @max(b_peak_l[0], @abs(cl));
+                b_peak_r[0] = @max(b_peak_r[0], @abs(cr));
+                b_sum2_l[0] += cl * cl;
+                b_sum2_r[0] += cr * cr;
             }
         } else {
             const half_v: Vec4 = @splat(0.5);
+            var pk_l_v: Vec4 = @splat(b_peak_l[0]);
+            var s2_l_v: Vec4 = @splat(0.0);
             while (k + 4 <= blk_n) : (k += 4) {
                 const ml: Vec4 = bus_l[0][k..][0..4].*;
                 const mr: Vec4 = bus_r[0][k..][0..4].*;
                 const cm = fastTanh4((ml + mr) * half_v);
                 out_l[offset + k ..][0..4].* = cm;
-                if (comptime !use_arm64_asm) {
-                    b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cm)));
-                    b_sum2_l[0] += @reduce(.Add, cm * cm);
-                }
+                pk_l_v = @max(pk_l_v, @abs(cm));
+                s2_l_v += cm * cm;
             }
+            b_peak_l[0] = @reduce(.Max, pk_l_v);
+            b_sum2_l[0] += @reduce(.Add, s2_l_v);
             while (k < blk_n) : (k += 1) {
                 const cm = fastTanh1(0.5 * (bus_l[0][k] + bus_r[0][k]));
                 out_l[offset + k] = cm;
-                if (comptime !use_arm64_asm) {
-                    b_peak_l[0] = @max(b_peak_l[0], @abs(cm));
-                    b_sum2_l[0] += cm * cm;
-                }
+                b_peak_l[0] = @max(b_peak_l[0], @abs(cm));
+                b_sum2_l[0] += cm * cm;
             }
-            if (comptime !use_arm64_asm) {
-                b_peak_r[0] = b_peak_l[0];
-                b_sum2_r[0] = b_sum2_l[0];
-            }
-        }
-
-        offset += blk_n;
-    }
-
-    if (comptime use_arm64_asm) {
-        if (out_r) |r| {
-            arm64_asm.mf_asm_audio_peak_rms_f32(
-                out_l.ptr,
-                r.ptr,
-                frames,
-                &b_peak_l[0],
-                &b_peak_r[0],
-                &b_sum2_l[0],
-                &b_sum2_r[0],
-            );
-        } else {
-            arm64_asm.mf_asm_audio_peak_rms_f32(
-                out_l.ptr,
-                null,
-                frames,
-                &b_peak_l[0],
-                null,
-                &b_sum2_l[0],
-                null,
-            );
             b_peak_r[0] = b_peak_l[0];
             b_sum2_r[0] = b_sum2_l[0];
         }
+
+        offset += blk_n;
     }
 
     // Store per-bus peak & RMS atomically
