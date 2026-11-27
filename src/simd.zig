@@ -1,5 +1,29 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const math = std.math;
+
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+const arm64_asm = struct {
+    extern "c" fn mf_asm_minmax_f32(data: ?[*]const f32, count: usize, out_min: ?*f32, out_max: ?*f32) bool;
+    extern "c" fn mf_asm_dot_f32(a: ?[*]const f32, b: ?[*]const f32, count: usize) f32;
+    extern "c" fn mf_asm_is_ascii(ptr: ?[*]const u8, len: usize) bool;
+    extern "c" fn mf_asm_lerp_f32(a: ?[*]const f32, b: ?[*]const f32, out: ?[*]f32, count: usize, t: f32) void;
+    extern "c" fn mf_asm_premultiply_rgba_f32(rgba: ?[*]f32, count: usize) void;
+    extern "c" fn mf_asm_alpha_blend_rgba_f32(src: ?[*]const f32, dst: ?[*]f32, count: usize, premultiply_src: bool) void;
+    extern "c" fn mf_asm_cull_rects_aabb(
+        xs: ?[*]const f32,
+        ys: ?[*]const f32,
+        ws: ?[*]const f32,
+        hs: ?[*]const f32,
+        count: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        out_vis: ?[*]u8,
+    ) usize;
+};
 
 pub const Vec4 = @Vector(4, f32);
 pub const Vec16 = @Vector(16, u8);
@@ -139,6 +163,16 @@ pub fn alphaBlendBatch(src: []const Color4, dst: []Color4, premultiply_src: bool
     const n = @min(src.len, dst.len);
     if (n == 0) return;
 
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_alpha_blend_rgba_f32(
+            @ptrCast(src.ptr),
+            @ptrCast(dst.ptr),
+            n,
+            premultiply_src,
+        );
+        return;
+    }
+
     const one: Vec4 = @splat(1.0);
     var i: usize = 0;
 
@@ -181,6 +215,13 @@ pub fn alphaBlendBatch(src: []const Color4, dst: []Color4, premultiply_src: bool
 
 /// 4-wide NEON batch premultiplication (`rgb *= a`) in-place.
 pub fn premultiplyBatch(colors: []Color4) void {
+    if (colors.len == 0) return;
+
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_premultiply_rgba_f32(@ptrCast(colors.ptr), colors.len);
+        return;
+    }
+
     var i: usize = 0;
     while (i + 4 <= colors.len) : (i += 4) {
         inline for (0..4) |k| {
@@ -319,6 +360,13 @@ pub fn hitTestFirst(rects: []const Rect, px: f32, py: f32) i32 {
 pub fn minmaxF32(data: []const f32) ?struct { min: f32, max: f32 } {
     if (data.len == 0) return null;
 
+    if (comptime use_arm64_asm) {
+        var mn: f32 = undefined;
+        var mx: f32 = undefined;
+        if (!arm64_asm.mf_asm_minmax_f32(data.ptr, data.len, &mn, &mx)) return null;
+        return .{ .min = mn, .max = mx };
+    }
+
     const pos_inf: Vec4 = @splat(math.inf(f32));
     const neg_inf: Vec4 = @splat(-math.inf(f32));
     const max_f: Vec4 = @splat(math.floatMax(f32));
@@ -430,6 +478,12 @@ pub fn dot4(a: *const [4]f32, b: *const [4]f32) f32 {
 /// Arbitrarily sized 16-wide 4-accumulator FMA NEON dot product.
 pub fn dotF32(a: []const f32, b: []const f32) f32 {
     const n = @min(a.len, b.len);
+    if (n == 0) return 0.0;
+
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_dot_f32(a.ptr, b.ptr, n);
+    }
+
     var acc0: Vec4 = @splat(0.0);
     var acc1: Vec4 = @splat(0.0);
     var acc2: Vec4 = @splat(0.0);
@@ -455,6 +509,12 @@ pub fn dotF32(a: []const f32, b: []const f32) f32 {
 pub fn lerpBatch(a: []const f32, b: []const f32, out: []f32, t_in: f32) void {
     const n = @min(a.len, @min(b.len, out.len));
     if (n == 0) return;
+
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_lerp_f32(a.ptr, b.ptr, out.ptr, n, t_in);
+        return;
+    }
+
     const t = if (math.isFinite(t_in)) t_in else 0.0;
     const tv: Vec4 = @splat(t);
 
@@ -479,6 +539,12 @@ pub fn lerpBatch(a: []const f32, b: []const f32, out: []f32, t_in: f32) void {
 
 /// 16-byte `@Vector(16, u8)` ARM64 NEON ASCII fast check (32-byte unrolled with early exit).
 pub fn isAscii(bytes: []const u8) bool {
+    if (bytes.len == 0) return true;
+
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_is_ascii(bytes.ptr, bytes.len);
+    }
+
     var i: usize = 0;
     while (i + 32 <= bytes.len) : (i += 32) {
         const v0: Vec16 = bytes[i..][0..16].*;
@@ -510,6 +576,14 @@ pub fn cullRectsAabbSoa(
 ) usize {
     const n = @min(@min(xs.len, ys.len), @min(ws.len, hs.len));
     if (n == 0) return 0;
+
+    if (comptime use_arm64_asm) {
+        if (out_vis == null or out_vis.?.len >= n) {
+            const vis_ptr: ?[*]u8 = if (out_vis) |v| v.ptr else null;
+            return arm64_asm.mf_asm_cull_rects_aabb(xs.ptr, ys.ptr, ws.ptr, hs.ptr, n, cx, cy, cw, ch, vis_ptr);
+        }
+    }
+
     if (!math.isFinite(cx) or !math.isFinite(cy) or
         !math.isFinite(cw) or !math.isFinite(ch) or
         cw <= 0.0 or ch <= 0.0)
