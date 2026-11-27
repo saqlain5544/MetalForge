@@ -13,6 +13,7 @@
 #define MF_DOM_HOST_KIND_PARTICLES_PAIR 0x1001u
 #define MF_DOM_HOST_KIND_CHART          0x1002u
 #define MF_DOM_HOST_KIND_VLIST          0x1003u
+#define MF_DOM_HOST_KIND_PALETTE        0x1004u
 
 #define MF_DOM_SVG_MAX_PTS        2048u
 #define MF_DOM_SVG_MAX_SUBPATHS   128u
@@ -23,6 +24,9 @@
 #define MF_DOM_CHART_MAX_SERIES   8u
 #define MF_DOM_CHART_MAX_DONUT    32u
 #define MF_DOM_CHART_MAX_BARS     64u
+#define MF_DOM_PALETTE_MAX_ITEMS   256u
+#define MF_DOM_PALETTE_MAX_MATCHES 64u
+#define MF_DOM_PALETTE_QUERY_CAP   128u
 #define MF_DOM_MAX_TOASTS         6
 #define MF_DOM_MAX_SPECTRUM_SLOTS 8
 #define MF_DOM_MAX_SPLIT_CACHE    16
@@ -97,6 +101,24 @@ typedef struct {
 } MfDomVListAttach;
 
 typedef struct {
+    char *id;
+    char *title;
+    char *subtitle;
+    char *shortcut;
+} MfDomPaletteItemCopy;
+
+typedef struct {
+    MfDomPaletteItemCopy *items;
+    uint32_t              itemCount;
+    void                 *onExecutePtr; /* CFBridgingRetain'd void (^)(int) */
+    char                  query[MF_DOM_PALETTE_QUERY_CAP];
+    uint32_t              queryLen;
+    int                   selectedIndex;
+    float                 scrollY;
+    BOOL                  wasOpen;
+} MfDomPaletteAttach;
+
+typedef struct {
     char       message[160];
     uint32_t   accentHex;
     float      age;
@@ -120,9 +142,13 @@ typedef struct {
 } MfDomSplitSyncSlot;
 
 typedef struct {
-    uint32_t nodeId;
-    float    scrollY;
-    BOOL     used;
+    uint32_t        nodeId;
+    MfScrollPhysics physX;
+    MfScrollPhysics physY;
+    float           lastSyncedX;
+    float           lastSyncedY;
+    BOOL            inTouch;
+    BOOL            used;
 } MfDomScrollSlot;
 
 /* =========================================================================
@@ -175,6 +201,96 @@ static void mf_dom_host_vlist_dtor(void *ptr) {
         att->blockPtr = NULL;
     }
     free(att);
+}
+
+static void mf_dom_host_palette_dtor(void *ptr) {
+    MfDomPaletteAttach *att = (MfDomPaletteAttach *)ptr;
+    if (!att) return;
+    if (att->items) {
+        for (uint32_t i = 0; i < att->itemCount; i++) {
+            free(att->items[i].id);
+            free(att->items[i].title);
+            free(att->items[i].subtitle);
+            free(att->items[i].shortcut);
+        }
+        free(att->items);
+    }
+    if (att->onExecutePtr) {
+        CFBridgingRelease(att->onExecutePtr);
+        att->onExecutePtr = NULL;
+    }
+    free(att);
+}
+
+/* Weak fallback matching mf_ui_fuzzy_match when mf_dom_metal.m is linked standalone without mf_ui.m */
+static inline bool mf_dom_is_word_sep(unsigned char c) {
+    return (c == ' ' || c == '-' || c == '_' || c == '/' || c == '.' || c == ':');
+}
+
+__attribute__((weak))
+int mf_ui_fuzzy_match(const char *query, const char *candidate) {
+    if (!query || !*query) return 1;
+    if (!candidate || !*candidate) return 0;
+    while (*query == ' ' || *query == '\t') query++;
+    if (!*query) return 1;
+    size_t qlen = strlen(query);
+    size_t clen = strlen(candidate);
+    if (qlen > clen) return 0;
+    for (size_t i = 0; i + qlen <= clen; i++) {
+        size_t j = 0;
+        while (j < qlen &&
+               tolower((unsigned char)query[j]) == tolower((unsigned char)candidate[i + j])) {
+            j++;
+        }
+        if (j == qlen) {
+            int score = 600;
+            if (i == 0) score += 400;
+            else if (mf_dom_is_word_sep((unsigned char)candidate[i - 1])) score += 160;
+            int posPenalty = (int)(i < 120 ? i : 120);
+            score -= posPenalty;
+            if (qlen == clen) score += 200;
+            return score > 1 ? score : 2;
+        }
+    }
+    size_t qi = 0;
+    int score = 10;
+    int streak = 0;
+    for (size_t ci = 0; ci < clen && qi < qlen; ci++) {
+        unsigned char qc = (unsigned char)tolower((unsigned char)query[qi]);
+        unsigned char cc = (unsigned char)tolower((unsigned char)candidate[ci]);
+        if (qc == cc) {
+            qi++;
+            streak++;
+            score += 10 + streak * 6;
+            if (ci == 0) {
+                score += 24;
+            } else {
+                unsigned char prev = (unsigned char)candidate[ci - 1];
+                if (mf_dom_is_word_sep(prev)) score += 20;
+                else if (islower(prev) && isupper((unsigned char)candidate[ci])) score += 16;
+            }
+            if (ci < 24) score += (int)(24 - ci);
+        } else {
+            streak = 0;
+        }
+    }
+    return (qi == qlen) ? score : 0;
+}
+
+static BOOL mf_dom_parse_canvas_tool(const char *s, MfCanvasTool *outTool) {
+    if (!s || !*s || !outTool) return NO;
+    if (strcasecmp(s, "pen") == 0) { *outTool = MF_CANVAS_TOOL_PEN; return YES; }
+    if (strcasecmp(s, "marker") == 0) { *outTool = MF_CANVAS_TOOL_MARKER; return YES; }
+    if (strcasecmp(s, "glow") == 0 || strcasecmp(s, "glow-brush") == 0 || strcasecmp(s, "glow_brush") == 0) {
+        *outTool = MF_CANVAS_TOOL_GLOW_BRUSH; return YES;
+    }
+    if (strcasecmp(s, "line") == 0) { *outTool = MF_CANVAS_TOOL_LINE; return YES; }
+    if (strcasecmp(s, "rect") == 0 || strcasecmp(s, "rectangle") == 0) { *outTool = MF_CANVAS_TOOL_RECT; return YES; }
+    if (strcasecmp(s, "ellipse") == 0 || strcasecmp(s, "circle") == 0) { *outTool = MF_CANVAS_TOOL_ELLIPSE; return YES; }
+    if (strcasecmp(s, "arrow") == 0) { *outTool = MF_CANVAS_TOOL_ARROW; return YES; }
+    if (strcasecmp(s, "eraser") == 0) { *outTool = MF_CANVAS_TOOL_ERASER; return YES; }
+    if (strcasecmp(s, "pan") == 0 || strcasecmp(s, "hand") == 0) { *outTool = MF_CANVAS_TOOL_PAN; return YES; }
+    return NO;
 }
 
 /* =========================================================================
@@ -449,7 +565,10 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     BOOL                   _pointerCaptured;
     BOOL                   _scrollGestureActive;
     NSPoint                _scrollGestureOrigin;
+    uint32_t               _scrollGestureNodeId;
     NSPoint                _lastMousePt;
+    MfCssCursor            _activeCursor;
+    BOOL                   _hasAppliedCursor;
 
     /* Scratch buffer for SVG, Canvas, Charts, FFT & Code Editor (zero per-frame heap) */
     MfDomVectorScratch    *_vecScratch;
@@ -465,6 +584,7 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     float                  _activeGraphDragOffX;
     float                  _activeGraphDragOffY;
     uint32_t               _activeSplitPaneId;
+    uint32_t               _activeEditorId;
 
     /* Bounded zero-heap state pools */
     MfDomToastSlot         _toasts[MF_DOM_MAX_TOASTS];
@@ -480,6 +600,7 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
 - (void)setDarkMode:(BOOL)d      { _darkMode = d; }
 - (simd_float4)lastRenderRect    { return _lastRenderRect; }
 - (float)lastLayoutUs            { return _lastLayoutUs; }
+- (MfCssCursor)activeCursor      { return _activeCursor; }
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx {
     if ((self = [super init])) {
@@ -497,7 +618,10 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
         _pointerCaptured = NO;
         _scrollGestureActive = NO;
         _scrollGestureOrigin = NSZeroPoint;
+        _scrollGestureNodeId = MF_DOM_INVALID;
         _lastMousePt = NSMakePoint(-1e6, -1e6);
+        _activeCursor = MF_CSS_CURSOR_DEFAULT;
+        _hasAppliedCursor = NO;
         _vecScratch = NULL;
         _activeColorWheelId = MF_DOM_INVALID;
         _activeCanvasId = MF_DOM_INVALID;
@@ -506,6 +630,7 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
         _activeGraphNode = -1;
         _activeGraphWirePort = -1;
         _activeSplitPaneId = MF_DOM_INVALID;
+        _activeEditorId = MF_DOM_INVALID;
         memset(_toasts, 0, sizeof(_toasts));
         memset(_spectrumSlots, 0, sizeof(_spectrumSlots));
         memset(_splitSyncSlots, 0, sizeof(_splitSyncSlots));
@@ -536,6 +661,9 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
 }
 
 - (void)dealloc {
+    if (_hasAppliedCursor && _activeCursor != MF_CSS_CURSOR_DEFAULT) {
+        mf_cursor_set(MF_CURSOR_ARROW);
+    }
     if (_dom) {
         mf_dom_set_measure_hook(_dom, NULL, NULL);
         mf_dom_set_image_resolver(_dom, NULL, NULL);
@@ -556,10 +684,15 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
 }
 
 - (void)resetDocument {
+    if (_hasAppliedCursor && _activeCursor != MF_CSS_CURSOR_DEFAULT) {
+        mf_cursor_set(MF_CURSOR_ARROW);
+        _activeCursor = MF_CSS_CURSOR_DEFAULT;
+    }
     if (_dom) {
         mf_dom_clear(_dom);
         _pointerCaptured = NO;
         _scrollGestureActive = NO;
+        _scrollGestureNodeId = MF_DOM_INVALID;
         _lastLayoutUs = 0.0f;
         _activeColorWheelId = MF_DOM_INVALID;
         _activeCanvasId = MF_DOM_INVALID;
@@ -568,6 +701,8 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
         _activeGraphNode = -1;
         _activeGraphWirePort = -1;
         _activeSplitPaneId = MF_DOM_INVALID;
+        _activeEditorId = MF_DOM_INVALID;
+        memset(_toasts, 0, sizeof(_toasts));
         memset(_spectrumSlots, 0, sizeof(_spectrumSlots));
         memset(_splitSyncSlots, 0, sizeof(_splitSyncSlots));
         memset(_scrollSlots, 0, sizeof(_scrollSlots));
@@ -917,11 +1052,85 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     return YES;
 }
 
+- (BOOL)setPaletteItems:(const MfCommandItem *)items
+                  count:(uint32_t)count
+              onExecute:(void (^)(int index))block
+              forNodeId:(uint32_t)nodeId {
+    if (!_dom || nodeId == MF_DOM_INVALID) return NO;
+    if (!items || count == 0u) {
+        return mf_dom_set_node_data(_dom, nodeId, MF_DOM_HOST_KIND_PALETTE, NULL, NULL) ? YES : NO;
+    }
+    uint32_t n = count < MF_DOM_PALETTE_MAX_ITEMS ? count : MF_DOM_PALETTE_MAX_ITEMS;
+    MfDomPaletteAttach *att = (MfDomPaletteAttach *)calloc(1, sizeof(MfDomPaletteAttach));
+    if (!att) return NO;
+    att->items = (MfDomPaletteItemCopy *)calloc(n, sizeof(MfDomPaletteItemCopy));
+    if (!att->items) {
+        free(att);
+        return NO;
+    }
+    att->itemCount = n;
+    for (uint32_t i = 0; i < n; i++) {
+        att->items[i].id       = mf_dom_strdup(items[i].id);
+        att->items[i].title    = mf_dom_strdup(items[i].title ? items[i].title : "");
+        att->items[i].subtitle = mf_dom_strdup(items[i].subtitle);
+        att->items[i].shortcut = mf_dom_strdup(items[i].shortcut);
+    }
+    att->onExecutePtr = block ? (void *)CFBridgingRetain([block copy]) : NULL;
+    att->wasOpen = mf_dom_attr_is_open(_dom, nodeId);
+    if (!mf_dom_set_node_data(_dom, nodeId, MF_DOM_HOST_KIND_PALETTE, att, mf_dom_host_palette_dtor)) {
+        mf_dom_host_palette_dtor(att);
+        return NO;
+    }
+    [_gfx wake];
+    return YES;
+}
+
+- (void)_syncCanvasAttributes:(uint32_t)did canvas:(MfCanvas *)cv {
+    if (!_dom || !cv || did == MF_DOM_INVALID) return;
+    const char *toolStr = mf_dom_get_attr(_dom, did, "tool");
+    MfCanvasTool tool = MF_CANVAS_TOOL_PEN;
+    if (toolStr && mf_dom_parse_canvas_tool(toolStr, &tool)) {
+        if (cv->active_brush.tool != (uint32_t)tool) {
+            mf_dom_canvas_set_tool(cv, tool);
+        }
+    }
+    const char *colStr = mf_dom_get_attr(_dom, did, "color");
+    if (colStr && *colStr) {
+        simd_float4 c = simd_make_float4(0.22f, 0.74f, 0.97f, 1.0f);
+        BOOL parsed = mf_dom_parse_hex_color(colStr, &c);
+        if (!parsed) {
+            MfCssColor cc;
+            if (mf_css_color_parse_cstr(colStr, &cc)) {
+                c = simd_make_float4(cc.srgb.r, cc.srgb.g, cc.srgb.b, cc.srgb.a);
+                parsed = YES;
+            }
+        }
+        if (parsed) {
+            if (fabsf(cv->active_brush.color[0] - c.x) > 1e-4f ||
+                fabsf(cv->active_brush.color[1] - c.y) > 1e-4f ||
+                fabsf(cv->active_brush.color[2] - c.z) > 1e-4f ||
+                fabsf(cv->active_brush.color[3] - c.w) > 1e-4f) {
+                mf_dom_canvas_set_color(cv, c.x, c.y, c.z, c.w);
+            }
+        }
+    }
+    const char *bszStr = mf_dom_get_attr(_dom, did, "brush-size");
+    if (bszStr && *bszStr) {
+        float bsz = mf_dom_attr_f32(_dom, did, "brush-size", -1.0f);
+        if (bsz > 0.0f && fabsf(cv->active_brush.size - bsz) > 1e-3f) {
+            mf_dom_canvas_set_brush_size(cv, bsz);
+        }
+    }
+}
+
 /* Lazy getters for native tools (zero leaks via DOM attachment destructors) */
 - (MfCanvas *)_ensureCanvasForNode:(uint32_t)did {
     if (!_dom || did == MF_DOM_INVALID) return NULL;
     MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, did, MF_DOM_TOOL_KIND_CANVAS);
-    if (cv) return cv;
+    if (cv) {
+        [self _syncCanvasAttributes:did canvas:cv];
+        return cv;
+    }
     if (mf_dom_get_node_data_kind(_dom, did) != MF_DOM_TOOL_KIND_NONE) return NULL;
     cv = mf_dom_canvas_create();
     if (!cv) return NULL;
@@ -929,15 +1138,9 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     if (seed && strcasecmp(seed, "demo") == 0) {
         mf_dom_canvas_seed_demo(cv);
     }
-    const char *colStr = mf_dom_get_attr(_dom, did, "color");
-    simd_float4 c = mf_rgba(0x38BDF8, 1.0f);
-    if (colStr && mf_dom_parse_hex_color(colStr, &c)) {
-        mf_dom_canvas_set_color(cv, c.x, c.y, c.z, c.w);
-    } else {
-        mf_dom_canvas_set_color(cv, 0.22f, 0.74f, 0.97f, 1.0f);
-    }
-    float bsz = mf_dom_attr_f32(_dom, did, "brush-size", 4.5f);
-    mf_dom_canvas_set_brush_size(cv, bsz);
+    mf_dom_canvas_set_color(cv, 0.22f, 0.74f, 0.97f, 1.0f);
+    mf_dom_canvas_set_brush_size(cv, 4.5f);
+    [self _syncCanvasAttributes:did canvas:cv];
     if (!mf_dom_set_node_data(_dom, did, MF_DOM_TOOL_KIND_CANVAS, cv, mf_dom_canvas_dtor)) {
         mf_dom_canvas_destroy(cv);
         return NULL;
@@ -1127,17 +1330,171 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     return &_splitSyncSlots[idx];
 }
 
+- (MfDomScrollSlot *)_findScrollSlotForNode:(uint32_t)did {
+    for (int i = 0; i < MF_DOM_MAX_SCROLL_CACHE; i++) {
+        if (_scrollSlots[i].used && _scrollSlots[i].nodeId == did) return &_scrollSlots[i];
+    }
+    return NULL;
+}
+
 - (MfDomScrollSlot *)_scrollSlotForNode:(uint32_t)did {
     int empty = -1;
+    int idleCandidate = -1;
     for (int i = 0; i < MF_DOM_MAX_SCROLL_CACHE; i++) {
         if (_scrollSlots[i].used && _scrollSlots[i].nodeId == did) return &_scrollSlots[i];
         if (!_scrollSlots[i].used && empty < 0) empty = i;
+        if (_scrollSlots[i].used && idleCandidate < 0 &&
+            !_scrollSlots[i].inTouch &&
+            fabsf(_scrollSlots[i].physX.vel) < 1.0f &&
+            fabsf(_scrollSlots[i].physY.vel) < 1.0f) {
+            idleCandidate = i;
+        }
     }
-    int idx = (empty >= 0) ? empty : (int)(did % MF_DOM_MAX_SCROLL_CACHE);
-    _scrollSlots[idx].nodeId = did;
-    _scrollSlots[idx].scrollY = 0.0f;
-    _scrollSlots[idx].used = YES;
-    return &_scrollSlots[idx];
+    int idx = (empty >= 0) ? empty : ((idleCandidate >= 0) ? idleCandidate : (int)(did % MF_DOM_MAX_SCROLL_CACHE));
+    MfDomScrollSlot *sl = &_scrollSlots[idx];
+    memset(sl, 0, sizeof(*sl));
+    sl->nodeId = did;
+    mf_scroll_init(&sl->physX, 0.0f, 0.0f);
+    mf_scroll_init(&sl->physY, 0.0f, 0.0f);
+    float sx = 0.0f, sy = 0.0f;
+    if (_dom && did != MF_DOM_INVALID) {
+        mf_dom_get_scroll(_dom, did, &sx, &sy);
+    }
+    sl->physX.pos = sx;
+    sl->physY.pos = sy;
+    sl->lastSyncedX = sx;
+    sl->lastSyncedY = sy;
+    sl->inTouch = NO;
+    sl->used = YES;
+    return sl;
+}
+
+- (BOOL)_scrollBoundsForNode:(uint32_t)did
+                     outMaxX:(float *)outMaxX
+                     outMaxY:(float *)outMaxY
+                     outCanX:(BOOL *)outCanX
+                     outCanY:(BOOL *)outCanY
+                      outVpW:(float *)outVpW
+                      outVpH:(float *)outVpH {
+    if (outMaxX) *outMaxX = 0.0f;
+    if (outMaxY) *outMaxY = 0.0f;
+    if (outCanX) *outCanX = NO;
+    if (outCanY) *outCanY = NO;
+    if (outVpW)  *outVpW  = 0.0f;
+    if (outVpH)  *outVpH  = 0.0f;
+    if (!_dom || did == MF_DOM_INVALID) return NO;
+
+    uint32_t cid = mf_dom_css_node_for_dom(_dom, did);
+    if (cid == MF_CSS_INVALID) return NO;
+
+    MfDomTag tag = mf_dom_get_tag(_dom, did);
+    MfCssLayoutResult lr = mf_dom_get_layout(_dom, did);
+    if (!lr.visible) return NO;
+
+    if (tag == MF_TAG_MF_VIRTUAL_LIST) {
+        simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
+        float rowH = mf_dom_clampf(mf_dom_attr_f32(_dom, did, "row-height", 32.0f), 14.0f, 240.0f);
+        uint32_t totalCount = mf_dom_attr_u32(_dom, did, "item-count", 100u);
+        double maxD = (double)totalCount * (double)rowH - (double)box.w;
+        if (outMaxY) *outMaxY = (maxD > 0.0) ? (float)maxD : 0.0f;
+        if (outCanY) *outCanY = YES;
+        if (outVpW)  *outVpW  = box.z;
+        if (outVpH)  *outVpH  = box.w;
+        return YES;
+    }
+    if (tag == MF_TAG_MF_CODE_EDITOR) {
+        MfTextBuffer *buf = (MfTextBuffer *)mf_dom_get_node_data(_dom, did, MF_DOM_TOOL_KIND_EDITOR);
+        uint32_t lines = buf ? mf_dom_editor_line_count(buf) : 0u;
+        float maxY = fmaxf(0.0f, (float)lines * 18.0f + 16.0f - lr.border_box.h);
+        if (outMaxY) *outMaxY = maxY;
+        if (outCanY) *outCanY = YES;
+        if (outVpW)  *outVpW  = lr.border_box.w;
+        if (outVpH)  *outVpH  = lr.border_box.h;
+        return YES;
+    }
+
+    const MfCssStyle *cs = mf_dom_get_computed_style(_dom, did);
+    BOOL canY = (tag == MF_TAG_SCROLL) ||
+                (cs && (cs->overflow_y == MF_CSS_OVERFLOW_SCROLL || cs->overflow_y == MF_CSS_OVERFLOW_AUTO));
+    BOOL canX = (cs && (cs->overflow_x == MF_CSS_OVERFLOW_SCROLL || cs->overflow_x == MF_CSS_OVERFLOW_AUTO));
+    if (!canX && !canY) return NO;
+
+    MfCssTree *tree = mf_dom_get_css_tree(_dom);
+    float cw = 0.0f, ch = 0.0f;
+    if (tree) mf_css_tree_get_content_size(tree, cid, &cw, &ch);
+    if (outCanX) *outCanX = canX;
+    if (outCanY) *outCanY = canY;
+    if (outMaxX) *outMaxX = canX ? fmaxf(0.0f, cw - lr.content_box.w) : 0.0f;
+    if (outMaxY) *outMaxY = canY ? fmaxf(0.0f, ch - lr.content_box.h) : 0.0f;
+    if (outVpW)  *outVpW  = lr.content_box.w;
+    if (outVpH)  *outVpH  = lr.content_box.h;
+    return YES;
+}
+
+- (BOOL)_stepScrollPhysicsWithDt:(float)dt {
+    if (!_dom) return NO;
+    float stepDt = mf_dom_clampf(dt, 0.0f, 0.05f);
+    BOOL anyAnim = NO;
+
+    for (int i = 0; i < MF_DOM_MAX_SCROLL_CACHE; i++) {
+        MfDomScrollSlot *sl = &_scrollSlots[i];
+        if (!sl->used) continue;
+
+        float maxX = 0.0f, maxY = 0.0f, vpW = 0.0f, vpH = 0.0f;
+        BOOL canX = NO, canY = NO;
+        if (![self _scrollBoundsForNode:sl->nodeId outMaxX:&maxX outMaxY:&maxY
+                                outCanX:&canX outCanY:&canY outVpW:&vpW outVpH:&vpH]) {
+            if (mf_dom_css_node_for_dom(_dom, sl->nodeId) == MF_CSS_INVALID) {
+                sl->used = NO;
+            }
+            continue;
+        }
+
+        /* Respect external programmatic mf_dom_set_scroll() calls without fighting */
+        float domX = 0.0f, domY = 0.0f;
+        mf_dom_get_scroll(_dom, sl->nodeId, &domX, &domY);
+        if (!sl->inTouch) {
+            if (canX && fabsf(domX - sl->lastSyncedX) > 0.5f &&
+                fabsf(sl->physX.vel) < 1.0f && sl->physX.pos >= 0.0f && sl->physX.pos <= sl->physX.max_pos) {
+                sl->physX.pos = domX;
+                sl->physX.vel = 0.0f;
+                sl->lastSyncedX = domX;
+            }
+            if (canY && fabsf(domY - sl->lastSyncedY) > 0.5f &&
+                fabsf(sl->physY.vel) < 1.0f && sl->physY.pos >= 0.0f && sl->physY.pos <= sl->physY.max_pos) {
+                sl->physY.pos = domY;
+                sl->physY.vel = 0.0f;
+                sl->lastSyncedY = domY;
+            }
+        }
+
+        sl->physX.min_pos = 0.0f;
+        sl->physX.max_pos = maxX;
+        sl->physY.min_pos = 0.0f;
+        sl->physY.max_pos = maxY;
+
+        if (sl->inTouch) continue;
+
+        BOOL activeX = NO, activeY = NO;
+        if (stepDt > 1e-6f) {
+            if (canX) activeX = mf_scroll_step(&sl->physX, stepDt) ? YES : NO;
+            if (canY) activeY = mf_scroll_step(&sl->physY, stepDt) ? YES : NO;
+        } else {
+            if (canX && (fabsf(sl->physX.vel) >= 1.0f || sl->physX.pos < 0.0f || sl->physX.pos > maxX)) activeX = YES;
+            if (canY && (fabsf(sl->physY.vel) >= 1.0f || sl->physY.pos < 0.0f || sl->physY.pos > maxY)) activeY = YES;
+        }
+
+        if (activeX || activeY) anyAnim = YES;
+
+        float clampedX = canX ? mf_dom_clampf(sl->physX.pos, 0.0f, maxX) : domX;
+        float clampedY = canY ? mf_dom_clampf(sl->physY.pos, 0.0f, maxY) : domY;
+        if (fabsf(clampedX - sl->lastSyncedX) > 0.01f || fabsf(clampedY - sl->lastSyncedY) > 0.01f) {
+            mf_dom_set_scroll(_dom, sl->nodeId, clampedX, clampedY);
+            sl->lastSyncedX = clampedX;
+            sl->lastSyncedY = clampedY;
+        }
+    }
+    return anyAnim;
 }
 
 /* =========================================================================
@@ -1162,6 +1519,9 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
             if (mf_dom_get_node_data_kind(_dom, cur) == MF_DOM_TOOL_KIND_NONE) {
                 (void)[self _ensureEditorForNode:cur];
             }
+        } else if (tag == MF_TAG_MF_CANVAS) {
+            MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, cur, MF_DOM_TOOL_KIND_CANVAS);
+            if (cv) [self _syncCanvasAttributes:cur canvas:cv];
         } else if (tag == MF_TAG_MF_SPLIT_PANE) {
             const char *dirAttr = mf_dom_get_attr(_dom, cur, "direction");
             BOOL vertical = (dirAttr && strcasecmp(dirAttr, "vertical") == 0);
@@ -1187,6 +1547,24 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
                 mf_dom_set_visibility(_dom, cur, false, 0.0f);
             } else if (isOpen && currentlyHidden) {
                 mf_dom_set_visibility(_dom, cur, true, 1.0f);
+            }
+            if (tag == MF_TAG_MF_PALETTE) {
+                MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, cur, MF_DOM_HOST_KIND_PALETTE);
+                if (att) {
+                    if (isOpen && !att->wasOpen) {
+                        att->query[0] = '\0';
+                        att->queryLen = 0;
+                        att->selectedIndex = 0;
+                        att->scrollY = 0.0f;
+                        att->wasOpen = YES;
+                        mf_dom_focus(_dom, cur);
+                    } else if (!isOpen && att->wasOpen) {
+                        att->wasOpen = NO;
+                        if (mf_dom_focused_node(_dom) == cur) {
+                            mf_dom_focus(_dom, MF_DOM_INVALID);
+                        }
+                    }
+                }
             }
         }
 
@@ -2342,16 +2720,33 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                          color:wcol thickness:2.2f segments:18 dashed:0.0f flowSpeed:0.0f overlay:YES];
     }
 
-    /* Active wire drag preview */
-    if (_activeGraphId == did && _activeGraphWirePort >= 0) {
+    /* Active wire drag preview (smooth curved Bezier + compatible port snap highlight) */
+    int32_t snapTargetPort = -1;
+    if (_activeGraphId == did && _activeGraphWirePort >= 0 && (uint32_t)_activeGraphWirePort < MF_GRAPH_MAX_PORTS) {
         float x0 = 0, y0 = 0;
         if (mf_graph_port_world_pos(g, (uint32_t)_activeGraphWirePort, &x0, &y0)) {
             simd_float2 p0 = simd_make_float2(r.x + x0, r.y + y0);
             simd_float2 p2 = simd_make_float2((float)_lastMousePt.x, (float)_lastMousePt.y);
-            simd_float2 ctrl = simd_make_float2((p0.x + p2.x) * 0.5f, (p0.y + p2.y) * 0.5f);
+            int32_t cand = mf_dom_graph_hit_port(g, (float)_lastMousePt.x - r.x, (float)_lastMousePt.y - r.y, 14.0f);
+            if (cand >= 0 && cand != _activeGraphWirePort && (uint32_t)cand < MF_GRAPH_MAX_PORTS &&
+                g->ports[cand].alive && g->ports[cand].dir != g->ports[_activeGraphWirePort].dir) {
+                float tx = 0, ty = 0;
+                if (mf_graph_port_world_pos(g, (uint32_t)cand, &tx, &ty)) {
+                    p2 = simd_make_float2(r.x + tx, r.y + ty);
+                    snapTargetPort = cand;
+                }
+            }
+            float bow = fmaxf(14.0f, fabsf(p2.x - p0.x) * 0.16f);
+            simd_float2 ctrl = simd_make_float2((p0.x + p2.x) * 0.5f, (p0.y + p2.y) * 0.5f - bow);
             simd_float4 wcol = mf_dom_graph_type_col(g->ports[_activeGraphWirePort].type_id);
-            wcol.w *= 0.85f * op;
-            [_gfx drawQuadBezierP0:p0 p1:ctrl p2:p2 color:wcol thickness:2.2f segments:16 dashed:4.0f flowSpeed:0.0f overlay:YES];
+            wcol.w *= op;
+            [_gfx drawQuadBezierP0:p0 p1:ctrl p2:p2
+                             color:simd_make_float4(wcol.x, wcol.y, wcol.z, 0.24f * op)
+                         thickness:5.5f segments:20 dashed:0.0f flowSpeed:0.0f overlay:YES];
+            [_gfx drawQuadBezierP0:p0 p1:ctrl p2:p2
+                             color:simd_make_float4(wcol.x, wcol.y, wcol.z, (snapTargetPort >= 0 ? 0.98f : 0.88f) * op)
+                         thickness:2.4f segments:20 dashed:(snapTargetPort >= 0 ? 0.0f : 5.0f)
+                         flowSpeed:0.0f overlay:YES];
         }
     }
 
@@ -2387,9 +2782,10 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         if (!mf_graph_port_world_pos(g, pi, &px, &py)) continue;
         simd_float4 pcol = mf_dom_graph_type_col(p->type_id);
         pcol.w *= op;
-        float pr = 5.0f;
+        BOOL isSnap = ((int32_t)pi == snapTargetPort) || (_activeGraphId == did && (int32_t)pi == _activeGraphWirePort);
+        float pr = isSnap ? 6.5f : 5.0f;
         [_gfx drawRoundedRect:simd_make_float4(r.x + px - pr, r.y + py - pr, pr * 2.0f, pr * 2.0f)
-                         fill:pcol border:mf_rgba(0xFFFFFF, op) radius:pr borderWidth:1.3f
+                         fill:pcol border:mf_rgba(0xFFFFFF, op) radius:pr borderWidth:(isSnap ? 2.0f : 1.3f)
                          clip:mf_no_clip() overlay:YES];
     }
 
@@ -2419,7 +2815,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 
     MfDomScrollSlot *sc = [self _scrollSlotForNode:did];
     float maxScroll = fmaxf(0.0f, (float)lineCount * lineH + padY * 2.0f - r.w);
-    sc->scrollY = mf_dom_clampf(sc->scrollY, 0.0f, maxScroll);
+    sc->physY.min_pos = 0.0f;
+    sc->physY.max_pos = maxScroll;
+    float drawScrollY = sc->physY.pos;
 
     [_gfx pushRoundedClipRect:r radius:rad];
 
@@ -2434,7 +2832,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     [_gfx drawRoundedRect:simd_make_float4(r.x + gutterW - 1.0f, r.y, 1.0f, r.w)
                      fill:divCol border:simd_make_float4(0) radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
 
-    MfVirtualRange vr = mf_dom_vlist_visible_range(r.w, sc->scrollY - padY, lineH, lineCount, 1u);
+    MfVirtualRange vr = mf_dom_vlist_visible_range(r.w, fmaxf(0.0f, drawScrollY - padY), lineH, lineCount, 2u);
     uint32_t visFirst = vr.first_idx < lineCount ? vr.first_idx : lineCount;
     uint32_t visLast  = vr.last_idx  < lineCount ? vr.last_idx  : lineCount;
 
@@ -2455,8 +2853,11 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     simd_float4 lnNumCol = _darkMode ? mf_rgba(0x64748B, op) : mf_rgba(0x94A3B8, op);
     simd_float4 lnActCol = _darkMode ? mf_rgba(0xE2E8F0, op) : mf_rgba(0x0F172A, op);
 
+    size_t selStart = 0u, selEnd = 0u;
+    BOOL hasSel = mf_textbuf_selection_range(buf, &selStart, &selEnd) ? YES : NO;
+
     for (uint32_t ln = visFirst; ln < visLast; ln++) {
-        float rowY = r.y + padY + (float)ln * lineH - sc->scrollY;
+        float rowY = r.y + padY + (float)ln * lineH - drawScrollY;
         float rowMidY = rowY + lineH * 0.5f;
         BOOL isAct = (ln == st.cursor_line);
         if (isAct) {
@@ -2464,6 +2865,27 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
             [_gfx drawRoundedRect:simd_make_float4(r.x + gutterW, rowY, r.z - gutterW, lineH)
                              fill:actBg border:simd_make_float4(0) radius:0.0f borderWidth:0.0f
                              clip:mf_no_clip() overlay:YES];
+        }
+
+        if (hasSel) {
+            size_t ls = 0u, ll = 0u;
+            if (mf_textbuf_line_range(buf, ln, &ls, &ll)) {
+                size_t le = ls + ll;
+                if (selEnd > ls && selStart <= le) {
+                    uint32_t sLine = 0u, sCol = 0u, eLine = 0u, eCol = 0u;
+                    size_t cStart = selStart > ls ? selStart : ls;
+                    size_t cEnd   = selEnd < le ? selEnd : le;
+                    mf_textbuf_byte_to_line_col(buf, cStart, &sLine, &sCol);
+                    mf_textbuf_byte_to_line_col(buf, cEnd, &eLine, &eCol);
+                    float sx0 = codeX + (float)sCol * charW;
+                    float sx1 = codeX + (float)eCol * charW + (selEnd > le ? charW * 0.5f : 0.0f);
+                    float sw = fmaxf(charW * 0.35f, sx1 - sx0);
+                    [_gfx drawRoundedRect:simd_make_float4(sx0, rowY + 1.0f, sw, lineH - 2.0f)
+                                     fill:mf_rgba(0x38BDF8, (_darkMode ? 0.28f : 0.22f) * op)
+                                   border:simd_make_float4(0) radius:2.0f borderWidth:0.0f
+                                     clip:codeClip overlay:YES];
+                }
+            }
         }
 
         char numBuf[16];
@@ -2532,7 +2954,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     if (focused) {
         double phase = fmod(fabs(nowSec), 1.0);
         if (phase < 0.58) {
-            float cy = r.y + padY + (float)st.cursor_line * lineH - sc->scrollY;
+            float cy = r.y + padY + (float)st.cursor_line * lineH - drawScrollY;
             float cx = codeX + (float)st.cursor_col * charW;
             if (cy + lineH >= r.y && cy <= r.y + r.w) {
                 [_gfx drawRoundedRect:simd_make_float4(cx, cy + 2.0f, 1.8f, lineH - 4.0f)
@@ -2540,6 +2962,20 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                                radius:0.9f borderWidth:0.0f clip:codeClip overlay:YES];
             }
         }
+    }
+
+    /* Overlay scrollbar thumb when scrollable */
+    if (maxScroll > 1.0f && r.w > 24.0f) {
+        float contentH = (float)lineCount * lineH + padY * 2.0f;
+        float ratio = mf_dom_clampf(r.w / fmaxf(1.0f, contentH), 0.10f, 1.0f);
+        float over = (drawScrollY < 0.0f) ? -drawScrollY : ((drawScrollY > maxScroll) ? (drawScrollY - maxScroll) : 0.0f);
+        float squish = 1.0f / (1.0f + over / fmaxf(40.0f, r.w * 0.5f));
+        float thumbH = fmaxf(14.0f, (r.w - 8.0f) * ratio * squish);
+        float t = mf_dom_clampf(drawScrollY / maxScroll, 0.0f, 1.0f);
+        float ty = r.y + 4.0f + (r.w - 8.0f - thumbH) * t;
+        [_gfx drawRoundedRect:simd_make_float4(r.x + r.z - 6.0f, ty, 3.8f, thumbH)
+                         fill:mf_rgba(0x94A3B8, 0.42f * op) border:simd_make_float4(0)
+                       radius:1.9f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
     }
 
     /* Language badge pill in top-right */
@@ -2722,7 +3158,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     MfDomScrollSlot *sc = [self _scrollSlotForNode:did];
     double maxScrollD = (double)totalCount * (double)rowH - (double)r.w;
     float maxScroll = (maxScrollD > 0.0) ? (float)maxScrollD : 0.0f;
-    sc->scrollY = mf_dom_clampf(sc->scrollY, 0.0f, maxScroll);
+    sc->physY.min_pos = 0.0f;
+    sc->physY.max_pos = maxScroll;
+    float drawScrollY = sc->physY.pos;
 
     int32_t selectedIdx = -1;
     const char *selAttr = mf_dom_get_attr(_dom, did, "selected");
@@ -2732,13 +3170,13 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     MFDomVirtualListRowBlock customBlock = (att && att->blockPtr)
         ? (__bridge MFDomVirtualListRowBlock)att->blockPtr : nil;
 
-    MfVirtualRange vr = mf_dom_vlist_visible_range(r.w, sc->scrollY, rowH, totalCount, 2u);
+    MfVirtualRange vr = mf_dom_vlist_visible_range(r.w, mf_dom_clampf(drawScrollY, 0.0f, maxScroll), rowH, totalCount, 2u);
     MfRect vp = { r.x, r.y, r.z, r.w };
     BOOL ptrInVp = mf_dom_pt_in_rect(_lastMousePt, r);
 
     [_gfx pushRoundedClipRect:r radius:rad];
     for (uint32_t i = vr.first_idx; i < vr.last_idx && i < totalCount; i++) {
-        MfRect rr = mf_dom_vlist_row_rect(vp, sc->scrollY, rowH, i);
+        MfRect rr = mf_dom_vlist_row_rect(vp, drawScrollY, rowH, i);
         simd_float4 rr4 = mf_dom_r4(rr);
         BOOL hov = ptrInVp && mf_dom_pt_in_rect(_lastMousePt, rr4);
         BOOL sel = ((int32_t)i == selectedIdx);
@@ -2776,11 +3214,13 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         }
     }
 
-    /* Overlay scrollbar thumb */
+    /* Overlay scrollbar thumb with macOS rubber-band squish */
     if (maxScroll > 1.0f && r.w > 24.0f) {
         float ratio = mf_dom_clampf(r.w / (float)((double)totalCount * (double)rowH), 0.08f, 1.0f);
-        float thumbH = fmaxf(16.0f, (r.w - 8.0f) * ratio);
-        float t = sc->scrollY / maxScroll;
+        float over = (drawScrollY < 0.0f) ? -drawScrollY : ((drawScrollY > maxScroll) ? (drawScrollY - maxScroll) : 0.0f);
+        float squish = 1.0f / (1.0f + over / fmaxf(40.0f, r.w * 0.5f));
+        float thumbH = fmaxf(14.0f, (r.w - 8.0f) * ratio * squish);
+        float t = mf_dom_clampf(drawScrollY / maxScroll, 0.0f, 1.0f);
         float ty = r.y + 4.0f + (r.w - 8.0f - thumbH) * t;
         [_gfx drawRoundedRect:simd_make_float4(r.x + r.z - 6.5f, ty, 4.0f, thumbH)
                          fill:mf_rgba(0x94A3B8, 0.45f * op) border:simd_make_float4(0)
@@ -2880,6 +3320,187 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         MfCssBoxUniforms b = mf_dom_simple_box(idm, simd_make_float4(rightX, box.y, rightW, box.w), scrim, 0.0f, 1.0f);
         [_gfx submitCssBox:&b blendMode:0 overlay:NO];
     }
+}
+
+- (int)_filterPalette:(const MfDomPaletteAttach *)att outIndices:(int *)outIdx maxOut:(int)maxOut {
+    if (!att || !att->items || att->itemCount == 0u || !outIdx || maxOut <= 0) return 0;
+    int limit = maxOut < (int)MF_DOM_PALETTE_MAX_MATCHES ? maxOut : (int)MF_DOM_PALETTE_MAX_MATCHES;
+    int matchScore[MF_DOM_PALETTE_MAX_MATCHES];
+    int matchCount = 0;
+    const char *qstr = (att->queryLen > 0u) ? att->query : "";
+
+    for (uint32_t i = 0; i < att->itemCount; i++) {
+        int sc = mf_ui_fuzzy_match(qstr, att->items[i].title);
+        if (att->items[i].subtitle && att->items[i].subtitle[0]) {
+            int subSc = mf_ui_fuzzy_match(qstr, att->items[i].subtitle);
+            if (subSc > 0) {
+                int weighted = subSc / 2;
+                if (weighted > sc) sc = weighted;
+                else if (sc > 0) sc += 10;
+            }
+        }
+        if (sc <= 0) continue;
+
+        int pos = matchCount;
+        if (matchCount < limit) {
+            matchCount++;
+        } else if (sc <= matchScore[limit - 1]) {
+            continue;
+        } else {
+            pos = limit - 1;
+        }
+        while (pos > 0 && matchScore[pos - 1] < sc) {
+            matchScore[pos] = matchScore[pos - 1];
+            outIdx[pos]     = outIdx[pos - 1];
+            pos--;
+        }
+        matchScore[pos] = sc;
+        outIdx[pos]     = (int)i;
+    }
+    return matchCount;
+}
+
+- (BOOL)_drawMfPalette:(uint32_t)did rect:(simd_float4)r radius:(float)rad nowSec:(double)nowSec opacity:(float)op {
+    if (!mf_dom_attr_is_open(_dom, did) || r.z < 40.0f || r.w < 30.0f) return NO;
+    [self _drawOverlayScrimAround:r opacity:op];
+
+    MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, did, MF_DOM_HOST_KIND_PALETTE);
+    if (!att) {
+        [_gfx drawRoundedRect:r fill:simd_make_float4(0)
+                       border:mf_rgba(0x38BDF8, 0.40f * op)
+                       radius:rad borderWidth:1.25f clip:mf_no_clip() overlay:YES];
+        return NO;
+    }
+
+    int matchIdx[MF_DOM_PALETTE_MAX_MATCHES];
+    int matchCount = [self _filterPalette:att outIndices:matchIdx maxOut:MF_DOM_PALETTE_MAX_MATCHES];
+    if (matchCount <= 0) att->selectedIndex = 0;
+    else {
+        if (att->selectedIndex < 0) att->selectedIndex = 0;
+        if (att->selectedIndex >= matchCount) att->selectedIndex = matchCount - 1;
+    }
+
+    float headerH = fminf(40.0f, r.w * 0.45f);
+    float footerH = (r.w >= 116.0f) ? 22.0f : 0.0f;
+    float rowH = 32.0f;
+    float listY = r.y + headerH + 2.0f;
+    float listH = fmaxf(0.0f, r.w - headerH - footerH - 4.0f);
+
+    float maxScroll = fmaxf(0.0f, (float)matchCount * rowH - listH);
+    att->scrollY = mf_dom_clampf(att->scrollY, 0.0f, maxScroll);
+
+    [_gfx pushRoundedClipRect:r radius:rad];
+
+    simd_float4 shellBg = _darkMode ? mf_rgba(0x0F172A, 0.96f * op) : mf_rgba(0xFFFFFF, 0.98f * op);
+    simd_float4 divCol  = _darkMode ? simd_make_float4(1, 1, 1, 0.12f * op) : simd_make_float4(0, 0, 0, 0.10f * op);
+    simd_float4 fgCol   = _darkMode ? mf_rgba(0xF8FAFC, op) : mf_rgba(0x0F172A, op);
+    simd_float4 mutCol  = _darkMode ? mf_rgba(0x94A3B8, op) : mf_rgba(0x64748B, op);
+    simd_float4 accCol  = mf_rgba(0x38BDF8, op);
+
+    [_gfx drawRoundedRect:r fill:shellBg border:mf_rgba(0x38BDF8, 0.55f * op)
+                   radius:rad borderWidth:1.3f clip:mf_no_clip() overlay:YES];
+
+    /* Top Spotlight search header */
+    float hdrMidY = r.y + headerH * 0.5f;
+    [_gfx drawText:"⌘" x:(r.x + 14.0f) y:hdrMidY align:MF_ALIGN_LEFT
+              font:MF_FONT_SANS size:13.0f bold:YES color:accCol alpha:op clip:mf_no_clip() overlay:YES];
+
+    char cntBuf[24];
+    snprintf(cntBuf, sizeof(cntBuf), "%d / %u", matchCount, att->itemCount);
+    float cntW = [_gfx measureTextWidth:cntBuf font:MF_FONT_MONO size:9.5f bold:YES] + 14.0f;
+    [_gfx drawText:cntBuf x:(r.x + r.z - 12.0f) y:hdrMidY align:MF_ALIGN_RIGHT
+              font:MF_FONT_MONO size:9.5f bold:YES color:mutCol alpha:0.9f * op clip:mf_no_clip() overlay:YES];
+
+    float queryX = r.x + 34.0f;
+    float queryMaxW = fmaxf(20.0f, r.z - 46.0f - cntW);
+    if (att->queryLen > 0u) {
+        [_gfx drawTextClipped:att->query x:queryX y:hdrMidY maxWidth:queryMaxW
+                         font:MF_FONT_SANS size:12.5f bold:NO color:fgCol alpha:op overlay:YES];
+    } else {
+        [_gfx drawTextClipped:"Type a command..." x:queryX y:hdrMidY maxWidth:queryMaxW
+                         font:MF_FONT_SANS size:12.5f bold:NO color:mutCol alpha:0.75f * op overlay:YES];
+    }
+
+    /* Blinking search caret */
+    double phase = fmod(fabs(nowSec), 1.0);
+    if (phase < 0.58) {
+        float adv = (att->queryLen > 0u)
+            ? [_gfx measureTextWidth:att->query font:MF_FONT_SANS size:12.5f bold:NO]
+            : 0.0f;
+        float cx = fminf(queryX + queryMaxW, queryX + adv + 1.0f);
+        [_gfx drawRoundedRect:simd_make_float4(cx, hdrMidY - 8.0f, 1.7f, 16.0f)
+                         fill:accCol border:simd_make_float4(0) radius:0.85f borderWidth:0.0f
+                         clip:mf_no_clip() overlay:YES];
+    }
+
+    [_gfx drawRoundedRect:simd_make_float4(r.x, r.y + headerH, r.z, 1.0f)
+                     fill:divCol border:simd_make_float4(0) radius:0.0f borderWidth:0.0f
+                     clip:mf_no_clip() overlay:YES];
+
+    /* Filtered command rows */
+    if (listH >= 16.0f) {
+        simd_float4 listClip = simd_make_float4(r.x, listY, r.z, listH);
+        [_gfx pushClipRect:listClip];
+        if (matchCount == 0) {
+            [_gfx drawText:"No matching commands" x:(r.x + r.z * 0.5f) y:(listY + fminf(listH * 0.5f, 22.0f))
+                     align:MF_ALIGN_CENTER font:MF_FONT_SANS size:11.5f bold:NO
+                     color:mutCol alpha:0.85f * op clip:mf_no_clip() overlay:YES];
+        } else {
+            BOOL ptrInList = mf_dom_pt_in_rect(_lastMousePt, listClip);
+            for (int mi = 0; mi < matchCount; mi++) {
+                float ry = listY + (float)mi * rowH - att->scrollY;
+                if (ry + rowH < listY || ry > listY + listH) continue;
+                simd_float4 rr = simd_make_float4(r.x + 6.0f, ry + 2.0f, fmaxf(4.0f, r.z - 12.0f), rowH - 4.0f);
+                BOOL sel = (mi == att->selectedIndex);
+                BOOL hov = ptrInList && mf_dom_pt_in_rect(_lastMousePt, rr);
+                if (sel) {
+                    [_gfx drawRoundedRect:rr fill:mf_rgba(0x38BDF8, (_darkMode ? 0.24f : 0.16f) * op)
+                                   border:mf_rgba(0x38BDF8, 0.55f * op) radius:7.0f borderWidth:1.0f
+                                     clip:mf_no_clip() overlay:YES];
+                } else if (hov) {
+                    [_gfx drawRoundedRect:rr
+                                     fill:(_darkMode ? simd_make_float4(1, 1, 1, 0.06f * op) : simd_make_float4(0, 0, 0, 0.05f * op))
+                                   border:simd_make_float4(0) radius:7.0f borderWidth:0.0f
+                                     clip:mf_no_clip() overlay:YES];
+                }
+                const MfDomPaletteItemCopy *it = &att->items[matchIdx[mi]];
+                float scW = 0.0f;
+                if (it->shortcut && it->shortcut[0]) {
+                    scW = [_gfx measureTextWidth:it->shortcut font:MF_FONT_MONO size:9.5f bold:YES] + 14.0f;
+                    simd_float4 pillR = simd_make_float4(rr.x + rr.z - scW - 4.0f, rr.y + (rr.w - 18.0f) * 0.5f, scW, 18.0f);
+                    [_gfx drawRoundedRect:pillR
+                                     fill:(_darkMode ? simd_make_float4(1, 1, 1, 0.08f * op) : simd_make_float4(0, 0, 0, 0.07f * op))
+                                   border:simd_make_float4(0) radius:4.0f borderWidth:0.0f
+                                     clip:mf_no_clip() overlay:YES];
+                    [_gfx drawText:it->shortcut x:(pillR.x + pillR.z * 0.5f) y:(pillR.y + pillR.w * 0.5f)
+                             align:MF_ALIGN_CENTER font:MF_FONT_MONO size:9.5f bold:YES
+                             color:(sel ? accCol : mutCol) alpha:op clip:mf_no_clip() overlay:YES];
+                }
+                float textMaxW = fmaxf(16.0f, rr.z - 20.0f - scW);
+                BOOL hasSub = (it->subtitle && it->subtitle[0]);
+                float titleY = hasSub ? (rr.y + rr.w * 0.36f) : (rr.y + rr.w * 0.5f);
+                [_gfx drawTextClipped:(it->title ? it->title : "") x:(rr.x + 10.0f) y:titleY maxWidth:textMaxW
+                                 font:MF_FONT_SANS size:11.5f bold:sel color:fgCol alpha:op overlay:YES];
+                if (hasSub) {
+                    [_gfx drawTextClipped:it->subtitle x:(rr.x + 10.0f) y:(rr.y + rr.w * 0.72f) maxWidth:textMaxW
+                                     font:MF_FONT_SANS size:9.5f bold:NO color:mutCol alpha:0.9f * op overlay:YES];
+                }
+            }
+        }
+        [_gfx popClipRect];
+    }
+
+    if (footerH > 1.0f) {
+        [_gfx drawRoundedRect:simd_make_float4(r.x, r.y + r.w - footerH, r.z, 1.0f)
+                         fill:divCol border:simd_make_float4(0) radius:0.0f borderWidth:0.0f
+                         clip:mf_no_clip() overlay:YES];
+        [_gfx drawTextClipped:"↑↓ Navigate · ↵ Run · Esc Close" x:(r.x + 12.0f) y:(r.y + r.w - footerH * 0.5f)
+                     maxWidth:fmaxf(20.0f, r.z - 24.0f) font:MF_FONT_MONO size:9.0f bold:NO
+                        color:mutCol alpha:0.85f * op overlay:YES];
+    }
+
+    [_gfx popRoundedClipRect];
+    return YES;
 }
 
 - (BOOL)_stepAndDrawToastsWithDt:(float)dt {
@@ -3112,7 +3733,6 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                     break;
                 case MF_TAG_MF_MODAL:
                 case MF_TAG_MF_DRAWER:
-                case MF_TAG_MF_PALETTE:
                     if (mf_dom_attr_is_open(_dom, did)) {
                         [self _drawOverlayScrimAround:bRect opacity:op];
                         /* Crisp highlight rim */
@@ -3120,6 +3740,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                                        border:mf_rgba(0x38BDF8, 0.40f * op)
                                        radius:boxRad borderWidth:1.25f clip:mf_no_clip() overlay:YES];
                     }
+                    break;
+                case MF_TAG_MF_PALETTE:
+                    if ([self _drawMfPalette:did rect:bRect radius:boxRad nowSec:nowSec opacity:op]) anyAnim = YES;
                     break;
                 case MF_TAG_MF_TOAST:
                     if (mf_dom_attr_is_open(_dom, did) && bRect.w > 8.0f) {
@@ -3140,13 +3763,17 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                 float sx = 0.0f, sy = 0.0f;
                 mf_dom_get_scroll(_dom, did, &sx, &sy);
                 float maxSy = fmaxf(1.0f, ch - lr.content_box.h);
+                MfDomScrollSlot *ssl = [self _findScrollSlotForNode:did];
+                float physPos = ssl ? ssl->physY.pos : sy;
+                float over = (physPos < 0.0f) ? -physPos : ((physPos > maxSy) ? (physPos - maxSy) : 0.0f);
+                float squish = 1.0f / (1.0f + over / fmaxf(40.0f, lr.padding_box.h * 0.5f));
                 float ratio = mf_dom_clampf(lr.content_box.h / ch, 0.12f, 1.0f);
-                float thumbH = lr.padding_box.h * ratio;
-                float normSy = mf_dom_clampf(sy / maxSy, 0.0f, 1.0f);
+                float thumbH = fmaxf(16.0f, lr.padding_box.h * ratio * squish);
+                float normSy = mf_dom_clampf(physPos / maxSy, 0.0f, 1.0f);
                 float thumbY = lr.padding_box.y + (lr.padding_box.h - thumbH) * normSy;
                 MfCssBoxUniforms sb = mf_dom_simple_box(lr.world_matrix,
                                                         simd_make_float4(lr.padding_box.x + lr.padding_box.w - 7.0f,
-                                                                         thumbY + 2.0f, 4.5f, fmaxf(16.0f, thumbH - 4.0f)),
+                                                                         thumbY + 2.0f, 4.5f, fmaxf(14.0f, thumbH - 4.0f)),
                                                         simd_make_float4(0.75f, 0.80f, 0.90f, 0.42f),
                                                         2.25f, op);
                 [_gfx submitCssBox:&sb blendMode:0 overlay:inOverlay];
@@ -3177,8 +3804,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     _lastDarkMode = dark;
     _lastBackingScale = curScale;
 
-    /* Sync reactive signal bindings & lightweight <mf-*> pre-layout state */
+    /* Sync reactive signal bindings, native scroll physics & lightweight <mf-*> pre-layout state */
     mf_dom_sync_signals(_dom);
+    BOOL scrollAnim = [self _stepScrollPhysicsWithDt:dt];
     uint32_t rootId = mf_dom_root(_dom);
     if (rootId != MF_DOM_INVALID) {
         [self _preLayoutSyncSubtree:rootId];
@@ -3191,6 +3819,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 
     double layoutT0 = CACurrentMediaTime();
     BOOL anim = mf_dom_update_and_layout_in_rect(_dom, rect.x, rect.y, rect.z, rect.w, dt) ? YES : NO;
+    if (scrollAnim) anim = YES;
     _lastLayoutUs = (float)((CACurrentMediaTime() - layoutT0) * 1e6);
 
     BOOL needClip = (rect.x > 0.5f || rect.y > 0.5f ||
@@ -3327,6 +3956,219 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 }
 
 /* =========================================================================
+ * Native macOS Cursor Adaptation, Overlay & Editor Helpers
+ * ========================================================================= */
+- (void)_applyCssCursor:(MfCssCursor)cursor {
+    if (cursor == MF_CSS_CURSOR_AUTO) cursor = MF_CSS_CURSOR_DEFAULT;
+    if (_hasAppliedCursor && _activeCursor == cursor) return;
+    _activeCursor = cursor;
+    _hasAppliedCursor = YES;
+    switch (cursor) {
+        case MF_CSS_CURSOR_POINTER:     mf_cursor_set(MF_CURSOR_POINTING_HAND); break;
+        case MF_CSS_CURSOR_TEXT:        mf_cursor_set(MF_CURSOR_IBEAM); break;
+        case MF_CSS_CURSOR_EW_RESIZE:   mf_cursor_set(MF_CURSOR_RESIZE_LR); break;
+        case MF_CSS_CURSOR_NS_RESIZE:   mf_cursor_set(MF_CURSOR_RESIZE_UD); break;
+        case MF_CSS_CURSOR_CROSSHAIR:   [[NSCursor crosshairCursor] set]; break;
+        case MF_CSS_CURSOR_NOT_ALLOWED: [[NSCursor operationNotAllowedCursor] set]; break;
+        case MF_CSS_CURSOR_GRAB:        [[NSCursor openHandCursor] set]; break;
+        case MF_CSS_CURSOR_GRABBING:    [[NSCursor closedHandCursor] set]; break;
+        case MF_CSS_CURSOR_DEFAULT:
+        case MF_CSS_CURSOR_AUTO:
+        default:                        mf_cursor_set(MF_CURSOR_ARROW); break;
+    }
+}
+
+- (MfCssCursor)_resolveCursorAt:(NSPoint)pt {
+    if (!_dom) return MF_CSS_CURSOR_DEFAULT;
+    if (_activeSplitPaneId != MF_DOM_INVALID) {
+        const char *dirAttr = mf_dom_get_attr(_dom, _activeSplitPaneId, "direction");
+        BOOL vert = (dirAttr && strcasecmp(dirAttr, "vertical") == 0);
+        return vert ? MF_CSS_CURSOR_NS_RESIZE : MF_CSS_CURSOR_EW_RESIZE;
+    }
+    if (_activeGraphId != MF_DOM_INVALID && _activeGraphNode >= 0) {
+        return MF_CSS_CURSOR_GRABBING;
+    }
+    if (_activeCanvasId != MF_DOM_INVALID && _activeCanvasPanning) {
+        return MF_CSS_CURSOR_GRABBING;
+    }
+
+    BOOL splitVert = NO;
+    if ([self _findSplitPaneDividerAt:pt outVertical:&splitVert] != MF_DOM_INVALID) {
+        return splitVert ? MF_CSS_CURSOR_NS_RESIZE : MF_CSS_CURSOR_EW_RESIZE;
+    }
+
+    uint32_t cur = mf_dom_hovered_node(_dom);
+    if (cur == MF_DOM_INVALID) cur = mf_dom_hit_test(_dom, (float)pt.x, (float)pt.y);
+
+    uint32_t guard = 0u;
+    while (cur != MF_DOM_INVALID && guard++ < 64u) {
+        if (mf_dom_is_disabled(_dom, cur)) {
+            return MF_CSS_CURSOR_NOT_ALLOWED;
+        }
+        const MfCssStyle *st = mf_dom_get_computed_style(_dom, cur);
+        MfDomTag tag = mf_dom_get_tag(_dom, cur);
+        BOOL explicitCursor = (st && (st->explicit_mask & MF_CSS_BIT(MF_CSS_PROP_CURSOR)) != 0ULL &&
+                               st->cursor != MF_CSS_CURSOR_AUTO);
+        if (explicitCursor) {
+            return (MfCssCursor)st->cursor;
+        }
+        if (tag == MF_TAG_MF_COLOR_WHEEL) {
+            return MF_CSS_CURSOR_POINTER;
+        }
+        if (tag == MF_TAG_MF_CANVAS) {
+            MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, cur, MF_DOM_TOOL_KIND_CANVAS);
+            if (cv && cv->active_brush.tool == MF_CANVAS_TOOL_PAN) return MF_CSS_CURSOR_GRAB;
+            return MF_CSS_CURSOR_CROSSHAIR;
+        }
+        if (tag == MF_TAG_MF_NODE_GRAPH) {
+            MfNodeGraph *g = (MfNodeGraph *)mf_dom_get_node_data(_dom, cur, MF_DOM_TOOL_KIND_GRAPH);
+            if (g) {
+                MfCssLayoutResult lr = mf_dom_get_layout(_dom, cur);
+                simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
+                float gx = (float)pt.x - box.x;
+                float gy = (float)pt.y - box.y;
+                if (mf_dom_graph_hit_port(g, gx, gy, 11.0f) >= 0) return MF_CSS_CURSOR_POINTER;
+                if (mf_dom_graph_hit_node(g, gx, gy) >= 0) return MF_CSS_CURSOR_GRAB;
+            }
+            return MF_CSS_CURSOR_DEFAULT;
+        }
+        if (st && st->cursor != MF_CSS_CURSOR_AUTO) {
+            return (MfCssCursor)st->cursor;
+        }
+        if (tag == MF_TAG_BUTTON || tag == MF_TAG_A || tag == MF_TAG_SWITCH ||
+            tag == MF_TAG_CHECKBOX || tag == MF_TAG_SLIDER) {
+            return MF_CSS_CURSOR_POINTER;
+        }
+        if (tag == MF_TAG_INPUT || tag == MF_TAG_TEXTAREA || tag == MF_TAG_MF_CODE_EDITOR) {
+            return MF_CSS_CURSOR_TEXT;
+        }
+        cur = mf_dom_parent(_dom, cur);
+    }
+    return MF_CSS_CURSOR_DEFAULT;
+}
+
+- (uint32_t)_topmostOpenOverlayMatchingPaletteOnly:(BOOL)paletteOnly {
+    if (!_dom) return MF_DOM_INVALID;
+    MfCssTree *tree = mf_dom_get_css_tree(_dom);
+    if (tree) {
+        const MfCssPaintItem *items = NULL;
+        uint32_t cnt = mf_css_tree_paint_order(tree, &items);
+        for (int32_t pi = (int32_t)cnt - 1; pi >= 0; pi--) {
+            uint32_t did = mf_dom_dom_node_for_css(_dom, items[pi].node_id);
+            if (did == MF_DOM_INVALID) continue;
+            MfDomTag t = mf_dom_get_tag(_dom, did);
+            BOOL match = paletteOnly
+                ? (t == MF_TAG_MF_PALETTE)
+                : (t == MF_TAG_MF_PALETTE || t == MF_TAG_MF_MODAL || t == MF_TAG_MF_DRAWER);
+            if (match && mf_dom_attr_is_open(_dom, did)) return did;
+        }
+    }
+    /* Fallback DOM walk in case `open="true"` was toggled before next layout pass */
+    uint32_t rootId = mf_dom_root(_dom);
+    if (rootId == MF_DOM_INVALID) return MF_DOM_INVALID;
+    uint32_t stack[MF_DOM_MAX_NODES];
+    uint32_t sp = 0u;
+    stack[sp++] = rootId;
+    uint32_t found = MF_DOM_INVALID;
+    uint32_t visited = 0u;
+    while (sp > 0u && visited < MF_DOM_MAX_NODES) {
+        uint32_t cur = stack[--sp];
+        visited++;
+        MfDomTag t = mf_dom_get_tag(_dom, cur);
+        BOOL match = paletteOnly
+            ? (t == MF_TAG_MF_PALETTE)
+            : (t == MF_TAG_MF_PALETTE || t == MF_TAG_MF_MODAL || t == MF_TAG_MF_DRAWER);
+        if (match && mf_dom_attr_is_open(_dom, cur)) found = cur;
+        uint32_t ch = mf_dom_first_child(_dom, cur);
+        uint32_t guard = 0u;
+        while (ch != MF_DOM_INVALID && guard++ < MF_DOM_MAX_NODES && sp < MF_DOM_MAX_NODES) {
+            stack[sp++] = ch;
+            ch = mf_dom_next_sibling(_dom, ch);
+        }
+    }
+    return found;
+}
+
+- (void)_closeOverlayNode:(uint32_t)ovId atPoint:(NSPoint)pt {
+    if (!_dom || ovId == MF_DOM_INVALID) return;
+    mf_dom_set_attr(_dom, ovId, "open", "false");
+    mf_dom_set_visibility(_dom, ovId, false, 0.0f);
+    if (mf_dom_get_tag(_dom, ovId) == MF_TAG_MF_PALETTE) {
+        MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, ovId, MF_DOM_HOST_KIND_PALETTE);
+        if (att) att->wasOpen = NO;
+    }
+    if (mf_dom_focused_node(_dom) == ovId) {
+        mf_dom_focus(_dom, MF_DOM_INVALID);
+    }
+    mf_dom_emit(_dom, ovId, MF_EVT_CHANGE, (float)pt.x, (float)pt.y, 0.0f, false);
+    [_gfx wake];
+}
+
+- (void)_executePalette:(uint32_t)palId attachment:(MfDomPaletteAttach *)att matchIndex:(int)origIdx atPoint:(NSPoint)pt {
+    if (!att || origIdx < 0 || (uint32_t)origIdx >= att->itemCount) return;
+    /* Retain block locally via ARC BEFORE closing/mutating DOM in case callback calls resetDocument! */
+    void (^execBlock)(int) = att->onExecutePtr ? (__bridge void (^)(int))att->onExecutePtr : nil;
+    mf_dom_set_attr(_dom, palId, "open", "false");
+    mf_dom_set_visibility(_dom, palId, false, 0.0f);
+    att->wasOpen = NO;
+    if (mf_dom_focused_node(_dom) == palId) {
+        mf_dom_focus(_dom, MF_DOM_INVALID);
+    }
+    mf_dom_emit(_dom, palId, MF_EVT_CHANGE, (float)pt.x, (float)pt.y, (float)origIdx, true);
+    if (execBlock) execBlock(origIdx);
+    [_gfx wake];
+}
+
+- (void)_ensureEditorCaretVisible:(uint32_t)did buffer:(MfTextBuffer *)buf {
+    if (!_dom || !buf || did == MF_DOM_INVALID) return;
+    MfCssLayoutResult lr = mf_dom_get_layout(_dom, did);
+    float viewH = lr.border_box.h;
+    if (viewH < 24.0f) return;
+    MfTextBufferState st = mf_dom_editor_state(buf);
+    float lineH = 18.0f;
+    float padY = 8.0f;
+    float caretTop = padY + (float)st.cursor_line * lineH;
+    float caretBot = caretTop + lineH;
+    uint32_t lines = st.line_count > 0u ? st.line_count : 1u;
+    float maxScroll = fmaxf(0.0f, (float)lines * lineH + padY * 2.0f - viewH);
+    MfDomScrollSlot *sc = [self _scrollSlotForNode:did];
+    sc->physY.min_pos = 0.0f;
+    sc->physY.max_pos = maxScroll;
+    float sy = sc->physY.pos;
+    if (caretTop - padY < sy) {
+        sy = fmaxf(0.0f, caretTop - padY);
+    } else if (caretBot + padY > sy + viewH) {
+        sy = fminf(maxScroll, caretBot + padY - viewH);
+    }
+    if (fabsf(sy - sc->physY.pos) > 0.1f) {
+        sc->physY.pos = sy;
+        sc->physY.vel = 0.0f;
+        sc->lastSyncedY = sy;
+        mf_dom_set_scroll(_dom, did, 0.0f, sy);
+    }
+}
+
+- (void)_setEditorCursorAtPoint:(NSPoint)pt nodeId:(uint32_t)did extendSelection:(BOOL)extendSel {
+    MfTextBuffer *buf = [self _ensureEditorForNode:did];
+    if (!buf) return;
+    MfCssLayoutResult lr = mf_dom_get_layout(_dom, did);
+    simd_float4 bRect = mf_dom_box_screen_aabb(lr.world_matrix, lr.border_box);
+    MfDomScrollSlot *sc = [self _scrollSlotForNode:did];
+    float lineH = 18.0f;
+    float charW = [_gfx measureTextWidth:"M" font:MF_FONT_MONO size:11.5f bold:NO];
+    if (!isfinite(charW) || charW < 4.0f) charW = 7.0f;
+    float relY = (float)pt.y - (bRect.y + 8.0f) + sc->physY.pos;
+    float relX = (float)pt.x - (bRect.x + 34.0f + 8.0f);
+    uint32_t ln = (relY > 0.0f) ? (uint32_t)(relY / lineH) : 0u;
+    uint32_t lineCnt = mf_dom_editor_line_count(buf);
+    if (lineCnt > 0u && ln >= lineCnt) ln = lineCnt - 1u;
+    uint32_t col = (relX > 0.0f) ? (uint32_t)lroundf(relX / charW) : 0u;
+    size_t byteOff = mf_textbuf_line_col_to_byte(buf, ln, col);
+    mf_dom_editor_set_cursor(buf, byteOff, extendSel ? true : false);
+    if (!extendSel) mf_textbuf_break_undo_group(buf);
+}
+
+/* =========================================================================
  * Embedded & Standalone Input Forwarders
  * ========================================================================= */
 - (BOOL)handleMouseMovedAt:(NSPoint)pt {
@@ -3334,15 +4176,14 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     _lastMousePt = pt;
 
     if (!mf_dom_pt_in_rect(pt, _lastRenderRect) && !_pointerCaptured) {
+        [self _applyCssCursor:MF_CSS_CURSOR_DEFAULT];
         if (mf_dom_hovered_node(_dom) == MF_DOM_INVALID) return NO;
         return mf_dom_dispatch_mouse_move(_dom, -1e6f, -1e6f) ? YES : NO;
     }
 
-    BOOL splitVert = NO;
-    if ([self _findSplitPaneDividerAt:pt outVertical:&splitVert] != MF_DOM_INVALID) {
-        mf_dom_platform_cursor(splitVert ? MF_CURSOR_RESIZE_UD : MF_CURSOR_RESIZE_LR);
-    }
-    return mf_dom_dispatch_mouse_move(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
+    BOOL moved = mf_dom_dispatch_mouse_move(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
+    [self _applyCssCursor:[self _resolveCursorAt:pt]];
+    return moved;
 }
 
 - (BOOL)handleMouseDownAt:(NSPoint)pt {
@@ -3361,6 +4202,8 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         _activeCanvasId = MF_DOM_INVALID;
         _activeGraphId = MF_DOM_INVALID;
         _activeSplitPaneId = MF_DOM_INVALID;
+        _activeEditorId = MF_DOM_INVALID;
+        [self _applyCssCursor:MF_CSS_CURSOR_DEFAULT];
         if (mf_dom_focused_node(_dom) != MF_DOM_INVALID) {
             mf_dom_focus(_dom, MF_DOM_INVALID);
             [_gfx wake];
@@ -3369,12 +4212,48 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     }
     _pointerCaptured = YES;
 
+    /* 0. Open <mf-modal>/<mf-drawer>/<mf-palette> scrim dismissal & palette row click */
+    uint32_t openOv = [self _topmostOpenOverlayMatchingPaletteOnly:NO];
+    if (openOv != MF_DOM_INVALID) {
+        MfCssLayoutResult ovLr = mf_dom_get_layout(_dom, openOv);
+        simd_float4 ovBox = mf_dom_box_screen_aabb(ovLr.world_matrix, ovLr.border_box);
+        if (ovLr.visible && ovBox.z > 1.0f && ovBox.w > 1.0f) {
+            if (!mf_dom_pt_in_rect(pt, ovBox)) {
+                [self _closeOverlayNode:openOv atPoint:pt];
+                return YES;
+            }
+            if (mf_dom_get_tag(_dom, openOv) == MF_TAG_MF_PALETTE) {
+                MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, openOv, MF_DOM_HOST_KIND_PALETTE);
+                if (att) {
+                    mf_dom_focus(_dom, openOv);
+                    float headerH = fminf(40.0f, ovBox.w * 0.45f);
+                    float footerH = (ovBox.w >= 116.0f) ? 22.0f : 0.0f;
+                    float rowH = 32.0f;
+                    float listY = ovBox.y + headerH + 2.0f;
+                    float listH = fmaxf(0.0f, ovBox.w - headerH - footerH - 4.0f);
+                    if (pt.y >= listY && pt.y <= listY + listH) {
+                        int matchIdx[MF_DOM_PALETTE_MAX_MATCHES];
+                        int matchCount = [self _filterPalette:att outIndices:matchIdx maxOut:MF_DOM_PALETTE_MAX_MATCHES];
+                        int row = (int)(((float)pt.y - listY + att->scrollY) / rowH);
+                        if (row >= 0 && row < matchCount) {
+                            att->selectedIndex = row;
+                            [self _executePalette:openOv attachment:att matchIndex:matchIdx[row] atPoint:pt];
+                            return YES;
+                        }
+                    }
+                    [_gfx wake];
+                    return YES;
+                }
+            }
+        }
+    }
+
     /* 1. Split-pane divider hit takes priority over child content */
     BOOL splitVert = NO;
     uint32_t splitId = [self _findSplitPaneDividerAt:pt outVertical:&splitVert];
     if (splitId != MF_DOM_INVALID) {
         _activeSplitPaneId = splitId;
-        mf_dom_platform_cursor(splitVert ? MF_CURSOR_RESIZE_UD : MF_CURSOR_RESIZE_LR);
+        [self _applyCssCursor:(splitVert ? MF_CSS_CURSOR_NS_RESIZE : MF_CSS_CURSOR_EW_RESIZE)];
         return [self _updateSplitPane:splitId atPoint:pt];
     }
 
@@ -3396,11 +4275,14 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         } else if (tag == MF_TAG_MF_CANVAS) {
             MfCanvas *cv = [self _ensureCanvasForNode:hit];
             if (cv) {
+                mf_dom_focus(_dom, hit);
                 _activeCanvasId = hit;
                 BOOL altHeld = (([NSEvent modifierFlags] & NSEventModifierFlagOption) != 0);
                 _activeCanvasPanning = altHeld || (cv->active_brush.tool == MF_CANVAS_TOOL_PAN);
                 _activeCanvasLastPt = pt;
-                if (!_activeCanvasPanning) {
+                if (_activeCanvasPanning) {
+                    [self _applyCssCursor:MF_CSS_CURSOR_GRABBING];
+                } else {
                     float wx = 0.0f, wy = 0.0f;
                     if (mf_canvas_screen_to_world(cv, (float)pt.x, (float)pt.y, box.x, box.y, box.z, box.w, &wx, &wy)) {
                         mf_dom_canvas_stroke_begin(cv, wx, wy, pClamped);
@@ -3416,7 +4298,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                 float gy = (float)pt.y - box.y;
                 int32_t portId = mf_dom_graph_hit_port(g, gx, gy, 11.0f);
                 int32_t nodeId = mf_dom_graph_hit_node(g, gx, gy);
-                if (portId >= 0 && (uint32_t)portId < MF_GRAPH_MAX_PORTS && g->ports[portId].dir == MF_PORT_OUTPUT) {
+                if (portId >= 0 && (uint32_t)portId < MF_GRAPH_MAX_PORTS && g->ports[portId].alive) {
                     _activeGraphId = hit;
                     _activeGraphWirePort = portId;
                     _activeGraphNode = -1;
@@ -3431,6 +4313,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                     _activeGraphWirePort = -1;
                     _activeGraphDragOffX = gx - g->nodes[nodeId].x;
                     _activeGraphDragOffY = gy - g->nodes[nodeId].y;
+                    [self _applyCssCursor:MF_CSS_CURSOR_GRABBING];
                     handledNative = YES;
                     [_gfx wake];
                 }
@@ -3467,19 +4350,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
             MfTextBuffer *buf = [self _ensureEditorForNode:hit];
             if (buf) {
                 mf_dom_focus(_dom, hit);
-                MfDomScrollSlot *sc = [self _scrollSlotForNode:hit];
-                float lineH = 18.0f;
-                float charW = [_gfx measureTextWidth:"M" font:MF_FONT_MONO size:11.5f bold:NO];
-                if (!isfinite(charW) || charW < 4.0f) charW = 7.0f;
-                float relY = (float)pt.y - (lr.border_box.y + 8.0f) + sc->scrollY;
-                float relX = (float)pt.x - (lr.border_box.x + 34.0f + 8.0f);
-                uint32_t ln = (relY > 0.0f) ? (uint32_t)(relY / lineH) : 0u;
-                uint32_t lineCnt = mf_dom_editor_line_count(buf);
-                if (lineCnt > 0u && ln >= lineCnt) ln = lineCnt - 1u;
-                uint32_t col = (relX > 0.0f) ? (uint32_t)lroundf(relX / charW) : 0u;
-                size_t byteOff = mf_textbuf_line_col_to_byte(buf, ln, col);
+                _activeEditorId = hit;
                 BOOL shift = (([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0);
-                mf_dom_editor_set_cursor(buf, byteOff, shift ? true : false);
+                [self _setEditorCursorAtPoint:pt nodeId:hit extendSelection:shift];
                 handledNative = YES;
                 [_gfx wake];
             }
@@ -3487,7 +4360,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
             float rowH = mf_dom_clampf(mf_dom_attr_f32(_dom, hit, "row-height", 32.0f), 14.0f, 240.0f);
             uint32_t totalCount = mf_dom_attr_u32(_dom, hit, "item-count", 100u);
             MfDomScrollSlot *sc = [self _scrollSlotForNode:hit];
-            float relY = (float)pt.y - box.y + sc->scrollY;
+            float relY = (float)pt.y - box.y + sc->physY.pos;
             if (relY >= 0.0f && totalCount > 0u) {
                 uint32_t rowIdx = (uint32_t)(relY / rowH);
                 if (rowIdx < totalCount) {
@@ -3523,6 +4396,11 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         BOOL ok = [self _updateColorWheel:_activeColorWheelId atPoint:pt];
         (void)mf_dom_dispatch_mouse_move(_dom, (float)pt.x, (float)pt.y);
         return ok;
+    }
+    if (_activeEditorId != MF_DOM_INVALID) {
+        [self _setEditorCursorAtPoint:pt nodeId:_activeEditorId extendSelection:YES];
+        [_gfx wake];
+        return YES;
     }
     if (_activeCanvasId != MF_DOM_INVALID) {
         MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, _activeCanvasId, MF_DOM_TOOL_KIND_CANVAS);
@@ -3583,6 +4461,10 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         _activeColorWheelId = MF_DOM_INVALID;
         handledNative = YES;
     }
+    if (_activeEditorId != MF_DOM_INVALID) {
+        _activeEditorId = MF_DOM_INVALID;
+        handledNative = YES;
+    }
     if (_activeCanvasId != MF_DOM_INVALID) {
         MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, _activeCanvasId, MF_DOM_TOOL_KIND_CANVAS);
         if (cv && !_activeCanvasPanning) {
@@ -3594,14 +4476,23 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         [_gfx wake];
     }
     if (_activeGraphId != MF_DOM_INVALID) {
-        if (_activeGraphWirePort >= 0) {
+        if (_activeGraphWirePort >= 0 && (uint32_t)_activeGraphWirePort < MF_GRAPH_MAX_PORTS) {
             MfNodeGraph *g = (MfNodeGraph *)mf_dom_get_node_data(_dom, _activeGraphId, MF_DOM_TOOL_KIND_GRAPH);
-            if (g) {
+            if (g && g->ports[_activeGraphWirePort].alive) {
                 MfCssLayoutResult lr = mf_dom_get_layout(_dom, _activeGraphId);
                 simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
                 int32_t targetPort = mf_dom_graph_hit_port(g, (float)pt.x - box.x, (float)pt.y - box.y, 14.0f);
-                if (targetPort >= 0 && targetPort != _activeGraphWirePort) {
-                    mf_dom_graph_add_edge(g, (uint32_t)_activeGraphWirePort, (uint32_t)targetPort);
+                if (targetPort >= 0 && targetPort != _activeGraphWirePort &&
+                    (uint32_t)targetPort < MF_GRAPH_MAX_PORTS && g->ports[targetPort].alive) {
+                    uint32_t srcPort = (uint32_t)_activeGraphWirePort;
+                    uint32_t dstPort = (uint32_t)targetPort;
+                    if (g->ports[srcPort].dir == MF_PORT_INPUT && g->ports[dstPort].dir == MF_PORT_OUTPUT) {
+                        uint32_t tmp = srcPort; srcPort = dstPort; dstPort = tmp;
+                    }
+                    int32_t edgeId = mf_dom_graph_add_edge(g, srcPort, dstPort);
+                    if (edgeId >= 0) {
+                        mf_dom_emit(_dom, _activeGraphId, MF_EVT_CHANGE, (float)pt.x, (float)pt.y, (float)edgeId, true);
+                    }
                 }
             }
         }
@@ -3612,9 +4503,140 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         [_gfx wake];
     }
 
+    if (mf_dom_pt_in_rect(pt, _lastRenderRect)) {
+        [self _applyCssCursor:[self _resolveCursorAt:pt]];
+    } else {
+        [self _applyCssCursor:MF_CSS_CURSOR_DEFAULT];
+    }
+
     if (!wasCap && !handledNative && !mf_dom_pt_in_rect(pt, _lastRenderRect)) return NO;
     BOOL domHandled = mf_dom_dispatch_mouse_up(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
     return (handledNative || domHandled);
+}
+
+- (BOOL)_applyPhysicsScrollToNode:(uint32_t)targetId
+                               dx:(float)dx
+                               dy:(float)dy
+                       isTrackpad:(BOOL)isTrackpad
+                    isTouchActive:(BOOL)isTouchActive
+                     isOsMomentum:(BOOL)isOsMomentum
+                        allowBounce:(BOOL)allowBounce
+                               at:(NSPoint)pt {
+    float maxX = 0.0f, maxY = 0.0f, vpW = 0.0f, vpH = 0.0f;
+    BOOL canX = NO, canY = NO;
+    if (![self _scrollBoundsForNode:targetId outMaxX:&maxX outMaxY:&maxY
+                            outCanX:&canX outCanY:&canY outVpW:&vpW outVpH:&vpH]) {
+        return NO;
+    }
+
+    MfDomScrollSlot *sl = [self _scrollSlotForNode:targetId];
+    float domX = 0.0f, domY = 0.0f;
+    mf_dom_get_scroll(_dom, targetId, &domX, &domY);
+    if (!sl->inTouch) {
+        if (canX && fabsf(domX - sl->lastSyncedX) > 0.5f && fabsf(sl->physX.vel) < 1.0f &&
+            sl->physX.pos >= 0.0f && sl->physX.pos <= sl->physX.max_pos) {
+            sl->physX.pos = domX;
+            sl->physX.vel = 0.0f;
+            sl->lastSyncedX = domX;
+        }
+        if (canY && fabsf(domY - sl->lastSyncedY) > 0.5f && fabsf(sl->physY.vel) < 1.0f &&
+            sl->physY.pos >= 0.0f && sl->physY.pos <= sl->physY.max_pos) {
+            sl->physY.pos = domY;
+            sl->physY.vel = 0.0f;
+            sl->lastSyncedY = domY;
+        }
+    }
+
+    sl->physX.min_pos = 0.0f;
+    sl->physX.max_pos = maxX;
+    sl->physY.min_pos = 0.0f;
+    sl->physY.max_pos = maxY;
+
+    float dpx = (canX && maxX > 0.01f) ? -dx : 0.0f;
+    float dpy = (canY && maxY > 0.01f) ? -dy : 0.0f;
+    if (fabsf(dpx) < 1e-5f && fabsf(dpy) < 1e-5f) return NO;
+
+    /* Check if scrolling inward or able to move before consuming (preserves scroll chaining) */
+    BOOL canMoveX = (dpx < 0.0f && sl->physX.pos > 0.01f) || (dpx > 0.0f && sl->physX.pos < maxX - 0.01f);
+    BOOL canMoveY = (dpy < 0.0f && sl->physY.pos > 0.01f) || (dpy > 0.0f && sl->physY.pos < maxY - 0.01f);
+    if (!canMoveX && !canMoveY && !allowBounce) {
+        return NO;
+    }
+
+    float prevPosX = sl->physX.pos;
+    float prevPosY = sl->physY.pos;
+
+    if (isTrackpad) {
+        /* Trackpad: 1:1 native tracking + macOS rubber-band elasticity, zero scroll-fighting */
+        sl->physX.vel = 0.0f;
+        sl->physY.vel = 0.0f;
+        sl->inTouch = isTouchActive;
+
+        if (fabsf(dpx) > 1e-5f) {
+            BOOL overX = (sl->physX.pos <= 0.0f && dpx < 0.0f) || (sl->physX.pos >= maxX && dpx > 0.0f);
+            float maxOverX = fminf(isOsMomentum ? 48.0f : 96.0f, fmaxf(24.0f, vpW * 0.30f));
+            float stepX = overX ? (dpx * (isOsMomentum ? 0.18f : 0.35f)) : dpx;
+            sl->physX.pos = mf_dom_clampf(sl->physX.pos + stepX, -maxOverX, maxX + maxOverX);
+        }
+        if (fabsf(dpy) > 1e-5f) {
+            BOOL overY = (sl->physY.pos <= 0.0f && dpy < 0.0f) || (sl->physY.pos >= maxY && dpy > 0.0f);
+            float maxOverY = fminf(isOsMomentum ? 48.0f : 96.0f, fmaxf(24.0f, vpH * 0.30f));
+            float stepY = overY ? (dpy * (isOsMomentum ? 0.18f : 0.35f)) : dpy;
+            sl->physY.pos = mf_dom_clampf(sl->physY.pos + stepY, -maxOverY, maxY + maxOverY);
+        }
+    } else {
+        /* Discrete mouse wheel: immediate tactile delta + smooth exponential momentum impulse */
+        sl->inTouch = NO;
+        if (fabsf(dpx) > 1e-5f) {
+            if ((sl->physX.vel > 0.0f && dpx < 0.0f) || (sl->physX.vel < 0.0f && dpx > 0.0f)) {
+                sl->physX.vel = 0.0f;
+            }
+            float nextVx = mf_dom_clampf(sl->physX.vel + dpx * 5.2f, -2400.0f, 2400.0f);
+            mf_scroll_impulse(&sl->physX, dpx, nextVx);
+            float maxOverX = fminf(48.0f, fmaxf(16.0f, vpW * 0.18f));
+            sl->physX.pos = mf_dom_clampf(sl->physX.pos, -maxOverX, maxX + maxOverX);
+        }
+        if (fabsf(dpy) > 1e-5f) {
+            if ((sl->physY.vel > 0.0f && dpy < 0.0f) || (sl->physY.vel < 0.0f && dpy > 0.0f)) {
+                sl->physY.vel = 0.0f;
+            }
+            float nextVy = mf_dom_clampf(sl->physY.vel + dpy * 5.2f, -2400.0f, 2400.0f);
+            mf_scroll_impulse(&sl->physY, dpy, nextVy);
+            float maxOverY = fminf(48.0f, fmaxf(16.0f, vpH * 0.18f));
+            sl->physY.pos = mf_dom_clampf(sl->physY.pos, -maxOverY, maxY + maxOverY);
+        }
+    }
+
+    BOOL moved = (fabsf(sl->physX.pos - prevPosX) > 0.01f || fabsf(sl->physY.pos - prevPosY) > 0.01f ||
+                  fabsf(sl->physX.vel) >= 1.0f || fabsf(sl->physY.vel) >= 1.0f);
+    if (!moved) return NO;
+
+    float clampedX = canX ? mf_dom_clampf(sl->physX.pos, 0.0f, maxX) : domX;
+    float clampedY = canY ? mf_dom_clampf(sl->physY.pos, 0.0f, maxY) : domY;
+    mf_dom_set_scroll(_dom, targetId, clampedX, clampedY);
+    sl->lastSyncedX = clampedX;
+    sl->lastSyncedY = clampedY;
+
+    MfDomTag tag = mf_dom_get_tag(_dom, targetId);
+    if (tag != MF_TAG_MF_VIRTUAL_LIST && tag != MF_TAG_MF_CODE_EDITOR) {
+        mf_dom_emit(_dom, targetId, MF_EVT_SCROLL, (float)pt.x, (float)pt.y, clampedY, false);
+    }
+    [_gfx wake];
+    return YES;
+}
+
+- (void)_releaseAllScrollTouches {
+    BOOL needWake = NO;
+    for (int i = 0; i < MF_DOM_MAX_SCROLL_CACHE; i++) {
+        MfDomScrollSlot *sl = &_scrollSlots[i];
+        if (!sl->used) continue;
+        sl->inTouch = NO;
+        if (sl->physX.pos < sl->physX.min_pos || sl->physX.pos > sl->physX.max_pos ||
+            sl->physY.pos < sl->physY.min_pos || sl->physY.pos > sl->physY.max_pos) {
+            needWake = YES;
+        }
+    }
+    if (needWake) [_gfx wake];
 }
 
 - (BOOL)handleScrollDeltaX:(CGFloat)deltaX
@@ -3628,30 +4650,43 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     float dy = isfinite((float)deltaY) ? (float)deltaY : 0.0f;
     BOOL inRect = mf_dom_pt_in_rect(pt, _lastRenderRect);
 
+    BOOL isTrackpad = (precise || phase != NSEventPhaseNone || momentumPhase != NSEventPhaseNone);
+    BOOL isTouchActive = (phase == NSEventPhaseBegan || phase == NSEventPhaseChanged || phase == NSEventPhaseStationary);
+    BOOL isOsMomentum  = (momentumPhase == NSEventPhaseBegan || momentumPhase == NSEventPhaseChanged);
+
     NSPoint targetPt = pt;
     if (phase == NSEventPhaseMayBegin || phase == NSEventPhaseBegan) {
         _scrollGestureActive = inRect;
         _scrollGestureOrigin = pt;
+        _scrollGestureNodeId = MF_DOM_INVALID;
         if (!inRect) return NO;
     } else if (phase == NSEventPhaseChanged || phase == NSEventPhaseStationary) {
         if (!_scrollGestureActive && !inRect) return NO;
         if (!_scrollGestureActive && inRect) {
             _scrollGestureActive = YES;
             _scrollGestureOrigin = pt;
+            _scrollGestureNodeId = MF_DOM_INVALID;
         }
         if (!inRect) targetPt = _scrollGestureOrigin;
     } else if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+        [self _releaseAllScrollTouches];
         if (!_scrollGestureActive && !inRect) return NO;
         if (!inRect) targetPt = _scrollGestureOrigin;
-        if (phase == NSEventPhaseCancelled) _scrollGestureActive = NO;
+        if (phase == NSEventPhaseCancelled) {
+            _scrollGestureActive = NO;
+            _scrollGestureNodeId = MF_DOM_INVALID;
+        }
     } else if (momentumPhase == NSEventPhaseBegan || momentumPhase == NSEventPhaseChanged) {
         if (!_scrollGestureActive) return NO;
         if (!inRect) targetPt = _scrollGestureOrigin;
     } else if (momentumPhase == NSEventPhaseEnded || momentumPhase == NSEventPhaseCancelled) {
+        [self _releaseAllScrollTouches];
         _scrollGestureActive = NO;
+        _scrollGestureNodeId = MF_DOM_INVALID;
         return NO;
     } else {
         _scrollGestureActive = NO;
+        _scrollGestureNodeId = MF_DOM_INVALID;
         if (!inRect) return NO;
         if (!precise) {
             dx *= 18.0f;
@@ -3661,47 +4696,23 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 
     if (fabsf(dx) < 1e-5f && fabsf(dy) < 1e-5f) return NO;
 
-    /* Native scroll/zoom handling for <mf-canvas>, <mf-virtual-list>, <mf-code-editor> */
-    uint32_t hit = mf_dom_hit_test(_dom, (float)targetPt.x, (float)targetPt.y);
-    if (hit != MF_DOM_INVALID) {
-        MfDomTag tag = mf_dom_get_tag(_dom, hit);
-        MfCssLayoutResult lr = mf_dom_get_layout(_dom, hit);
-        simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
-
-        if (tag == MF_TAG_MF_CANVAS) {
-            MfCanvas *cv = [self _ensureCanvasForNode:hit];
-            if (cv) {
-                float clampedDy = mf_dom_clampf(dy, -60.0f, 60.0f);
-                float zoomFactor = expf(clampedDy * (precise ? 0.008f : 0.006f));
-                mf_dom_canvas_zoom_at(cv, (float)targetPt.x, (float)targetPt.y,
-                                      box.x, box.y, box.z, box.w, zoomFactor);
-                [_gfx wake];
-                return YES;
-            }
-        } else if (tag == MF_TAG_MF_VIRTUAL_LIST) {
-            float rowH = mf_dom_clampf(mf_dom_attr_f32(_dom, hit, "row-height", 32.0f), 14.0f, 240.0f);
-            uint32_t totalCount = mf_dom_attr_u32(_dom, hit, "item-count", 100u);
-            double maxScrollD = (double)totalCount * (double)rowH - (double)box.w;
-            float maxScroll = maxScrollD > 0.0 ? (float)maxScrollD : 0.0f;
-            MfDomScrollSlot *sc = [self _scrollSlotForNode:hit];
-            float nextY = mf_dom_clampf(sc->scrollY - dy, 0.0f, maxScroll);
-            if (fabsf(nextY - sc->scrollY) > 0.01f) {
-                sc->scrollY = nextY;
-                mf_dom_set_scroll(_dom, hit, 0.0f, nextY);
-                [_gfx wake];
-                return YES;
-            }
-            return NO;
-        } else if (tag == MF_TAG_MF_CODE_EDITOR) {
-            MfTextBuffer *buf = [self _ensureEditorForNode:hit];
-            if (buf) {
-                uint32_t lines = mf_dom_editor_line_count(buf);
-                float maxScroll = fmaxf(0.0f, (float)lines * 18.0f + 16.0f - lr.border_box.h);
-                MfDomScrollSlot *sc = [self _scrollSlotForNode:hit];
-                float nextY = mf_dom_clampf(sc->scrollY - dy, 0.0f, maxScroll);
-                if (fabsf(nextY - sc->scrollY) > 0.01f) {
-                    sc->scrollY = nextY;
-                    mf_dom_set_scroll(_dom, hit, 0.0f, nextY);
+    /* Scroll open <mf-palette> list if pointer is over it */
+    uint32_t openPal = [self _topmostOpenOverlayMatchingPaletteOnly:YES];
+    if (openPal != MF_DOM_INVALID) {
+        MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, openPal, MF_DOM_HOST_KIND_PALETTE);
+        if (att) {
+            MfCssLayoutResult lr = mf_dom_get_layout(_dom, openPal);
+            simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.border_box);
+            if (mf_dom_pt_in_rect(targetPt, box)) {
+                int matchIdx[MF_DOM_PALETTE_MAX_MATCHES];
+                int matchCount = [self _filterPalette:att outIndices:matchIdx maxOut:MF_DOM_PALETTE_MAX_MATCHES];
+                float headerH = fminf(40.0f, box.w * 0.45f);
+                float footerH = (box.w >= 116.0f) ? 22.0f : 0.0f;
+                float listH = fmaxf(0.0f, box.w - headerH - footerH - 4.0f);
+                float maxSc = fmaxf(0.0f, (float)matchCount * 32.0f - listH);
+                float nextY = mf_dom_clampf(att->scrollY - dy, 0.0f, maxSc);
+                if (fabsf(nextY - att->scrollY) > 0.01f) {
+                    att->scrollY = nextY;
                     [_gfx wake];
                     return YES;
                 }
@@ -3710,7 +4721,57 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         }
     }
 
-    return mf_dom_dispatch_scroll(_dom, (float)targetPt.x, (float)targetPt.y, dx, dy) ? YES : NO;
+    /* Native zoom for <mf-canvas> */
+    uint32_t hit = mf_dom_hit_test(_dom, (float)targetPt.x, (float)targetPt.y);
+    if (hit != MF_DOM_INVALID && mf_dom_get_tag(_dom, hit) == MF_TAG_MF_CANVAS) {
+        MfCanvas *cv = [self _ensureCanvasForNode:hit];
+        if (cv) {
+            MfCssLayoutResult lr = mf_dom_get_layout(_dom, hit);
+            simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
+            float clampedDy = mf_dom_clampf(dy, -60.0f, 60.0f);
+            float zoomFactor = expf(clampedDy * (precise ? 0.008f : 0.006f));
+            mf_dom_canvas_zoom_at(cv, (float)targetPt.x, (float)targetPt.y,
+                                  box.x, box.y, box.z, box.w, zoomFactor);
+            [_gfx wake];
+            return YES;
+        }
+    }
+
+    /* If latched to a scrollable node during an active trackpad gesture, keep routing to it */
+    if (_scrollGestureActive && _scrollGestureNodeId != MF_DOM_INVALID) {
+        if ([self _applyPhysicsScrollToNode:_scrollGestureNodeId dx:dx dy:dy
+                                 isTrackpad:isTrackpad isTouchActive:isTouchActive
+                               isOsMomentum:isOsMomentum allowBounce:YES at:targetPt]) {
+            return YES;
+        }
+    }
+
+    /* Walk hit -> root to find scrollable container (supports scroll chaining + outermost rubber-band) */
+    uint32_t candidates[64];
+    uint32_t candCount = 0u;
+    uint32_t cur = (hit != MF_DOM_INVALID) ? hit : mf_dom_root(_dom);
+    uint32_t guard = 0u;
+    while (cur != MF_DOM_INVALID && guard++ < 64u) {
+        float mx = 0.0f, my = 0.0f;
+        BOOL cx = NO, cy = NO;
+        if ([self _scrollBoundsForNode:cur outMaxX:&mx outMaxY:&my outCanX:&cx outCanY:&cy outVpW:NULL outVpH:NULL]) {
+            if ((cx && mx > 0.01f) || (cy && my > 0.01f)) {
+                candidates[candCount++] = cur;
+            }
+        }
+        cur = mf_dom_parent(_dom, cur);
+    }
+
+    for (uint32_t ci = 0u; ci < candCount; ci++) {
+        BOOL isOutermost = (ci + 1u == candCount);
+        if ([self _applyPhysicsScrollToNode:candidates[ci] dx:dx dy:dy
+                                 isTrackpad:isTrackpad isTouchActive:isTouchActive
+                               isOsMomentum:isOsMomentum allowBounce:isOutermost at:targetPt]) {
+            if (_scrollGestureActive) _scrollGestureNodeId = candidates[ci];
+            return YES;
+        }
+    }
+    return NO;
 }
 
 - (BOOL)handleScrollEvent:(NSEvent *)event at:(NSPoint)pt {
@@ -3730,6 +4791,124 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                                  at:pt];
 }
 
+- (BOOL)handleMagnify:(CGFloat)magnification at:(NSPoint)pt {
+    if (!_dom || !isfinite((double)magnification) || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
+    if (!mf_dom_pt_in_rect(pt, _lastRenderRect)) return NO;
+    float mag = mf_dom_clampf((float)magnification, -0.6f, 0.6f);
+    if (fabsf(mag) < 1e-5f) return NO;
+
+    uint32_t cur = mf_dom_hit_test(_dom, (float)pt.x, (float)pt.y);
+    uint32_t guard = 0u;
+    while (cur != MF_DOM_INVALID && guard++ < 64u) {
+        if (mf_dom_get_tag(_dom, cur) == MF_TAG_MF_CANVAS) {
+            MfCanvas *cv = [self _ensureCanvasForNode:cur];
+            if (!cv) return NO;
+            MfCssLayoutResult lr = mf_dom_get_layout(_dom, cur);
+            simd_float4 box = mf_dom_box_screen_aabb(lr.world_matrix, lr.padding_box);
+            float factor = expf(mag);
+            mf_dom_canvas_zoom_at(cv, (float)pt.x, (float)pt.y,
+                                  box.x, box.y, box.z, box.w, factor);
+            [_gfx wake];
+            return YES;
+        }
+        cur = mf_dom_parent(_dom, cur);
+    }
+    return NO;
+}
+
+- (BOOL)_handlePaletteKeyDown:(NSEvent *)event nodeId:(uint32_t)palId {
+    MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, palId, MF_DOM_HOST_KIND_PALETTE);
+    NSEventModifierFlags mods = event.modifierFlags;
+    BOOL cmd  = (mods & NSEventModifierFlagCommand) != 0;
+    BOOL ctrl = (mods & NSEventModifierFlagControl) != 0;
+    unsigned short kc = event.keyCode;
+
+    if (kc == 53) { /* Escape closes palette */
+        [self _closeOverlayNode:palId atPoint:_lastMousePt];
+        return YES;
+    }
+    if (!att) return NO;
+
+    int matchIdx[MF_DOM_PALETTE_MAX_MATCHES];
+    int matchCount = [self _filterPalette:att outIndices:matchIdx maxOut:MF_DOM_PALETTE_MAX_MATCHES];
+    if (matchCount <= 0) att->selectedIndex = 0;
+    else {
+        if (att->selectedIndex < 0) att->selectedIndex = 0;
+        if (att->selectedIndex >= matchCount) att->selectedIndex = matchCount - 1;
+    }
+
+    if (kc == 126) { /* Up Arrow */
+        if (matchCount > 0) {
+            att->selectedIndex = (att->selectedIndex - 1 + matchCount) % matchCount;
+            MfCssLayoutResult lr = mf_dom_get_layout(_dom, palId);
+            float headerH = fminf(40.0f, lr.border_box.h * 0.45f);
+            float footerH = (lr.border_box.h >= 116.0f) ? 22.0f : 0.0f;
+            float listH = fmaxf(32.0f, lr.border_box.h - headerH - footerH - 4.0f);
+            float rowY = (float)att->selectedIndex * 32.0f;
+            if (rowY < att->scrollY) att->scrollY = rowY;
+            else if (rowY + 32.0f > att->scrollY + listH) att->scrollY = rowY + 32.0f - listH;
+        }
+        [_gfx wake];
+        return YES;
+    } else if (kc == 125) { /* Down Arrow */
+        if (matchCount > 0) {
+            att->selectedIndex = (att->selectedIndex + 1) % matchCount;
+            MfCssLayoutResult lr = mf_dom_get_layout(_dom, palId);
+            float headerH = fminf(40.0f, lr.border_box.h * 0.45f);
+            float footerH = (lr.border_box.h >= 116.0f) ? 22.0f : 0.0f;
+            float listH = fmaxf(32.0f, lr.border_box.h - headerH - footerH - 4.0f);
+            float rowY = (float)att->selectedIndex * 32.0f;
+            if (rowY + 32.0f > att->scrollY + listH) att->scrollY = rowY + 32.0f - listH;
+            else if (rowY < att->scrollY) att->scrollY = rowY;
+        }
+        [_gfx wake];
+        return YES;
+    } else if (kc == 36 || kc == 76) { /* Enter / Return */
+        if (matchCount > 0) {
+            int origIdx = matchIdx[att->selectedIndex];
+            [self _executePalette:palId attachment:att matchIndex:origIdx atPoint:_lastMousePt];
+        } else {
+            [self _closeOverlayNode:palId atPoint:_lastMousePt];
+        }
+        return YES;
+    } else if (kc == 51) { /* Backspace */
+        if (cmd) {
+            att->query[0] = '\0';
+            att->queryLen = 0u;
+        } else if (att->queryLen > 0u) {
+            size_t prev = mf_dom_utf8_prev_cluster(att->query, att->queryLen, att->queryLen);
+            att->queryLen = (uint32_t)prev;
+            att->query[att->queryLen] = '\0';
+        }
+        att->selectedIndex = 0;
+        att->scrollY = 0.0f;
+        [_gfx wake];
+        return YES;
+    }
+
+    if (cmd || ctrl) return NO;
+
+    NSString *nsChars = event.characters;
+    if (nsChars.length > 0) {
+        unichar ch0 = [nsChars characterAtIndex:0];
+        BOOL isFnKey = (ch0 >= 0xF700 && ch0 <= 0xF8FF) || ch0 == 0x7F || ch0 < 0x20;
+        if (!isFnKey) {
+            const char *u8 = nsChars.UTF8String;
+            size_t ulen = u8 ? strlen(u8) : 0u;
+            if (ulen > 0u && att->queryLen + ulen < MF_DOM_PALETTE_QUERY_CAP) {
+                memcpy(att->query + att->queryLen, u8, ulen);
+                att->queryLen += (uint32_t)ulen;
+                att->query[att->queryLen] = '\0';
+                att->selectedIndex = 0;
+                att->scrollY = 0.0f;
+                [_gfx wake];
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 - (BOOL)_handleCodeEditorKeyDown:(NSEvent *)event nodeId:(uint32_t)fid {
     MfTextBuffer *buf = [self _ensureEditorForNode:fid];
     if (!buf) return NO;
@@ -3738,12 +4917,35 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     BOOL cmd   = (mods & NSEventModifierFlagCommand) != 0;
     BOOL ctrl  = (mods & NSEventModifierFlagControl) != 0;
     BOOL alt   = (mods & NSEventModifierFlagOption) != 0;
+    unsigned short kc = event.keyCode;
 
     if (cmd) {
+        if (kc == 123) { /* Cmd+Left => Line start */
+            mf_dom_editor_navigate(buf, MF_NAV_LINE_START, shift ? true : false);
+            [self _ensureEditorCaretVisible:fid buffer:buf];
+            [_gfx wake];
+            return YES;
+        } else if (kc == 124) { /* Cmd+Right => Line end */
+            mf_dom_editor_navigate(buf, MF_NAV_LINE_END, shift ? true : false);
+            [self _ensureEditorCaretVisible:fid buffer:buf];
+            [_gfx wake];
+            return YES;
+        } else if (kc == 126 || kc == 115) { /* Cmd+Up / Cmd+Home => Doc start */
+            mf_dom_editor_navigate(buf, MF_NAV_DOC_START, shift ? true : false);
+            [self _ensureEditorCaretVisible:fid buffer:buf];
+            [_gfx wake];
+            return YES;
+        } else if (kc == 125 || kc == 119) { /* Cmd+Down / Cmd+End => Doc end */
+            mf_dom_editor_navigate(buf, MF_NAV_DOC_END, shift ? true : false);
+            [self _ensureEditorCaretVisible:fid buffer:buf];
+            [_gfx wake];
+            return YES;
+        }
         NSString *ci = [event.charactersIgnoringModifiers lowercaseString];
         if ([ci isEqualToString:@"z"]) {
             if (shift) mf_dom_editor_redo(buf);
             else       mf_dom_editor_undo(buf);
+            [self _ensureEditorCaretVisible:fid buffer:buf];
             [_gfx wake];
             return YES;
         } else if ([ci isEqualToString:@"a"]) {
@@ -3757,11 +4959,24 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                 : mf_dom_editor_get_text(buf, clip, sizeof(clip));
             if (n > 0) mf_dom_platform_clipboard_set(clip);
             return YES;
+        } else if ([ci isEqualToString:@"x"]) {
+            char clip[4096];
+            if (mf_textbuf_has_selection(buf)) {
+                size_t n = mf_textbuf_copy_selection(buf, clip, sizeof(clip));
+                if (n > 0) mf_dom_platform_clipboard_set(clip);
+                mf_textbuf_delete_selection(buf);
+                [self _ensureEditorCaretVisible:fid buffer:buf];
+                [_gfx wake];
+            }
+            return YES;
         } else if ([ci isEqualToString:@"v"]) {
             char clip[2048];
             size_t n = mf_dom_platform_clipboard_get(clip, sizeof(clip));
             if (n > 0) {
+                mf_textbuf_break_undo_group(buf);
                 mf_dom_editor_insert(buf, clip, n);
+                mf_textbuf_break_undo_group(buf);
+                [self _ensureEditorCaretVisible:fid buffer:buf];
                 [_gfx wake];
             }
             return YES;
@@ -3770,45 +4985,78 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     }
     if (ctrl) return NO;
 
-    unsigned short kc = event.keyCode;
     if (kc == 51) { /* Backspace */
         mf_textbuf_backspace(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 117) { /* Forward delete */
         mf_textbuf_delete_forward(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 36 || kc == 76) { /* Enter */
+        mf_textbuf_break_undo_group(buf);
         mf_dom_editor_insert(buf, "\n", 1u);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 48) { /* Tab */
+        mf_textbuf_break_undo_group(buf);
         mf_dom_editor_insert(buf, "    ", 4u);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 123) { /* Left */
         mf_dom_editor_navigate(buf, alt ? MF_NAV_WORD_LEFT : MF_NAV_LEFT, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 124) { /* Right */
         mf_dom_editor_navigate(buf, alt ? MF_NAV_WORD_RIGHT : MF_NAV_RIGHT, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 125) { /* Down */
         mf_dom_editor_navigate(buf, MF_NAV_DOWN, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 126) { /* Up */
         mf_dom_editor_navigate(buf, MF_NAV_UP, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
+        [_gfx wake];
+        return YES;
+    } else if (kc == 115) { /* Home */
+        mf_dom_editor_navigate(buf, MF_NAV_LINE_START, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
+        [_gfx wake];
+        return YES;
+    } else if (kc == 119) { /* End */
+        mf_dom_editor_navigate(buf, MF_NAV_LINE_END, shift ? true : false);
+        mf_textbuf_break_undo_group(buf);
+        [self _ensureEditorCaretVisible:fid buffer:buf];
         [_gfx wake];
         return YES;
     } else if (kc == 53) { /* Escape */
         if (mf_textbuf_has_selection(buf)) {
             mf_dom_editor_set_cursor(buf, mf_textbuf_cursor_byte(buf), false);
-        } else {
-            mf_dom_focus(_dom, MF_DOM_INVALID);
+            [_gfx wake];
+            return YES;
         }
+        uint32_t openOv = [self _topmostOpenOverlayMatchingPaletteOnly:NO];
+        if (openOv != MF_DOM_INVALID) {
+            [self _closeOverlayNode:openOv atPoint:_lastMousePt];
+            return YES;
+        }
+        mf_dom_focus(_dom, MF_DOM_INVALID);
         [_gfx wake];
         return YES;
     }
@@ -3821,6 +5069,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
             const char *u8 = nsChars.UTF8String;
             if (u8 && *u8) {
                 mf_dom_editor_insert(buf, u8, strlen(u8));
+                [self _ensureEditorCaretVisible:fid buffer:buf];
                 [_gfx wake];
                 return YES;
             }
@@ -3836,6 +5085,13 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     BOOL cmd   = (mods & NSEventModifierFlagCommand) != 0;
     BOOL ctrl  = (mods & NSEventModifierFlagControl) != 0;
 
+    /* 1. Open Spotlight <mf-palette> captures typing, arrows, Enter & Escape */
+    uint32_t openPal = [self _topmostOpenOverlayMatchingPaletteOnly:YES];
+    if (openPal != MF_DOM_INVALID) {
+        if ([self _handlePaletteKeyDown:event nodeId:openPal]) return YES;
+    }
+
+    /* 2. Focused native controls (<mf-code-editor>, <mf-canvas>) */
     uint32_t fid = mf_dom_focused_node(_dom);
     if (fid != MF_DOM_INVALID) {
         MfDomTag ft = mf_dom_get_tag(_dom, fid);
@@ -3851,6 +5107,15 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                 [_gfx wake];
                 return YES;
             }
+        }
+    }
+
+    /* 3. Escape closes topmost open <mf-modal> or <mf-drawer> */
+    if (!cmd && !ctrl && event.keyCode == 53) {
+        uint32_t openOv = [self _topmostOpenOverlayMatchingPaletteOnly:NO];
+        if (openOv != MF_DOM_INVALID) {
+            [self _closeOverlayNode:openOv atPoint:_lastMousePt];
+            return YES;
         }
     }
 
@@ -3944,6 +5209,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 
 - (BOOL)hasFocusedTextInput {
     if (!_dom) return NO;
+    if ([self _topmostOpenOverlayMatchingPaletteOnly:YES] != MF_DOM_INVALID) return YES;
     uint32_t fid = mf_dom_focused_node(_dom);
     if (fid == MF_DOM_INVALID) return NO;
     MfDomTag t = mf_dom_get_tag(_dom, fid);
@@ -3977,6 +5243,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
 }
 - (void)metalContext:(MFMetalContext *)ctx scrollWithEvent:(NSEvent *)event at:(NSPoint)pt {
     (void)ctx; if ([self handleScrollEvent:event at:pt]) [_gfx wake];
+}
+- (void)metalContext:(MFMetalContext *)ctx magnify:(CGFloat)magnification at:(NSPoint)pt {
+    (void)ctx; if ([self handleMagnify:magnification at:pt]) [_gfx wake];
 }
 - (void)metalContext:(MFMetalContext *)ctx keyDownWithEvent:(NSEvent *)event {
     (void)ctx; if ([self handleKeyDownEvent:event]) [_gfx wake];

@@ -4,6 +4,7 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import "mf_metal.h"
+#import "mf_ui.h"
 #import "mf_css_metal.h"
 #include "mf_dom.h"
 #include "mf_dom_tools.h"
@@ -56,6 +57,7 @@ typedef void (^MFDomVirtualListRowBlock)(MFMetalContext *ctx,
 @property (nonatomic, assign) BOOL darkMode;
 @property (nonatomic, readonly) simd_float4 lastRenderRect;
 @property (nonatomic, readonly) float lastLayoutUs;
+@property (nonatomic, readonly) MfCssCursor activeCursor;
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx;
 
@@ -120,6 +122,12 @@ typedef void (^MFDomVirtualListRowBlock)(MFMetalContext *ctx,
 /* Custom Row Renderer Block for `<mf-virtual-list>` (retained on DOM node; released automatically). */
 - (BOOL)setVirtualListRenderer:(MFDomVirtualListRowBlock)renderer forNodeId:(uint32_t)nodeId;
 
+/* Spotlight Fuzzy-Search Command Palette Attachment for `<mf-palette>` (ARC-safe; freed automatically). */
+- (BOOL)setPaletteItems:(const MfCommandItem *)items
+                  count:(uint32_t)count
+              onExecute:(void (^)(int index))block
+              forNodeId:(uint32_t)nodeId;
+
 /* Programmatic Particle Burst / Confetti & Ripple Ring Spawners for `<mf-particles>`. */
 - (BOOL)spawnParticlesAt:(simd_float2)pos forNodeId:(uint32_t)nodeId confetti:(BOOL)confetti;
 - (BOOL)spawnRippleAt:(simd_float2)pos forNodeId:(uint32_t)nodeId;
@@ -144,6 +152,7 @@ typedef void (^MFDomVirtualListRowBlock)(MFMetalContext *ctx,
                      phase:(NSEventPhase)phase
              momentumPhase:(NSEventPhase)momentumPhase
                         at:(NSPoint)pt;
+- (BOOL)handleMagnify:(CGFloat)magnification at:(NSPoint)pt;
 - (BOOL)handleKeyDownEvent:(NSEvent *)event;
 - (BOOL)hasFocusedTextInput;
 
