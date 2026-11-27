@@ -1,15 +1,21 @@
-# MetalForge v5.0.0 Production Architecture
+# MetalForge v6.0.0 Production Architecture
 
-MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per-frame-heap Zig 0.17 core**, a **hand-tuned Darwin Mach-O ARM64 NEON assembly layer**, and a **thin, hardware-accelerated macOS Metal / CoreText / CoreAudio / Accessibility presentation layer** engineered for deterministic crash-free execution, 128-byte Apple Silicon cache-line efficiency, and verified binary ABI stability.
+MetalForge splits cleanly into a **platform-agnostic, strictly bounded, zero-per-frame-heap Zig 0.17 core**, a **hand-tuned Darwin Mach-O ARM64 NEON assembly layer**, and a **thin, hardware-accelerated macOS Metal / CoreText / CoreAudio / Accessibility presentation layer** supporting both **declarative Zero-GC HTML + CSS Grid Web UIs** and **immediate-mode native Any-Style UIs** with 128-byte Apple Silicon cache-line efficiency and a verified binary ABI (`60000`).
 
 ```mermaid
 flowchart TD
-    App["macOS App / MetalForge Studio (ObjC / C / Zig · pkg-config)"] --> UI["mf_ui.m (Any-Style OKLCH UI Kit, drawingCanvas:, SVG, Charts/FFT/NodeGraph, CodeEditor, Fast-Tap & Auto-Unwind)"]
-    App --> ZigCore["Zig 0.17 Core (src/root.zig · ABI 50000)"]
-    UI --> Metal["mf_metal.m (MTKView acceptsFirstMouse, 64-Sample Pointer Ring, 7 Pipelines, Mode 15 OKLCH Wheel, 2D Vector Mesh, Dual-Kawase Blur)"]
+    App["macOS App / MetalForge Studio (ObjC / C / Zig · pkg-config)"] --> UI["mf_ui.m (Any-Style OKLCH UI Kit, drawingCanvas:, SVG, Charts/FFT/NodeGraph, CodeEditor, Fast-Tap & Phase Scroll)"]
+    App --> DomHost["mf_dom_metal.m (MFDomHost: Standalone or Embedded Sub-Rect HTML+CSS Web UI Host)"]
+    DomHost --> CssMetal["mf_css_metal.m (MFCssRenderer: Squircles, Gaussian erf() Shadows, Oklab Gradients, 3D Transforms, CoreText Wrap)"]
+    DomHost --> ZigCore["Zig 0.17 Core (src/root.zig · ABI 60000)"]
+    CssMetal --> Metal["mf_metal.m (MTKView, 64-Sample Pointer Ring, 9 Pipelines incl. CSS Box/Image/Blur, Image Cache, Dual-Kawase)"]
+    UI --> Metal
     UI --> Platform["mf_platform.m (VoiceOver, Clipboard, Haptics, Cursors, Dialogs)"]
     UI --> ZigCore
 
+    ZigCore --> DOM["dom.zig (Zero-GC HTML Parser, Flat SoA DOM Arena, Inline-Block Flow, W3C Event Dispatch, Sub-Rect Layout)"]
+    ZigCore --> CSS["css.zig + css_types/grid/text/anim/parser.zig (CSS Cascade, Compound Selectors, Grid L2, Knuth-Plass Wrap, 3D SLERP)"]
+    DOM --> CSS
     ZigCore --> OKLCH["oklch.zig (Bjorn Ottosson OKLCH, Halley Gamut Clip, APCA-W3/WCAG 2.1, 11-Step Ramps, Seed Palettes)"]
     ZigCore --> Geom["geom_physics.zig (Shewchuk orient2d, Convex Hull, Iterative RDP, Flat 2D BVH, One-Euro Filter, XPBD Solver)"]
     ZigCore --> SIMD["simd.zig (ARM64 NEON Color, Cull, Signal, 16B ASCII, SoA Cull & Spring Refs)"]
@@ -278,3 +284,31 @@ flowchart LR
 - **Universal Any-Style Design Tokens (`src/style.zig`)**: 6 distinct presets (`MF_STYLE_LIQUID_GLASS`, `MF_STYLE_NEOBRUTALIST`, `MF_STYLE_CYBERPUNK_HUD`, `MF_STYLE_SWISS_MINIMAL`, `MF_STYLE_TACTILE_HARDWARE`, `MF_STYLE_HIGH_CONTRAST_AAA`), OKLCH seed re-skinning (`mf_style_from_oklch_seed`), perceptual OKLCH theme morphing (`mf_style_lerp`), and 16-level scoped `MfStyleStack`.
 - **2-Pass CSS Flexbox, Gap-Buffer Code Editor & Reactive Signal DAG**: Zero-alloc 2,048-node `MfFlexTree` (**23.11 µs** for 1,021 nodes), 4 MiB Gap Buffer (**40.65 ns/edit**) + 5-language zero-alloc syntax highlighter (**42.58 M tokens/s**), 256-slot topological `MfSignalStore` (**50.1 ns/flush**) with `wake_cb` → `[MFMetalContext wake]` 0% idle auto-wake, and 256-binding hierarchical chord `MfKeymap` (**18.7 ns/dispatch**).
 - **Fixed GPU & UI Queues**: `MFMetalContext` owns fixed capacities (`MF_MAX_SDF = 2048`, `MF_MAX_OV_SDF = 512`, `MF_MAX_LINES = 1024`, `MF_MAX_OV_LINES = 256`, `MF_MAX_QUADS = 1024`, `MF_MAX_OV_QUADS = 512`, `MF_MAX_PART_GPU = 512`, `MF_MAX_VEC_VERTS = 32768`, `MF_MAX_VEC_INDICES = 65536`, `MF_MAX_OV_VEC_VERTS = 8192`, `MF_MAX_OV_VEC_INDICES = 16384`, `MF_MAX_ATLAS_GLYPHS = 16384`, `MF_MAX_OV_ATLAS_GLYPHS = 4096`, `MF_MAX_CLIP_BATCHES = 512`, `MF_MAX_POINTER_SAMPLES = 64`); `MFUICtx` owns a 512-slot FNV-1a widget table (`MF_UI_WIDGET_HASH_SIZE = 1024`), 32 scroll states, 4 toasts, 256 a11y nodes, a 16-level `MfStyleStack`, a 64-sample `MfPointerSample` ring, reusable SVG/chart/canvas scratch buffers, and an embedded 2,048-node `MfFlexTree`.
+
+---
+
+## 11. General CSS Styling, Cascade, Grid Level 2, Knuth-Plass Typography & 3D GPU Pipeline (`src/css*.zig`, `src/mf_css_metal.m`, `src/mf_shaders.metal`)
+
+MetalForge v6.0 adds a complete, browser-grade CSS engine built purely in Zig + Metal with zero garbage collection:
+
+```mermaid
+flowchart LR
+    CSS["CSS Stylesheet + Inline CSS"] --> Parser["css_parser.zig (Compound Selectors, :root var(), @media, @keyframes)"]
+    Parser --> Cascade["css_anim.zig (Specificity Cascade + Spring/Bezier Animator + 3D Mat4 SLERP)"]
+    Cascade --> Grid["css_grid.zig (CSS Grid L2: minmax, repeat, auto-fit, fr water-fill, sticky/abs/fixed, Stacking Contexts)"]
+    Grid --> Text["css_text.zig (Knuth-Plass DP Wrapping + UTF-8 Grapheme Mid-Word Break + Justify/Ellipsis)"]
+    Grid --> GPU["mf_css_metal.m + mf_shaders.metal (Squircles, erf() Shadows, Oklab Gradients, 4x4 Filter, Dual-Kawase Blur, Image Cache)"]
+```
+
+- **CSS Grid Level 2 (`src/css_grid.zig`)**: Iterative `fr` water-filling, `minmax(min, max)`, `repeat(N | auto-fill | auto-fit, ...)`, explicit line placement + `span`, `dense` auto-placement, `aspect-ratio`, `align`/`justify` self/items/content, and Retina physical-pixel snapping (**512 nodes in ~180 µs/frame**).
+- **Positioning, Stacking Contexts & 3D Projective Math (`src/css_types.zig`, `src/css_grid.zig`)**: Full `static`/`relative`/`absolute`/`fixed`/`sticky` layout with CSS containing-block resolution, W3C stacking-context paint ordering, Thomas / Graphics Gems II 4×4 matrix decomposition + quaternion SLERP (**0.11 µs/op**), and exact inverse projective hit-testing.
+- **Knuth-Plass Dynamic Programming Line Breaker (`src/css_text.zig`)**: Optimal multi-line paragraph balancing with automatic word & UTF-8 grapheme-cluster mid-word breaking (`overflow-wrap: break-word`), `text-align: justify`, `text-overflow: ellipsis`, `-webkit-line-clamp`, and CoreText O(1) LRU texture baking with analytical wavy/dashed/dotted/double underlines positioned cleanly below glyph descenders.
+- **Ordered Metal CSS Pipeline (`src/mf_css_metal.m`, `src/mf_metal.m`, `src/mf_shaders.metal`)**: Renders independent 4-corner SDFs + Apple G2 superellipse squircles (`corner-squircle`), Evan Wallace analytical Gaussian `erf()` outer & inset shadows, multi-stop (≤8) linear/radial/conic Oklab & sRGB gradients with IGN micro-dithering, per-side styled borders/outlines, `clip-path`, 4×4 GPU CSS `filter` color matrices, GPU Image Texture Cache (`createImageFromRGBA8/CGImage/NSImage`, `loadImageFromFile:`), and Dual-Kawase `backdrop-filter: blur()`. Overlay CSS commands (`_ovCssCmds`) encode prior to host `_ovSdf`/`_ovGlyphs`/`_ovQuads` so host Drawer/Modal/Palette overlays always composite cleanly on top of embedded DOM glass layers.
+
+---
+
+## 12. Zero-GC Declarative HTML/CSS DOM & Embedded `MFDomHost` (`src/dom.zig`, `src/mf_dom_metal.m`)
+
+- **Flat SoA Zero-GC DOM (`src/dom.zig`)**: Stores up to `MF_DOM_MAX_NODES` (`1,024`) nodes in fixed struct-of-arrays tables with built-in UA stylesheet defaults, compound selector matching (`.nav-tab.active`, `button.cta:hover`, `#hero.dark`), inline-block row flow reflow, and automatic container height expansion whenever wrapped typography or inline badges shift onto new lines.
+- **Pure Zig/C W3C Event Runtime**: Capture/target/bubble dispatch (`MF_EVT_CLICK`, `INPUT`, `CHANGE`, `FOCUS`, `BLUR`, `KEYDOWN`, `SCROLL`, `stop_propagation`), native interactive state machines for `<button>`, `<input>`, `<textarea>`, `<checkbox>`, `<switch>`, `<slider>`, `<progress>`, and `<scroll>`, plus `mf_dom_update_and_layout_in_rect(dom, origin_x, origin_y, w, h, dt)` for accurate sub-rectangle embedding.
+- **Standalone or Embedded `MFDomHost` (`src/mf_dom_metal.m`)**: Bridges `MfDom` to `MFCssRenderer` and `MFMetalContext` with automatic `<img src="...">` resolution, hardware scissor clipping, live Dark/Light `@media (prefers-color-scheme)` syncing, exact `lastLayoutUs` telemetry, and bounded pointer/scroll/keyboard forwarders (demonstrated live across 3 views in MetalForge Studio Tab 9, `examples/companion/studio_webui.h`).

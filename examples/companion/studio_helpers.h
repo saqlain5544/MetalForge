@@ -525,6 +525,7 @@ typedef enum {
     STUDIO_ACT_TAB_6,
     STUDIO_ACT_TAB_7,
     STUDIO_ACT_TAB_8,
+    STUDIO_ACT_TAB_9,
     STUDIO_ACT_CYCLE_STYLE,
     STUDIO_ACT_TOGGLE_OKLCH,
     STUDIO_ACT_JUMP_GRAPHS,
@@ -553,6 +554,8 @@ static inline void studio_keymap_setup(MfKeymap *km) {
                          STUDIO_ACT_JUMP_GRAPHS, "Jump to SVGs & Graphs Tab");
     mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'C', MF_MOD_CMD },
                          STUDIO_ACT_JUMP_CANVAS, "Jump to GPU Drawing Canvas Tab");
+    mf_keymap_bind_chord(km, "global", cmdK, (MfKeyStroke){ 'W', MF_MOD_CMD },
+                         STUDIO_ACT_TAB_9, "Jump to Web UI · HTML+CSS Tab");
     mf_keymap_bind_chord(km, "editor", cmdK, (MfKeyStroke){ 'L', MF_MOD_CMD },
                          STUDIO_ACT_LOAD_10K_ZIG, "Load 10k-Line Zig Stress Buffer");
 
@@ -568,6 +571,7 @@ static inline void studio_keymap_setup(MfKeymap *km) {
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '6', MF_MOD_CMD }, STUDIO_ACT_TAB_6, "Tab 6");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '7', MF_MOD_CMD }, STUDIO_ACT_TAB_7, "Tab 7");
     mf_keymap_bind_single(km, "global", (MfKeyStroke){ '8', MF_MOD_CMD }, STUDIO_ACT_TAB_8, "Tab 8");
+    mf_keymap_bind_single(km, "global", (MfKeyStroke){ '9', MF_MOD_CMD }, STUDIO_ACT_TAB_9, "Tab 9");
 }
 
 /* =========================================================================

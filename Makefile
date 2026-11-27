@@ -13,13 +13,17 @@ FRAMEWORKS  = -framework Cocoa -framework Metal -framework MetalKit -framework Q
 
 BUILD_DIR   = build
 OBJC_OBJS   = $(BUILD_DIR)/mf_shaders_inc.o $(BUILD_DIR)/mf_audio_mac.o \
-              $(BUILD_DIR)/mf_platform.o $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_ui.o
+              $(BUILD_DIR)/mf_platform.o $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_css_metal.o \
+              $(BUILD_DIR)/mf_dom_metal.o $(BUILD_DIR)/mf_ui.o
 ZIG_SRCS    = src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig \
               src/concurrent.zig src/comptime_kit.zig src/a11y.zig src/layout.zig \
               src/audio.zig src/audio_codec.zig src/simd.zig src/telemetry.zig \
               src/flexbox.zig src/reactive.zig src/text_buffer.zig \
               src/svg.zig src/charts.zig src/style.zig src/canvas.zig \
-              src/oklch.zig src/geom_physics.zig src/arm64_asm.S
+              src/oklch.zig src/geom_physics.zig \
+              src/css.zig src/css_types.zig src/css_grid.zig src/css_text.zig src/css_anim.zig \
+              src/css_parser.zig src/dom.zig \
+              src/arm64_asm.S
 ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
 SHOWCASE    = zig-out/bin/MetalForgeShowcase
@@ -30,7 +34,8 @@ TEST_C_BINS = $(BUILD_DIR)/test_math $(BUILD_DIR)/test_anim $(BUILD_DIR)/test_au
               $(BUILD_DIR)/test_simd_telemetry $(BUILD_DIR)/test_flex_reactive \
               $(BUILD_DIR)/test_text_buffer $(BUILD_DIR)/test_svg_charts_style \
               $(BUILD_DIR)/test_canvas $(BUILD_DIR)/test_oklch \
-              $(BUILD_DIR)/test_geom_physics
+              $(BUILD_DIR)/test_geom_physics $(BUILD_DIR)/test_css $(BUILD_DIR)/test_dom \
+              $(BUILD_DIR)/test_ui_input $(BUILD_DIR)/test_css_render $(BUILD_DIR)/test_dom_render
 BENCH_BIN   = $(BUILD_DIR)/bench_core
 
 .PHONY: all lib showcase companion test test-c bench install uninstall clean
@@ -40,7 +45,7 @@ all: lib showcase companion
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(ZIG_LIB): $(ZIG_SRCS) include/mf_version.h include/mf_simd.h include/mf_oklch.h include/mf_geom.h include/mf_telemetry.h include/mf_flexbox.h include/mf_reactive.h include/mf_text_buffer.h include/mf_svg.h include/mf_charts.h include/mf_style.h include/mf_audio.h include/mf_canvas.h build.zig
+$(ZIG_LIB): $(ZIG_SRCS) include/mf_version.h include/mf_simd.h include/mf_oklch.h include/mf_geom.h include/mf_telemetry.h include/mf_flexbox.h include/mf_reactive.h include/mf_text_buffer.h include/mf_svg.h include/mf_charts.h include/mf_style.h include/mf_audio.h include/mf_canvas.h include/mf_css.h include/mf_dom.h build.zig
 	$(ZIG) build -Doptimize=ReleaseFast
 
 $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUILD_DIR)
@@ -53,6 +58,12 @@ $(BUILD_DIR)/mf_platform.o: src/mf_platform.m include/mf_a11y.h include/mf_platf
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
 $(BUILD_DIR)/mf_metal.o: src/mf_metal.m include/mf_metal.h include/mf_anim.h include/mf_math.h include/mf_utf8.h include/mf_memory.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
+
+$(BUILD_DIR)/mf_css_metal.o: src/mf_css_metal.m include/mf_css_metal.h include/mf_css.h include/mf_metal.h include/mf_math.h include/mf_utf8.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
+
+$(BUILD_DIR)/mf_dom_metal.o: src/mf_dom_metal.m include/mf_dom_metal.h include/mf_dom.h include/mf_css_metal.h include/mf_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
 $(BUILD_DIR)/mf_ui.o: src/mf_ui.m include/mf_ui.h include/mf_metal.h include/mf_utf8.h include/mf_audio.h include/mf_canvas.h | $(BUILD_DIR)
@@ -107,6 +118,21 @@ $(BUILD_DIR)/test_oklch: tests/test_oklch.c include/mf_oklch.h include/mf_style.
 
 $(BUILD_DIR)/test_geom_physics: tests/test_geom_physics.c include/mf_geom.h $(ZIG_LIB) | $(BUILD_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_css: tests/test_css.c include/mf_css.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_dom: tests/test_dom.c include/mf_dom.h include/mf_css.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_ui_input: tests/test_ui_input.m include/mf_ui.h include/mf_metal.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
+
+$(BUILD_DIR)/test_css_render: tests/test_css_render.m include/mf_css_metal.h include/mf_css.h include/mf_metal.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
+
+$(BUILD_DIR)/test_dom_render: tests/test_dom_render.m include/mf_dom_metal.h include/mf_dom.h include/mf_css_metal.h include/mf_metal.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
 
 test-c: $(TEST_C_BINS)
 	@for bin in $(TEST_C_BINS); do \

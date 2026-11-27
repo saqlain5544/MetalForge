@@ -162,8 +162,8 @@ int main(void) {
     CHECK(mf_mem_budget_stats(NULL).current_bytes == 0, "global budget balanced");
 
     /* 8. Version & ABI contract verification */
-    CHECK(MF_VERSION_MAJOR == 5 && MF_VERSION_MINOR == 0 && MF_VERSION_PATCH == 0,
-          "MF_VERSION_* macros == 5.0.0");
+    CHECK(MF_VERSION_MAJOR == 6 && MF_VERSION_MINOR == 0 && MF_VERSION_PATCH == 0,
+          "MF_VERSION_* macros == 6.0.0");
     CHECK(strcmp(mf_version_string(), MF_VERSION_STRING) == 0, "mf_version_string matches header");
     CHECK(mf_abi_version() == MF_ABI_VERSION && mf_abi_is_compatible(), "mf_abi_version matches header");
 

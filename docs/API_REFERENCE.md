@@ -1,6 +1,6 @@
-# MetalForge v5.0.0 API Reference
+# MetalForge v6.0.0 API Reference
 
-Include the umbrella header `#include <metalforge.h>` (or `#import <metalforge.h>` in Objective-C to also include `mf_metal.h` and `mf_ui.h`), or import the native Zig module `const mf = @import("metalforge");`. Every public symbol below has 100% parity with `include/*.h` and `src/*.zig`.
+Include the umbrella header `#include <metalforge.h>` (or `#import <metalforge.h>` in Objective-C to also include `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h`), or import the native Zig module `const mf = @import("metalforge");`. Every public symbol below has 100% parity with `include/*.h` and `src/*.zig`.
 
 ---
 
@@ -9,16 +9,16 @@ Include the umbrella header `#include <metalforge.h>` (or `#import <metalforge.h
 Compile-time version macros and runtime-exported binary ABI contract for verifying header-vs-library compatibility (`libmetalforge.a` / `pkg-config`).
 
 ### Constants & Macros
-- `MF_VERSION_MAJOR` (`5`), `MF_VERSION_MINOR` (`0`), `MF_VERSION_PATCH` (`0`)
-- `MF_VERSION_STRING` (`"5.0.0"`), `MF_ABI_VERSION` (`50000u`)
+- `MF_VERSION_MAJOR` (`6`), `MF_VERSION_MINOR` (`0`), `MF_VERSION_PATCH` (`0`)
+- `MF_VERSION_STRING` (`"6.0.0"`), `MF_ABI_VERSION` (`60000u`)
 - Umbrella aliases in `include/metalforge.h`: `METALFORGE_VERSION_MAJOR`, `METALFORGE_VERSION_MINOR`, `METALFORGE_VERSION_PATCH`
 - Zig constants (`src/memory.zig`): `memory.VERSION_MAJOR`, `memory.VERSION_MINOR`, `memory.VERSION_PATCH`, `memory.VERSION_STRING`, `memory.ABI_VERSION`
 
 ### Functions
 | C-ABI Signature | Zig Symbol | Purpose |
 |---|---|---|
-| `const char *mf_version_string(void)` | `memory.VERSION_STRING` | Return NUL-terminated runtime library semantic version string (`"5.0.0"`) |
-| `uint32_t mf_abi_version(void)` | `memory.ABI_VERSION` | Return runtime library ABI integer (`50000u`) |
+| `const char *mf_version_string(void)` | `memory.VERSION_STRING` | Return NUL-terminated runtime library semantic version string (`"6.0.0"`) |
+| `uint32_t mf_abi_version(void)` | `memory.ABI_VERSION` | Return runtime library ABI integer (`60000u`) |
 | `static inline bool mf_abi_is_compatible(void)` | — (C inline) | Return `true` iff `mf_abi_version() == MF_ABI_VERSION` |
 
 ---
@@ -381,6 +381,8 @@ Aligned to Apple Silicon's 128-byte L2 cache line (`MF_APPLE_CACHELINE = 128u`).
   - `- (void)drawParticlePool:(const MfParticlePool *)pool overlay:(BOOL)overlay;`
 - **Single-Draw-Call 2D Vector Triangle Mesh Pipeline**: `drawTriangles:vertexCount:indices:indexCount:`, `drawOverlayTriangles:vertexCount:indices:indexCount:`, `drawConvexPolygon:count:color:`, `drawSmoothPolyline:count:thickness:color:closed:`.
 - **Hybrid Instanced Glyph Atlas + Retina CoreText LRU Text Engine**: `measureTextWidth:font:size:bold:`, `drawText:x:y:align:font:size:bold:color:alpha:clip:overlay:`, `drawTextClipped:x:y:maxWidth:font:size:bold:color:alpha:overlay:`.
+- **GPU Image Texture Cache (`RGBA8` / `CGImage` / `NSImage` / File)**: `createImageFromRGBA8:width:height:`, `createImageFromCGImage:`, `createImageFromNSImage:`, `loadImageFromFile:`, `releaseImage:`, `imageSizeForId:outWidth:outHeight:`, `textureForImageId:`.
+- **Ordered General CSS GPU Pipeline Submission**: `submitCssBox:blendMode:overlay:`, `submitCssImage:texture:blendMode:overlay:`, `submitCssImage:imageId:blendMode:overlay:`, `submitCssBackdrop:blurPx:overlay:`.
 - **Visual Regression Testing**: `renderSnapshotToPng:width:height:dt:time:`.
 
 ---
@@ -388,7 +390,61 @@ Aligned to Apple Silicon's 128-byte L2 cache line (`MF_APPLE_CACHELINE = 128u`).
 ## 15. Immediate-Mode Native UI Kit (`include/mf_ui.h` / `src/mf_ui.m`)
 
 - **Constants, Structs & C Helpers**: `MF_UI_MAX_WIDGET_STATES` (`512`), `MF_UI_WIDGET_HASH_SIZE` (`1024`), `MF_UI_MAX_SCROLL_STATES` (`32`), `MF_UI_MAX_TOASTS` (`4`), `MfTheme`, `mf_theme_light`, `mf_theme_dark`, `mf_ui_color_mix`, `mf_ui_fuzzy_match`, `MfButtonVariant`, `MfWidgetAnimState`, `MfToast`, `MfTextInputState`, `MfScrollAreaInfo`, `MfVirtualListInfo`, `MfVirtualRowResult`, `mf_virtual_list_row_rect`, `MfCommandItem`, `MfCommandPaletteState`, `MfKeymapMatch`, `MfCodeEditorConfig`, `MfCodeEditorResult`, `mf_code_editor_config_default`, `MfFlexTextMeasureCtx`, `mf_ui_flex_measure_text`, `MfBoxStyle`, `mf_box_style_from_theme`, `MfLineChartSeries`, `MfOhlcCandle`, `MfDonutItem`, `MfNodeGraphResult`, `MfCanvasWidgetResult`.
-- **Lifecycle & Input Routing**: `initWithMetalContext:`, `beginFrameWithDt:`, `endFrame`, `syncOsAccessibilityPrefs`, `announce:`, `onMouseDownAt:` / `onMouseDownAt:pressure:`, `onMouseDraggedAt:` / `onMouseDraggedAt:pressure:`, `onMouseUpAt:`, `onMouseMovedAt:`, `onScrollDeltaY:at:` / `onScrollDeltaX:deltaY:at:`, `onKeyDown:`, `pointerSamples:`.
+- **Lifecycle & Input Routing**: `initWithMetalContext:`, `beginFrameWithDt:`, `endFrame`, `syncOsAccessibilityPrefs`, `announce:`, `onMouseDownAt:` / `onMouseDownAt:pressure:`, `onMouseDraggedAt:` / `onMouseDraggedAt:pressure:`, `onMouseUpAt:`, `onMouseMovedAt:`, `onScrollEvent:at:`, `onScrollDeltaY:at:` / `onScrollDeltaX:deltaY:at:`, `onKeyDown:`, `pointerSamples:`.
 - **Any-Style Design Tokens & Safety Badge**: `applyStylePreset:`, `applyThemeSpec:`, `pushStyle:`, `popStyle`, `currentStyle`, `styledBox:spec:`, `safetyBadge:`.
 - **SVG, Charts, FFT, Node-Graph & Drawing Canvas**: `svgIcon:rect:color:strokeWidth:`, `svgPath:viewBox:rect:fill:stroke:strokeWidth:`, `svgDoc:rect:`, `lineChart:rect:title:series:seriesCount:`, `candlestickChart:rect:title:candles:count:`, `donutChart:rect:title:items:count:innerRatio:`, `spectrumAnalyzer:rect:title:colorLow:colorHigh:`, `nodeGraph:rect:graph:`, `drawingCanvas:rect:canvas:brush:showGrid:`.
 - **Core Controls, Code Editor, Flexbox, Virtualization & Overlays**: `button:rect:variant:`, `toggle:id:rect:value:`, `slider:id:rect:value:min:max:format:`, `segmentedControl:rect:labels:count:selected:`, `accordionHeader:id:rect:expanded:animProgress:`, `dropdownButton:id:rect:items:selectedIndex:inView:`, `textInput:id:rect:state:`, `badge:x:y:colorHex:`, `progressBar:progress:shimmer:color:`, `radialProgress:progress:label:color:`, `sparkline:values:count:color:fillArea:`, `barChart:values:labels:count:color:`, `oscilloscope:title:color:`, `perfHud:profiler:stats:`, `codeEditor:rect:buffer:config:scroll:`, `codeEditor:rect:buffer:lang:scroll:focused:`, `flexReset`, `flexAddNode:parent:`, `flexSolveRoot:width:height:`, `flexSolveRoot:origin:width:height:`, `flexRectForNode:`, `dispatchKeymap:context:outAction:`, `chordIndicator:` / `chordIndicator:at:`, `beginScrollArea:...` / `endScrollArea`, `beginVirtualList:...` / `virtualListRow:...` / `endVirtualList`, `splitDivider:...`, `beginCommandPalette:...` / `endCommandPalette`, `card:title:elevation:`, `beginDrawer:...` / `endDrawer`, `beginModal:...` / `endModal`, `pushToast:accentHex:duration:` / `drawToasts`, `setTooltip:forRect:` / `drawActiveTooltip`.
+
+---
+
+## 16. General CSS Styling, Cascade, Grid Level 2, Typography & Animation Engine (`include/mf_css.h` / `src/css*.zig`)
+
+Zero-GC, strictly bounded CSS engine covering Colors (OKLCH/Oklab/RGBA/Hex), Typography & Knuth-Plass line breaking, CSS Grid Level 2, Positioning, 3D Projective Transforms, Filters, Backdrop Blur, Cascade & Compound Selectors, Custom Properties (`var(--token)`), `@media`, `@keyframes`, and Spring/Cubic-Bezier transitions.
+
+### Core Constants & Structs
+- `MF_CSS_MAX_NODES` (`1024`), `MF_CSS_MAX_GRID_TRACKS` (`32`), `MF_CSS_MAX_GRADIENT_STOPS` (`8`), `MF_CSS_MAX_SHADOWS` (`4`), `MF_CSS_MAX_TRANSFORMS` (`8`), `MF_CSS_MAX_FILTERS` (`6`), `MF_CSS_MAX_RULES` (`256`), `MF_CSS_MAX_CUSTOM_PROPS` (`128`), `MF_CSS_MAX_KEYFRAMES` (`16`), `MF_CSS_MAX_TEXT_LINES` (`128`).
+- Key types: `MfCssEnv`, `MfCssColor`, `MfCssLength`, `MfCssTrack`, `MfCssTypography`, `MfCssBackground`, `MfCssGradient`, `MfCssBorder`, `MfCssOutline`, `MfCssShadow`, `MfCssTransformOp`, `MfCssMat4`, `MfCssFilterOp`, `MfCssColorMatrix`, `MfCssClipPath`, `MfCssTransition`, `MfCssAnimation`, `MfCssStyle`, `MfCssRule` (with compound `selector_hash` + `selector_hash2`), `MfCssStyleSheet`, `MfCssAnimator`, `MfCssTree`, `MfCssLayoutResult`, `MfCssPaintItem`, `MfCssLineBreakResult`.
+
+### Functions
+| C-ABI Group | Key Functions | Purpose |
+|---|---|---|
+| **Colors & Lengths** | `mf_css_color_hex`, `mf_css_color_rgba`, `mf_css_color_oklch`, `mf_css_color_oklab`, `mf_css_color_parse`, `mf_css_color_mix`, `mf_css_length_resolve`, `mf_css_env_default` | Perceptual OKLCH/Oklab/sRGB/Hex color parsing, Halley gamut-safe blending, and responsive unit resolution (`px`/`%`/`em`/`rem`/`vw`/`vh`/`fr`/`calc`) |
+| **Style & Cascade** | `mf_css_style_default`, `mf_css_style_inherit`, `mf_css_style_merge`, `mf_css_style_lerp`, `mf_css_sheet_init`, `mf_css_sheet_add_rule`, `mf_css_sheet_set_custom_prop`, `mf_css_sheet_resolve`, `mf_css_parse_stylesheet`, `mf_css_parse_inline_style` | Zero-GC stylesheet & inline CSS parsing, compound selector specificity resolution, `:root` custom properties, `@media` queries, and `@keyframes` registration |
+| **3D Transforms & Filters** | `mf_css_mat4_identity`, `mf_css_mat4_mul`, `mf_css_mat4_invert`, `mf_css_mat4_eval_transforms`, `mf_css_mat4_project_point`, `mf_css_mat4_decompose`, `mf_css_mat4_slerp`, `mf_css_filter_compose_matrix` | 4×4 projective transform evaluation, Thomas decomposition + quaternion SLERP (`0.11 µs/op`), inverse hit-testing, and composed 4×4 GPU filter matrices |
+| **Knuth-Plass Typography** | `mf_css_break_lines`, `mf_css_transform_text` | Optimal DP line breaking, automatic word & UTF-8 grapheme mid-word breaking, justification glue, ellipsis truncation, and `-webkit-line-clamp` |
+| **Animation Engine** | `mf_css_animator_create/destroy`, `mf_css_animator_register_keyframes`, `mf_css_eval_timing`, `mf_css_animator_update_node`, `mf_css_animator_end_frame` | Analytical springs, cubic-bezier, stepped easings, transitions & `@keyframes` with automatic 0% idle detection |
+| **Grid Level 2 & Tree** | `mf_css_tree_create/destroy/reset`, `mf_css_tree_set_env`, `mf_css_tree_add_node`, `mf_css_tree_set_style`, `mf_css_tree_set_text`, `mf_css_tree_set_measure_fn`, `mf_css_tree_solve`, `mf_css_tree_solve_at`, `mf_css_tree_get_layout`, `mf_css_tree_paint_order`, `mf_css_tree_hit_test` | Zero-alloc CSS Grid L2 + positioning + stacking-context paint order + projective 3D hit-testing (`~180 µs` for 512 nodes) |
+
+---
+
+## 17. Zero-GC HTML/CSS DOM & W3C Event Runtime (`include/mf_dom.h` / `src/dom.zig`, `src/css_parser.zig`)
+
+Declarative HTML5-style DOM tree backed by a flat SoA Zig arena (`MF_DOM_MAX_NODES = 1024`) with pure Zig/C event callbacks, built-in UA stylesheet, automatic container reflow on text/inline-block overflow, and interactive controls.
+
+### Tags, Events & Keys
+- `MfDomTag`: `MF_TAG_DOCUMENT`, `DIV`, `SECTION`, `HEADER`, `FOOTER`, `NAV`, `MAIN`, `ASIDE`, `ARTICLE`, `H1`..`H6`, `P`, `SPAN`, `STRONG`, `EM`, `CODE`, `PRE`, `BLOCKQUOTE`, `LABEL`, `SMALL`, `BADGE`, `HR`, `IMG`, `BUTTON`, `INPUT`, `TEXTAREA`, `CHECKBOX`, `SWITCH`, `SLIDER`, `PROGRESS`, `SCROLL`, `TEXT`.
+- `MfDomEventType`: `MF_EVT_CLICK`, `MOUSE_DOWN`, `MOUSE_UP`, `MOUSE_ENTER`, `MOUSE_LEAVE`, `INPUT`, `CHANGE`, `FOCUS`, `BLUR`, `KEYDOWN`, `SCROLL`, `SUBMIT`.
+- `MfDomKey`: `MF_DOM_KEY_BACKSPACE`, `DELETE`, `ENTER`, `TAB`, `ESCAPE`, `LEFT`, `RIGHT`, `UP`, `DOWN`, `HOME`, `END`, `SPACE`.
+
+### Functions
+| C-ABI Signature Group | Purpose |
+|---|---|
+| `mf_dom_create`, `mf_dom_destroy`, `mf_dom_clear`, `mf_dom_node_count` | Lifecycle & flat SoA arena reset |
+| `mf_dom_load_css`, `mf_dom_mount_html` | Parse CSS stylesheets (with `@media`/`@keyframes`) and mount declarative HTML subtrees |
+| `mf_dom_create_element`, `mf_dom_create_text`, `mf_dom_append_child`, `mf_dom_insert_before`, `mf_dom_remove_node`, `mf_dom_set_id`, `mf_dom_add_class`, `mf_dom_remove_class`, `mf_dom_toggle_class`, `mf_dom_has_class`, `mf_dom_set_text`, `mf_dom_set_text_cstr`, `mf_dom_set_inline_css`, `mf_dom_set_inline_css_cstr`, `mf_dom_set_attr`, `mf_dom_get_attr` | Zero-GC dynamic DOM mutation from pure C/Zig |
+| `mf_dom_get_by_id`, `mf_dom_query_class`, `mf_dom_parent`, `mf_dom_first_child`, `mf_dom_next_sibling`, `mf_dom_get_tag` | O(1) ID lookup, class query & tree traversal |
+| `mf_dom_set_checked`, `mf_dom_is_checked`, `mf_dom_set_value_f32`, `mf_dom_get_value_f32`, `mf_dom_set_value_str`, `mf_dom_get_value_str`, `mf_dom_set_scroll`, `mf_dom_get_scroll`, `mf_dom_set_disabled`, `mf_dom_focus`, `mf_dom_focused_node`, `mf_dom_hovered_node` | Interactive widget state (`<checkbox>`, `<switch>`, `<slider>`, `<progress>`, `<input>`, `<textarea>`, `<scroll>`) |
+| `mf_dom_on`, `mf_dom_off`, `mf_dom_dispatch_mouse_move/down/up`, `mf_dom_dispatch_scroll`, `mf_dom_dispatch_key` | W3C capture/target/bubble event routing into C/Zig callbacks (`MfDomEventFn`) |
+| `mf_dom_set_env`, `mf_dom_update_and_layout`, `mf_dom_update_and_layout_in_rect`, `mf_dom_get_layout`, `mf_dom_hit_test`, `mf_dom_set_measure_hook`, `mf_dom_set_image_resolver` | Full cascade + animation + Grid solve (viewport or embedded sub-rect) & hit-testing |
+
+---
+
+## 18. Metal GPU CSS Renderer & Embedded DOM Host (`include/mf_css_metal.h`, `include/mf_dom_metal.h`)
+
+- **`MFCssRenderer`** (`include/mf_css_metal.h` / `src/mf_css_metal.m`):
+  - `initWithMetalContext:`, `setText:forNode:inTree:`, `attachMeasureFnToNode:inTree:`, `setImage:forNode:inTree:`, `measureText:length:typography:`, `renderTree:root:origin:size:animator:dt:`, `drawSolvedTree:`, `hitTestTree:at:`, `purgeTextCache`.
+- **`MFDomHost <MFMetalSceneDelegate>`** (`include/mf_dom_metal.h` / `src/mf_dom_metal.m`):
+  - Properties: `metalContext`, `cssRenderer`, `dom`, `darkMode`, `lastRenderRect`, `lastLayoutUs`.
+  - Document & Assets: `initWithMetalContext:`, `registerImageId:forName:`, `resetDocument`, `loadCSS:`, `mountHTML:`.
+  - Standalone & Embedded Render: `updateAndRenderWithDt:time:`, `updateAndRenderInRect:dark:dt:time:` (auto hardware scissor clip + live Dark/Light `@media` sync).
+  - Bounded Input Forwarders: `handleMouseMovedAt:`, `handleMouseDownAt:`, `handleMouseDraggedAt:`, `handleMouseUpAt:`, `handleScrollEvent:at:`, `handleKeyDownEvent:`, `hasFocusedTextInput`.

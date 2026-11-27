@@ -39,7 +39,7 @@ jobs:
       - name: Zig Unit Tests (ReleaseFast)
         run: zig build test -Doptimize=ReleaseFast
 
-      - name: Full Verification (Zig + 12 C-ABI -Werror Suites + Showcase & Studio GPU Snapshots)
+      - name: Full Verification (Zig + 17 C/ObjC -Werror Suites + Showcase & Studio GPU Snapshots)
         run: zig build verify-all -Doptimize=ReleaseFast
 
       - name: Core Microbenchmarks (ReleaseFast)
@@ -62,10 +62,17 @@ jobs:
           cat << 'EOF' > /tmp/mf_ci_consumer.c
           #include <metalforge.h>
           #include <stdio.h>
+          #include <string.h>
           int main(void) {
               if (!mf_abi_is_compatible()) return 1;
               MfColor4 c = mf_oklch_to_srgb((MfOklch){ 0.65f, 0.22f, 250.0f, 1.0f });
-              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f)\n",
+              MfDom *dom = mf_dom_create();
+              if (!dom) return 2;
+              const char *html = "<div style='display:grid;padding:8px;'>Hello v6</div>";
+              mf_dom_mount_html(dom, MF_DOM_INVALID, html, strlen(html));
+              mf_dom_update_and_layout(dom, 320.0f, 200.0f, 1.0f / 60.0f);
+              mf_dom_destroy(dom);
+              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f) dom=ok\n",
                      mf_version_string(), mf_abi_version(), c.r, c.g, c.b);
               return 0;
           }

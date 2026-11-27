@@ -373,24 +373,46 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     NSPoint _mouse;
     NSPoint _mouseDownPos;
     NSPoint _mouseUpPos;
+    NSPoint _releaseDownPos;
     BOOL _mouseDown;
     BOOL _mouseJustPressed;
     BOOL _mouseJustReleased;
     BOOL _hadPressThisFrame;
     BOOL _hadReleaseThisFrame;
     BOOL _hasMouseDownPos;
+    BOOL _releaseHasDownPos;
+    BOOL _releaseHappenedBeforeNewPress;
     BOOL _dragConsumedRelease;
+    BOOL _pressConsumed;
+    BOOL _releaseConsumed;
     uint64_t _activeDragId;
+    uint64_t _releasedDragId;
     uint64_t _pressedWidgetId;
+    uint64_t _releasePressedWidgetId;
     uint64_t _focusedInputId;
     uint64_t _focusedCodeEditorId;
     NSEvent *_lastKeyEvent;
     MfPointerSample _pointerSamples[MF_MAX_POINTER_SAMPLES];
     uint32_t        _pointerSampleCount;
 
-    float _scrollDeltaX;
-    float _scrollDeltaY;
-    BOOL  _hasScrollEvent;
+    float        _scrollDeltaX;
+    float        _scrollDeltaY;
+    NSPoint      _scrollPos;
+    BOOL         _hasScrollEvent;
+    BOOL         _scrollHasRichEvent;
+    BOOL         _scrollIsPrecise;
+    BOOL         _scrollGestureTouching;
+    BOOL         _scrollGestureInMomentum;
+    BOOL         _scrollGestureBegan;
+    BOOL         _scrollGestureEnded;
+    BOOL         _scrollMomentumEnded;
+    double       _scrollLastEventTime;
+    uint64_t     _activeScrollGestureWid;
+    BOOL         _activeScrollSeenFrame;
+
+    float        _magnifyDelta;
+    NSPoint      _magnifyPos;
+    BOOL         _hasMagnifyEvent;
 
     BOOL _needsAnim;
     BOOL _anyHover;
@@ -535,27 +557,55 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 }
 
 - (BOOL)isTapThisFrame {
-    return (_hadPressThisFrame && _hadReleaseThisFrame) || (_mouseJustPressed && _mouseJustReleased);
+    return (!_releaseHappenedBeforeNewPress) &&
+           ((_hadPressThisFrame && _hadReleaseThisFrame) || (_mouseJustPressed && _mouseJustReleased));
 }
 
 - (void)trackPressForId:(uint64_t)wid rect:(simd_float4)r {
-    if (_mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:r]) {
+    if (_mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:r]) {
         _pressedWidgetId = wid;
     }
 }
 
 - (BOOL)clickReleased {
-    return _mouseJustReleased && !_dragConsumedRelease;
+    return _mouseJustReleased && !_releaseConsumed && !_dragConsumedRelease;
 }
 
 - (BOOL)clickReleasedForId:(uint64_t)wid rect:(simd_float4)r {
-    if (!_mouseJustReleased || _dragConsumedRelease) return NO;
-    if (![self hitTestPoint:_mouseUpPos rect:r]) return NO;
-    if (_pressedWidgetId == wid) return YES;
-    if (_pressedWidgetId == 0) {
-        return (!_hasMouseDownPos || [self hitTestPoint:_mouseDownPos rect:r]);
+    if (!_mouseJustReleased || _releaseConsumed || _dragConsumedRelease) return NO;
+
+    uint64_t relPressedId = _releaseHappenedBeforeNewPress ? _releasePressedWidgetId : _pressedWidgetId;
+    NSPoint  relDownPos   = _releaseHasDownPos ? _releaseDownPos : _mouseDownPos;
+    BOOL     hasDown      = _releaseHasDownPos || _hasMouseDownPos;
+
+    BOOL upInside   = [self hitTestPoint:_mouseUpPos rect:r];
+    BOOL downInside = hasDown && [self hitTestPoint:relDownPos rect:r];
+
+    /* Tolerate tiny <= 4pt finger lift micro-drift on same-frame trackpad tap-to-click */
+    BOOL tapDriftHit = NO;
+    if (!upInside && [self isTapThisFrame] && downInside) {
+        double ddx = _mouseUpPos.x - relDownPos.x;
+        double ddy = _mouseUpPos.y - relDownPos.y;
+        if (ddx * ddx + ddy * ddy <= 16.0) {
+            tapDriftHit = YES;
+        }
     }
-    return NO;
+    if (!upInside && !tapDriftHit) return NO;
+
+    BOOL matched = NO;
+    if (relPressedId == wid) {
+        matched = YES;
+    } else if (relPressedId == 0) {
+        matched = (!hasDown || downInside);
+    }
+    if (!matched) return NO;
+
+    _releaseConsumed = YES;
+    if (!_releaseHappenedBeforeNewPress) {
+        _pressConsumed = YES;
+    }
+    _needsAnim = YES; /* Ensure follow-up frame reflects state mutations across earlier widgets */
+    return YES;
 }
 
 - (uint32_t)pointerSamples:(const MfPointerSample **)outSamples {
@@ -770,6 +820,13 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     _cmdPaletteDepth = 0;
     _overlayActivePrev = _overlayActiveCur;
     _overlayActiveCur = NO;
+    _activeScrollSeenFrame = NO;
+    if (_scrollGestureTouching && _scrollLastEventTime > 0.0 &&
+        (CACurrentMediaTime() - _scrollLastEventTime) > 0.35) {
+        /* Safety valve if macOS dropped NSEventPhaseEnded (e.g., Space switch / app switch) */
+        _scrollGestureTouching = NO;
+        _scrollGestureEnded = YES;
+    }
     _frameBaseStyleDepth = mf_style_stack_depth(&_styleStack);
     if (_frameBaseStyleDepth == 0u) {
         mf_style_stack_init(&_styleStack, &_styleSpec);
@@ -875,7 +932,13 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     _mouseJustReleased = NO;
     _hadPressThisFrame = NO;
     _hadReleaseThisFrame = NO;
+    _releaseHappenedBeforeNewPress = NO;
     _dragConsumedRelease = NO;
+    _pressConsumed = NO;
+    _releaseConsumed = NO;
+    _releasedDragId = 0;
+    _releasePressedWidgetId = 0;
+    _releaseHasDownPos = NO;
     if (!_mouseDown) {
         _activeDragId = 0;
         _pressedWidgetId = 0;
@@ -885,6 +948,17 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     _scrollDeltaX = 0.0f;
     _scrollDeltaY = 0.0f;
     _hasScrollEvent = NO;
+    BOOL clearScrollLatch = _scrollMomentumEnded || !_activeScrollSeenFrame ||
+        (!_scrollGestureTouching && !_scrollGestureInMomentum && !_scrollGestureEnded &&
+         _scrollLastEventTime > 0.0 && (CACurrentMediaTime() - _scrollLastEventTime) > 0.15);
+    _scrollGestureBegan = NO;
+    _scrollGestureEnded = NO;
+    _scrollMomentumEnded = NO;
+    if (clearScrollLatch) {
+        _activeScrollGestureWid = 0;
+    }
+    _magnifyDelta = 0.0f;
+    _hasMagnifyEvent = NO;
     _lastKeyEvent = nil;
 }
 
@@ -895,12 +969,18 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 
 - (void)onMouseDownAt:(NSPoint)pt pressure:(float)pressure {
     _mouse = pt;
+    if (_mouseJustReleased) {
+        /* Preserve pending release snapshot when a new press arrives in the same frame */
+        _releaseHappenedBeforeNewPress = YES;
+    } else {
+        _dragConsumedRelease = NO;
+        _releasedDragId = 0;
+    }
     _mouseDownPos = pt;
     _hasMouseDownPos = YES;
     _mouseDown = YES;
     _mouseJustPressed = YES;
     _hadPressThisFrame = YES;
-    _dragConsumedRelease = NO;
     _activeDragId = 0;
     _pressedWidgetId = 0;
     _a11y.keyboard_nav_active = false;
@@ -922,11 +1002,16 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (void)onMouseUpAt:(NSPoint)pt {
     _mouse = pt;
     _mouseUpPos = pt;
+    _releaseDownPos = _mouseDownPos;
+    _releaseHasDownPos = _hasMouseDownPos;
+    _releasePressedWidgetId = _pressedWidgetId;
+    _releaseHappenedBeforeNewPress = NO;
+    _releasedDragId = _activeDragId;
+    _dragConsumedRelease = (_activeDragId != 0);
+    _activeDragId = 0;
     _mouseDown = NO;
     _mouseJustReleased = YES;
     _hadReleaseThisFrame = YES;
-    _dragConsumedRelease = (_activeDragId != 0);
-    _activeDragId = 0;
     float p = (_gfx && _gfx.lastPointerPressure > 0.0f) ? _gfx.lastPointerPressure : 0.0f;
     [self _recordPointerSampleX:(float)pt.x y:(float)pt.y pressure:p kind:3];
 }
@@ -942,9 +1027,105 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 
 - (void)onScrollDeltaX:(CGFloat)deltaX deltaY:(CGFloat)deltaY at:(NSPoint)pt {
     _mouse = pt;
-    _scrollDeltaX += (float)deltaX;
-    _scrollDeltaY += (float)deltaY;
+    _scrollPos = pt;
+    float dx = isfinite((float)deltaX) ? (float)deltaX : 0.0f;
+    float dy = isfinite((float)deltaY) ? (float)deltaY : 0.0f;
+    _scrollDeltaX += dx;
+    _scrollDeltaY += dy;
     _hasScrollEvent = YES;
+    _scrollHasRichEvent = NO;
+    _scrollIsPrecise = NO;
+    _scrollGestureTouching = NO;
+    _scrollGestureInMomentum = NO;
+    _scrollGestureBegan = NO;
+    _scrollGestureEnded = NO;
+    _scrollMomentumEnded = NO;
+    _activeScrollGestureWid = 0;
+    _scrollLastEventTime = CACurrentMediaTime();
+}
+
+- (void)onScrollDeltaX:(CGFloat)deltaX
+                deltaY:(CGFloat)deltaY
+               precise:(BOOL)precise
+                 phase:(NSEventPhase)phase
+         momentumPhase:(NSEventPhase)momentumPhase
+                    at:(NSPoint)pt {
+    _mouse = pt;
+    _scrollPos = pt;
+    _hasScrollEvent = YES;
+    _scrollHasRichEvent = YES;
+    _scrollLastEventTime = CACurrentMediaTime();
+
+    float dx = isfinite((float)deltaX) ? (float)deltaX : 0.0f;
+    float dy = isfinite((float)deltaY) ? (float)deltaY : 0.0f;
+
+    if (phase == NSEventPhaseMayBegin || phase == NSEventPhaseBegan) {
+        /* Fingers touched trackpad: arrest any prior momentum & re-latch under cursor */
+        _scrollDeltaX = 0.0f;
+        _scrollDeltaY = 0.0f;
+        _scrollIsPrecise = YES;
+        _scrollGestureTouching = YES;
+        _scrollGestureInMomentum = NO;
+        _scrollGestureBegan = YES;
+        _scrollGestureEnded = NO;
+        _scrollMomentumEnded = NO;
+        _activeScrollGestureWid = 0;
+    } else if (phase == NSEventPhaseChanged || phase == NSEventPhaseStationary) {
+        _scrollIsPrecise = YES;
+        _scrollGestureTouching = YES;
+        _scrollGestureInMomentum = NO;
+    } else if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+        _scrollIsPrecise = YES;
+        _scrollGestureTouching = NO;
+        _scrollGestureEnded = YES;
+    } else if (momentumPhase == NSEventPhaseBegan || momentumPhase == NSEventPhaseChanged) {
+        _scrollIsPrecise = YES;
+        _scrollGestureTouching = NO;
+        _scrollGestureInMomentum = YES;
+    } else if (momentumPhase == NSEventPhaseEnded || momentumPhase == NSEventPhaseCancelled) {
+        _scrollIsPrecise = YES;
+        _scrollGestureTouching = NO;
+        _scrollGestureInMomentum = NO;
+        _scrollMomentumEnded = YES;
+    } else {
+        /* Discrete notched mouse wheel OR phaseless smooth-scroll mouse */
+        _scrollIsPrecise = precise;
+        _scrollGestureTouching = NO;
+        _scrollGestureInMomentum = NO;
+        _scrollGestureBegan = NO;
+        _scrollGestureEnded = NO;
+        _scrollMomentumEnded = NO;
+        _activeScrollGestureWid = 0;
+    }
+
+    _scrollDeltaX += dx;
+    _scrollDeltaY += dy;
+}
+
+- (void)onScrollEvent:(NSEvent *)event at:(NSPoint)pt {
+    if (!event) return;
+    BOOL precise = event.hasPreciseScrollingDeltas ? YES : NO;
+    CGFloat dx = event.scrollingDeltaX;
+    CGFloat dy = event.scrollingDeltaY;
+    /* Fallback for mouse drivers that don't auto-swap Shift+wheel into scrollingDeltaX */
+    if (!precise && (event.modifierFlags & NSEventModifierFlagShift) && dx == 0.0 && dy != 0.0) {
+        dx = dy;
+        dy = 0.0;
+    }
+    [self onScrollDeltaX:dx
+                  deltaY:dy
+                 precise:precise
+                   phase:event.phase
+           momentumPhase:event.momentumPhase
+                      at:pt];
+}
+
+- (void)onMagnify:(CGFloat)magnification at:(NSPoint)pt {
+    _mouse = pt;
+    _magnifyPos = pt;
+    float m = isfinite((float)magnification) ? (float)magnification : 0.0f;
+    _magnifyDelta += m;
+    _hasMagnifyEvent = YES;
 }
 
 - (void)onKeyDown:(NSEvent *)event {
@@ -1002,7 +1183,12 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     } else {
         mf_spring_critical_step(&st->hover_t, &st->vel, hov ? 1.0f : 0.0f, 26.0f, _dt);
         st->press_t += ((pressed ? 1.0f : 0.0f) - st->press_t) * fminf(1.0f, _dt * 30.0f);
+        if (clicked && [self isTapThisFrame]) {
+            st->press_t = fmaxf(st->press_t, 0.72f);
+            _needsAnim = YES;
+        }
     }
+    if (kbdAct) _needsAnim = YES;
     if (fabsf(st->hover_t - prevH) > 0.002f || fabsf(st->press_t - prevP) > 0.002f) _needsAnim = YES;
 
     float shrink = _reducedMotion ? 0.0f : (st->press_t * 1.2f);
@@ -1092,6 +1278,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         *val = !(*val);
         cur = *val;
         changed = YES;
+        _needsAnim = YES;
         if (_soundEnabled) mf_audio_play(cur ? MF_SFX_TOGGLE_ON : MF_SFX_TOGGLE_OFF, 1.0f, 0.0f);
         if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
     }
@@ -1163,24 +1350,35 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     float trackY = r.y + r.w - 11.0f;
     simd_float4 hitRect = simd_make_float4(r.x - 4.0f, trackY - 12.0f, r.z + 8.0f, 24.0f);
     BOOL hov = [self hitTestRect:hitRect];
-    BOOL pressHov = _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:hitRect];
+    BOOL pressHov = _mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:hitRect];
     BOOL sliderActive = (_activeDragId == h && _mouseDown);
+    BOOL sliderReleased = (_releasedDragId == h && _mouseJustReleased && !_releaseConsumed);
     BOOL changed = NO;
     if (pressHov) {
         NSPoint samplePt = _mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos);
         float norm = mf_ui_clamp01(((float)samplePt.x - r.x) / fmaxf(1.0f, r.z));
         float nv = minV + norm * (maxV - minV);
         if (fabsf(nv - *val) > 1e-4f) { *val = nv; changed = YES; }
+        _pressConsumed = YES;
         if (_mouseDown) {
             _activeDragId = h;
             sliderActive = YES;
         } else {
             _dragConsumedRelease = YES;
+            _releaseConsumed = YES;
         }
+        _needsAnim = YES;
     } else if (sliderActive) {
         float norm = mf_ui_clamp01(((float)_mouse.x - r.x) / fmaxf(1.0f, r.z));
         float nv = minV + norm * (maxV - minV);
         if (fabsf(nv - *val) > 1e-4f) { *val = nv; changed = YES; }
+        _needsAnim = YES;
+    } else if (sliderReleased) {
+        float norm = mf_ui_clamp01(((float)_mouseUpPos.x - r.x) / fmaxf(1.0f, r.z));
+        float nv = minV + norm * (maxV - minV);
+        if (fabsf(nv - *val) > 1e-4f) { *val = nv; changed = YES; }
+        _releaseConsumed = YES;
+        _needsAnim = YES;
     }
     if (hov || sliderActive) _anyHover = YES;
     int32_t kstep = mf_a11y_consume_step(&_a11y, h);
@@ -1188,6 +1386,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         float nv = fmaxf(minV, fminf(maxV, *val + (maxV - minV) * 0.05f * (float)kstep));
         if (fabsf(nv - *val) > 1e-4f) {
             *val = nv; changed = YES;
+            _needsAnim = YES;
             if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_LEVEL_CHANGE);
         }
     }
@@ -1286,6 +1485,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         if (ns != sel) { *selected = ns; sel = ns; changed = YES; }
     }
     if (changed) {
+        _needsAnim = YES;
         if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.08f, 0.0f);
         if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
     }
@@ -1332,6 +1532,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         *expanded = !(*expanded);
         exp = *expanded;
         toggled = YES;
+        _needsAnim = YES;
         if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, exp ? 1.15f : 0.92f, 0.0f);
     }
 
@@ -1401,15 +1602,27 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         }
         NSPoint anchor = NSMakePoint(r.x, _gfx.viewportHeight - (r.y + r.w + 2.0f));
         [menu popUpMenuPositioningItem:nil atLocation:anchor inView:view];
+        [_gfx clearMouseDown];
         _mouseDown = NO;
         _mouseJustPressed = NO;
         _mouseJustReleased = NO;
         _hadPressThisFrame = NO;
         _hadReleaseThisFrame = NO;
+        _releaseHappenedBeforeNewPress = NO;
         _dragConsumedRelease = NO;
+        _pressConsumed = YES;
+        _releaseConsumed = YES;
         _activeDragId = 0;
+        _releasedDragId = 0;
         _pressedWidgetId = 0;
+        _releasePressedWidgetId = 0;
         _hasMouseDownPos = NO;
+        _releaseHasDownPos = NO;
+        if (view.window) {
+            NSPoint loc = [view convertPoint:view.window.mouseLocationOutsideOfEventStream fromView:nil];
+            _mouse = NSMakePoint(loc.x, view.bounds.size.height - loc.y);
+        }
+        _needsAnim = YES;
         if (tgt.chosenIndex >= 0 && selectedIdx && tgt.chosenIndex != *selectedIdx) {
             *selectedIdx = tgt.chosenIndex;
             if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.12f, 0.0f);
@@ -1438,12 +1651,23 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     }
 
     if (_mouseJustPressed && (!_overlayActivePrev || _overlayMode)) {
-        BOOL pressHov = [self hitTestPoint:_mouseDownPos rect:r];
-        if (pressHov) { _focusedInputId = h; st->blink_t = 0.0f; }
-        else if (_focusedInputId == h) { _focusedInputId = 0; }
+        BOOL pressHov = !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:r];
+        if (pressHov) {
+            _focusedInputId = h;
+            st->blink_t = 0.0f;
+            _pressConsumed = YES;
+            if (!_mouseDown && !_releaseHappenedBeforeNewPress) {
+                _releaseConsumed = YES;
+                _dragConsumedRelease = YES;
+            }
+            _needsAnim = YES;
+        } else if (_focusedInputId == h) {
+            _focusedInputId = 0;
+            _needsAnim = YES;
+        }
     }
     if (mf_a11y_consume_activation(&_a11y, h)) {
-        _focusedInputId = h; st->blink_t = 0.0f;
+        _focusedInputId = h; st->blink_t = 0.0f; _needsAnim = YES;
     }
     st->focused = (_focusedInputId == h);
 
@@ -2092,6 +2316,55 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 /* =========================================================================
  * 11. Hardware-Clipped Scroll Area (MfScrollView + Metal Scissor + SDF Rounded Clip)
  * ========================================================================= */
+static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
+                                      float max_pos, float dim, float move, bool reduced_motion) {
+    if (max_pos <= 0.5f || fabsf(move) <= 1e-6f) return;
+    *has_target = false;
+    if (reduced_motion) {
+        *pos = fmaxf(0.0f, fminf(max_pos, *pos + move));
+        *vel = 0.0f;
+        return;
+    }
+    float p = *pos;
+    float maxBounce = fminf(48.0f, fmaxf(12.0f, dim * 0.14f));
+    if (p >= 0.0f && p <= max_pos) {
+        /* In-bounds: track macOS native momentum 1:1 with zero double-momentum */
+        *vel = 0.0f;
+        float next = p + move;
+        if (next < 0.0f) {
+            float excess = -next;
+            *pos = -mf_rubber_band(excess, fmaxf(dim * 0.30f, 1.0f), 0.35f);
+            if (*pos < -maxBounce) *pos = -maxBounce;
+        } else if (next > max_pos) {
+            float excess = next - max_pos;
+            *pos = max_pos + mf_rubber_band(excess, fmaxf(dim * 0.30f, 1.0f), 0.35f);
+            if (*pos > max_pos + maxBounce) *pos = max_pos + maxBounce;
+        } else {
+            *pos = next;
+        }
+    } else if (p < 0.0f) {
+        /* Already overscrolled past top/left: cushion further push, let spring rebound freely */
+        if (move < 0.0f) {
+            float over = -p;
+            float remain = fmaxf(0.0f, 1.0f - over / maxBounce);
+            *pos = fmaxf(-maxBounce, p + move * remain * remain * 0.35f);
+        } else {
+            *pos = fminf(max_pos, p + move);
+            if (*pos >= 0.0f) *vel = 0.0f;
+        }
+    } else {
+        /* Already overscrolled past bottom/right */
+        if (move > 0.0f) {
+            float over = p - max_pos;
+            float remain = fmaxf(0.0f, 1.0f - over / maxBounce);
+            *pos = fminf(max_pos + maxBounce, p + move * remain * remain * 0.35f);
+        } else {
+            *pos = fmaxf(0.0f, p + move);
+            if (*pos <= max_pos) *vel = 0.0f;
+        }
+    }
+}
+
 - (MfScrollAreaInfo)beginScrollArea:(const char *)wid
                                rect:(simd_float4)viewport
                         contentSize:(simd_float2)contentSize
@@ -2128,20 +2401,25 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     float maxX = fmaxf(0.0f, sv->content_w - sv->viewport_w);
     float maxY = fmaxf(0.0f, sv->content_h - sv->viewport_h);
 
+    BOOL overlayBlocked = (_overlayActivePrev && !_overlayMode);
     BOOL hov = [self hitTestRect:viewport];
 
-    /* Vertical overlay scrollbar geometry & thumb dragging */
+    /* Vertical & horizontal overlay scrollbar geometry & thumb dragging */
     uint64_t dragVId = h ^ 0x5C8011BA5ULL;
     uint64_t dragHId = h ^ 0x5C8011BA6ULL;
     BOOL draggingV = (_activeDragId == dragVId && _mouseDown);
     BOOL draggingH = (_activeDragId == dragHId && _mouseDown);
+    BOOL releasedV = (_releasedDragId == dragVId && _mouseJustReleased && !_releaseConsumed);
+    BOOL releasedH = (_releasedDragId == dragHId && _mouseJustReleased && !_releaseConsumed);
 
     simd_float4 sbHitV = simd_make_float4(viewport.x + vw - 16.0f, viewport.y, 16.0f, vh);
     simd_float4 sbHitH = simd_make_float4(viewport.x, viewport.y + vh - 16.0f, vw - (maxY > 0.5f ? 16.0f : 0.0f), 16.0f);
     BOOL hovBarV = (maxY > 0.5f) && hov && ptInRect(_mouse, sbHitV);
     BOOL hovBarH = (maxX > 0.5f) && hov && ptInRect(_mouse, sbHitH);
-    BOOL pressBarV = (maxY > 0.5f) && _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:viewport] && ptInRect(_mouseDownPos, sbHitV);
-    BOOL pressBarH = (maxX > 0.5f) && _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:viewport] && ptInRect(_mouseDownPos, sbHitH);
+    BOOL pressBarV = (maxY > 0.5f) && _mouseJustPressed && !_pressConsumed &&
+                     [self hitTestPoint:_mouseDownPos rect:viewport] && ptInRect(_mouseDownPos, sbHitV);
+    BOOL pressBarH = (maxX > 0.5f) && _mouseJustPressed && !_pressConsumed && !pressBarV &&
+                     [self hitTestPoint:_mouseDownPos rect:viewport] && ptInRect(_mouseDownPos, sbHitH);
 
     if (maxY > 0.5f) {
         float trackY = viewport.y + 4.0f;
@@ -2150,7 +2428,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         float availV = fmaxf(1.0f, trackH - thumbH);
         float thumbY = trackY + mf_ui_clamp01(sv->y / maxY) * availV;
 
-        BOOL applyV = draggingV;
+        BOOL applyV = draggingV || releasedV;
         if (pressBarV) {
             if ((float)_mouseDownPos.y >= thumbY && (float)_mouseDownPos.y <= thumbY + thumbH) {
                 _scrollThumbGrabOffset = (float)_mouseDownPos.y - thumbY;
@@ -2158,21 +2436,27 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
                 _scrollThumbGrabOffset = thumbH * 0.5f;
             }
             applyV = YES;
+            _pressConsumed = YES; /* Prevent click-through to content under scrollbar */
             if (_mouseDown) {
                 _activeDragId = dragVId;
                 draggingV = YES;
             } else {
                 _dragConsumedRelease = YES;
+                _releaseConsumed = YES;
             }
-            _mouseJustPressed = NO; /* Prevent click-through to content under scrollbar */
+        } else if (releasedV) {
+            _releaseConsumed = YES;
         }
         if (applyV) {
-            NSPoint samplePt = _mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos);
+            NSPoint samplePt = (pressBarV || draggingV)
+                ? (_mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos))
+                : _mouseUpPos;
             float norm = mf_ui_clamp01(((float)samplePt.y - _scrollThumbGrabOffset - trackY) / availV);
             sv->y = norm * maxY;
             sv->vy = 0.0f;
             sv->has_target_y = false;
-            sv->active = false;
+            sv->dragging = false;
+            sv->active = (fabsf(sv->vx) > 1.0f || sv->has_target_x || sv->x < 0.0f || sv->x > maxX);
             _needsAnim = YES;
         }
     }
@@ -2184,7 +2468,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         float availH = fmaxf(1.0f, trackW - thumbW);
         float thumbX = trackX + mf_ui_clamp01(sv->x / maxX) * availH;
 
-        BOOL applyH = draggingH;
+        BOOL applyH = draggingH || releasedH;
         if (pressBarH) {
             if ((float)_mouseDownPos.x >= thumbX && (float)_mouseDownPos.x <= thumbX + thumbW) {
                 _scrollThumbGrabOffset = (float)_mouseDownPos.x - thumbX;
@@ -2192,21 +2476,27 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
                 _scrollThumbGrabOffset = thumbW * 0.5f;
             }
             applyH = YES;
+            _pressConsumed = YES;
             if (_mouseDown) {
                 _activeDragId = dragHId;
                 draggingH = YES;
             } else {
                 _dragConsumedRelease = YES;
+                _releaseConsumed = YES;
             }
-            _mouseJustPressed = NO;
+        } else if (releasedH) {
+            _releaseConsumed = YES;
         }
         if (applyH) {
-            NSPoint samplePt = _mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos);
+            NSPoint samplePt = (pressBarH || draggingH)
+                ? (_mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos))
+                : _mouseUpPos;
             float norm = mf_ui_clamp01(((float)samplePt.x - _scrollThumbGrabOffset - trackX) / availH);
             sv->x = norm * maxX;
             sv->vx = 0.0f;
             sv->has_target_x = false;
-            sv->active = false;
+            sv->dragging = false;
+            sv->active = (fabsf(sv->vy) > 1.0f || sv->has_target_y || sv->y < 0.0f || sv->y > maxY);
             _needsAnim = YES;
         }
     }
@@ -2215,25 +2505,139 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
         _anyHover = YES;
     }
 
-    /* Consume wheel/trackpad scroll deltas when hovered (respecting overlays via hitTestRect) */
-    if (hov && _hasScrollEvent && (_scrollDeltaX != 0.0f || _scrollDeltaY != 0.0f)) {
-        float dx = (maxX > 0.5f) ? (-_scrollDeltaX * 1.35f) : 0.0f;
-        float dy = (maxY > 0.5f) ? (-_scrollDeltaY * 1.35f) : 0.0f;
-        if (dx != 0.0f || dy != 0.0f) {
-            float vx = (_reducedMotion || maxX <= 0.5f) ? 0.0f : (-_scrollDeltaX * 14.0f);
-            float vy = (_reducedMotion || maxY <= 0.5f) ? 0.0f : (-_scrollDeltaY * 14.0f);
-            mf_scroll_view_wheel(sv, dx, dy, vx, vy);
-            if (_reducedMotion) {
-                sv->x = fmaxf(0.0f, fminf(maxX, sv->x));
-                sv->y = fmaxf(0.0f, fminf(maxY, sv->y));
-                sv->vx = 0.0f; sv->vy = 0.0f; sv->active = false;
+    if (!overlayBlocked && _activeScrollGestureWid == h) {
+        _activeScrollSeenFrame = YES;
+    }
+
+    /* Native macOS trackpad phase + momentum latching, and calibrated discrete wheel routing */
+    BOOL scrollable = (maxX > 0.5f || maxY > 0.5f);
+    BOOL scrollTargetMatch = !overlayBlocked && scrollable && _hasScrollEvent &&
+                             ((_activeScrollGestureWid == h) ||
+                              (_activeScrollGestureWid == 0 && [self hitTestPoint:_scrollPos rect:viewport]));
+    if (scrollTargetMatch) {
+        if (_scrollHasRichEvent) {
+            if (_scrollGestureTouching || (_scrollGestureEnded && !_scrollGestureInMomentum)) {
+                _activeScrollGestureWid = h;
+                _activeScrollSeenFrame = YES;
+                float moveX = (maxX > 0.5f) ? (-_scrollDeltaX) : 0.0f;
+                float moveY = (maxY > 0.5f) ? (-_scrollDeltaY) : 0.0f;
+                if (_reducedMotion) {
+                    sv->x = fmaxf(0.0f, fminf(maxX, sv->x + moveX));
+                    sv->y = fmaxf(0.0f, fminf(maxY, sv->y + moveY));
+                    sv->vx = 0.0f; sv->vy = 0.0f;
+                    sv->has_target_x = false; sv->has_target_y = false;
+                    sv->dragging = false; sv->active = false;
+                } else {
+                    if (_scrollGestureBegan || !sv->dragging) {
+                        mf_scroll_view_drag_begin(sv);
+                    }
+                    if (moveX != 0.0f || moveY != 0.0f) {
+                        /* Pass dt = 0.0f so drag_move keeps vx/vy == 0; macOS supplies native momentumPhase */
+                        mf_scroll_view_drag_move(sv, moveX, moveY, 0.0f);
+                        st->press_t = 1.15f;
+                    }
+                    if (_scrollGestureEnded || !_scrollGestureTouching) {
+                        mf_scroll_view_drag_end(sv, 0.0f, 0.0f);
+                    }
+                }
+                _scrollDeltaX = 0.0f;
+                _scrollDeltaY = 0.0f;
+                _hasScrollEvent = NO;
+                _needsAnim = YES;
+            } else if (_scrollGestureInMomentum || _scrollMomentumEnded) {
+                _activeScrollGestureWid = h;
+                _activeScrollSeenFrame = YES;
+                if (sv->dragging) {
+                    mf_scroll_view_drag_end(sv, 0.0f, 0.0f);
+                }
+                float moveX = (maxX > 0.5f) ? (-_scrollDeltaX) : 0.0f;
+                float moveY = (maxY > 0.5f) ? (-_scrollDeltaY) : 0.0f;
+                if (moveX != 0.0f || moveY != 0.0f) {
+                    mf_ui_apply_momentum_axis(&sv->x, &sv->vx, &sv->has_target_x, maxX, vw, moveX, _reducedMotion ? true : false);
+                    mf_ui_apply_momentum_axis(&sv->y, &sv->vy, &sv->has_target_y, maxY, vh, moveY, _reducedMotion ? true : false);
+                    if (!_reducedMotion && (sv->x < 0.0f || sv->x > maxX || sv->y < 0.0f || sv->y > maxY)) {
+                        sv->active = true;
+                    }
+                    st->press_t = 1.15f;
+                    _needsAnim = YES;
+                }
+                _scrollDeltaX = 0.0f;
+                _scrollDeltaY = 0.0f;
+                _hasScrollEvent = NO;
+            } else if (!_scrollIsPrecise) {
+                /* Discrete notched mouse wheel: scale line deltas (~28pt/notch), wall-clamped at edges */
+                float rawDx = _scrollDeltaX;
+                float rawDy = _scrollDeltaY;
+                BOOL reroutedYtoX = (maxY <= 0.5f && maxX > 0.5f && rawDx == 0.0f && rawDy != 0.0f);
+                if (reroutedYtoX) {
+                    rawDx = rawDy;
+                    rawDy = 0.0f;
+                }
+                float stepX = (maxX > 0.5f) ? (-rawDx) : 0.0f;
+                float stepY = (maxY > 0.5f) ? (-rawDy) : 0.0f;
+                if ((sv->x <= 0.0f && stepX < 0.0f) || (sv->x >= maxX && stepX > 0.0f)) stepX = 0.0f;
+                if ((sv->y <= 0.0f && stepY < 0.0f) || (sv->y >= maxY && stepY > 0.0f)) stepY = 0.0f;
+                if (stepX != 0.0f || stepY != 0.0f) {
+                    if (_reducedMotion) {
+                        sv->x = fmaxf(0.0f, fminf(maxX, sv->x + stepX * 28.0f));
+                        sv->y = fmaxf(0.0f, fminf(maxY, sv->y + stepY * 28.0f));
+                        sv->vx = 0.0f; sv->vy = 0.0f; sv->active = false;
+                    } else {
+                        mf_scroll_view_wheel(sv, stepX * 7.0f, stepY * 7.0f, stepX * 110.0f, stepY * 110.0f);
+                    }
+                    st->press_t = 1.15f;
+                    _needsAnim = YES;
+                }
+                if (stepX != 0.0f) {
+                    if (reroutedYtoX) _scrollDeltaY = 0.0f;
+                    else _scrollDeltaX = 0.0f;
+                }
+                if (stepY != 0.0f) _scrollDeltaY = 0.0f;
+                if (_scrollDeltaX == 0.0f && _scrollDeltaY == 0.0f) _hasScrollEvent = NO;
+            } else {
+                /* Phaseless smooth/precise scroll device: 1:1 direct delta without double momentum */
+                float moveX = (maxX > 0.5f) ? (-_scrollDeltaX) : 0.0f;
+                float moveY = (maxY > 0.5f) ? (-_scrollDeltaY) : 0.0f;
+                if (moveX != 0.0f || moveY != 0.0f) {
+                    sv->x = fmaxf(0.0f, fminf(maxX, sv->x + moveX));
+                    sv->y = fmaxf(0.0f, fminf(maxY, sv->y + moveY));
+                    sv->vx = 0.0f; sv->vy = 0.0f;
+                    sv->has_target_x = false; sv->has_target_y = false;
+                    sv->active = false;
+                    if (moveX != 0.0f) _scrollDeltaX = 0.0f;
+                    if (moveY != 0.0f) _scrollDeltaY = 0.0f;
+                    if (_scrollDeltaX == 0.0f && _scrollDeltaY == 0.0f) _hasScrollEvent = NO;
+                    st->press_t = 1.15f;
+                    _needsAnim = YES;
+                }
             }
-            _scrollDeltaX = 0.0f;
-            _scrollDeltaY = 0.0f;
-            _hasScrollEvent = NO;
-            st->press_t = 1.15f; /* Auto-fade hold timer */
-            _needsAnim = YES;
+        } else {
+            /* Legacy API fallback (onScrollDeltaX:deltaY:at: without phase/precision info) */
+            float moveX = (maxX > 0.5f) ? (-_scrollDeltaX) : 0.0f;
+            float moveY = (maxY > 0.5f) ? (-_scrollDeltaY) : 0.0f;
+            if ((sv->x <= 0.0f && moveX < 0.0f) || (sv->x >= maxX && moveX > 0.0f)) moveX = 0.0f;
+            if ((sv->y <= 0.0f && moveY < 0.0f) || (sv->y >= maxY && moveY > 0.0f)) moveY = 0.0f;
+            if (moveX != 0.0f || moveY != 0.0f) {
+                if (_reducedMotion) {
+                    sv->x = fmaxf(0.0f, fminf(maxX, sv->x + moveX));
+                    sv->y = fmaxf(0.0f, fminf(maxY, sv->y + moveY));
+                    sv->vx = 0.0f; sv->vy = 0.0f; sv->active = false;
+                } else {
+                    mf_scroll_view_wheel(sv, moveX, moveY, moveX * 4.0f, moveY * 4.0f);
+                }
+                if (moveX != 0.0f) _scrollDeltaX = 0.0f;
+                if (moveY != 0.0f) _scrollDeltaY = 0.0f;
+                if (_scrollDeltaX == 0.0f && _scrollDeltaY == 0.0f) _hasScrollEvent = NO;
+                st->press_t = 1.15f;
+                _needsAnim = YES;
+            }
         }
+    }
+
+    /* Safety cleanup: release stale touch drag if fingers lifted without an event reaching us or overlay opened */
+    if (sv->dragging && (overlayBlocked || !_scrollGestureTouching || _activeScrollGestureWid != h)) {
+        mf_scroll_view_drag_end(sv, 0.0f, 0.0f);
+        _needsAnim = YES;
     }
 
     /* Step momentum & rubber-band bounce physics */
@@ -2311,7 +2715,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     info.max_scroll_x = maxX;
     info.max_scroll_y = maxY;
     info.is_hovered   = hov ? true : false;
-    info.is_scrolling = (physActive || draggingV || draggingH) ? true : false;
+    info.is_scrolling = (physActive || sv->dragging || _activeScrollGestureWid == h || draggingV || draggingH) ? true : false;
     return info;
 }
 
@@ -2432,7 +2836,10 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 
     simd_float4 rr = mf_virtual_list_row_rect(list, rowIndex);
     res.rect = rr;
-    uint64_t rowId = mf_fnv1a(&rowIndex, sizeof(rowIndex), 0x7187A115ULL);
+    uint64_t listSeed = 0x7187A115ULL;
+    listSeed = mf_fnv1a(&list->viewport.x, sizeof(list->viewport.x), listSeed);
+    listSeed = mf_fnv1a(&list->viewport.y, sizeof(list->viewport.y), listSeed);
+    uint64_t rowId = mf_fnv1a(&rowIndex, sizeof(rowIndex), listSeed);
     [self trackPressForId:rowId rect:rr];
     BOOL hov = [self hitTestRect:rr];
     if (hov) _anyHover = YES;
@@ -2514,21 +2921,28 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     }
 
     BOOL hov = [self hitTestRect:hitRect];
-    BOOL pressHov = _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:hitRect];
+    BOOL pressHov = _mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:hitRect];
     BOOL dragging = (_activeDragId == h && _mouseDown);
-    BOOL applyNow = dragging;
+    BOOL released = (_releasedDragId == h && _mouseJustReleased && !_releaseConsumed);
+    BOOL applyNow = dragging || released;
     if (pressHov) {
         applyNow = YES;
+        _pressConsumed = YES;
         if (_mouseDown) {
             _activeDragId = h;
             dragging = YES;
         } else {
             _dragConsumedRelease = YES;
+            _releaseConsumed = YES;
         }
         if (_hapticsEnabled) mf_haptic_perform(MF_HAPTIC_ALIGNMENT);
+    } else if (released) {
+        _releaseConsumed = YES;
     }
     if (applyNow && ratio) {
-        NSPoint samplePt = _mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos);
+        NSPoint samplePt = (pressHov || dragging)
+            ? (_mouseDown ? _mouse : (_mouseJustReleased ? _mouseUpPos : _mouseDownPos))
+            : _mouseUpPos;
         float total = horizontal ? outer.w : outer.h;
         float avail = fmaxf(1.0f, total - effThick);
         float pos = horizontal
@@ -2621,6 +3035,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
 
     MfWidgetAnimState *st = [self stateForId:safeWid initVal:(isOpen ? 1.0f : 0.0f)];
     float prev = st->value;
+    BOOL wasVisible = (prev >= 0.02f);
     if (_reducedMotion) {
         st->value = isOpen ? 1.0f : 0.0f; st->vel = 0.0f;
     } else {
@@ -2718,12 +3133,15 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     float py = fmaxf(28.0f, fminf(vpH * 0.16f, (vpH - ph) * 0.5f));
     simd_float4 pr = simd_make_float4(px, py, pw, ph);
 
-    /* Scrim click dismissal */
-    if (isOpen && _mouseJustPressed && !ptInRect(_mouseDownPos, pr) && open) {
+    /* Scrim click dismissal (ignore opening-frame tap-to-click) */
+    if (isOpen && wasVisible && _mouseJustPressed && !_pressConsumed && !_releaseConsumed &&
+        !ptInRect(_mouseDownPos, pr) && open) {
         *open = NO;
-        _mouseJustPressed = NO;
+        _pressConsumed = YES;
+        _releaseConsumed = YES;
         _dragConsumedRelease = YES;
         if (_focusedInputId == searchHash) _focusedInputId = 0;
+        _needsAnim = YES;
     }
 
     /* Keyboard navigation (Up/Down/Return/Esc) intercepted before textInput */
@@ -3065,6 +3483,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     BOOL isOpen = open ? *open : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(isOpen ? 1.0f : 0.0f)];
     float prev = st->value;
+    BOOL wasVisible = (prev >= 0.01f);
     if (_reducedMotion) { st->value = isOpen ? 1.0f : 0.0f; st->vel = 0.0f; }
     else mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 24.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
@@ -3080,10 +3499,13 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
                    border:simd_make_float4(0) radius:0.0f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
     float dx = fromRight ? (vpW - width * a) : ((a - 1.0f) * width);
     simd_float4 dr = simd_make_float4(dx, 0, width, vpH);
-    if (isOpen && _mouseJustPressed && !ptInRect(_mouseDownPos, dr) && open) {
+    if (isOpen && wasVisible && _mouseJustPressed && !_pressConsumed && !_releaseConsumed &&
+        !ptInRect(_mouseDownPos, dr) && open) {
         *open = NO;
-        _mouseJustPressed = NO;
+        _pressConsumed = YES;
+        _releaseConsumed = YES;
         _dragConsumedRelease = YES;
+        _needsAnim = YES;
     }
     if (!_highContrast) {
         simd_float4 blurTint = _theme.dark ? mf_rgba(0x0B1324, 0.68f) : mf_rgba(0xF8FAFC, 0.76f);
@@ -3113,6 +3535,7 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     BOOL isOpen = open ? *open : NO;
     MfWidgetAnimState *st = [self stateForId:wid initVal:(isOpen ? 1.0f : 0.0f)];
     float prev = st->value;
+    BOOL wasVisible = (prev >= 0.02f);
     if (_reducedMotion) { st->value = isOpen ? 1.0f : 0.0f; st->vel = 0.0f; }
     else mf_spring_critical_step(&st->value, &st->vel, isOpen ? 1.0f : 0.0f, 28.0f, _dt);
     if (fabsf(st->value - prev) > 0.001f || fabsf(st->vel) > 0.01f) _needsAnim = YES;
@@ -3129,10 +3552,13 @@ static void mf_ui_format_bytes(size_t bytes, char *out, size_t cap) {
     float sc = 0.92f + 0.08f * a;
     float mw = sz.x * sc, mh = sz.y * sc;
     simd_float4 mr = simd_make_float4((vpW - mw) * 0.5f, (vpH - mh) * 0.5f, mw, mh);
-    if (isOpen && _mouseJustPressed && !ptInRect(_mouseDownPos, mr) && open) {
+    if (isOpen && wasVisible && _mouseJustPressed && !_pressConsumed && !_releaseConsumed &&
+        !ptInRect(_mouseDownPos, mr) && open) {
         *open = NO;
-        _mouseJustPressed = NO;
+        _pressConsumed = YES;
+        _releaseConsumed = YES;
         _dragConsumedRelease = YES;
+        _needsAnim = YES;
     }
     if (!_highContrast) {
         MfRectStyle sh = {
@@ -3714,20 +4140,23 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
     /* Handle focus activation & blur */
     if (_mouseJustPressed && (!_overlayActivePrev || _overlayMode)) {
-        BOOL pressOuter = [self hitTestPoint:_mouseDownPos rect:r];
+        BOOL pressOuter = !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:r];
         if (pressOuter) {
             _focusedInputId = h;
             _focusedCodeEditorId = h;
             ed->blink_t = 0.0f;
+            _needsAnim = YES;
         } else if (_focusedInputId == h) {
             _focusedInputId = 0;
             if (_focusedCodeEditorId == h) _focusedCodeEditorId = 0;
+            _needsAnim = YES;
         }
     }
     if (mf_a11y_consume_activation(&_a11y, h)) {
         _focusedInputId = h;
         _focusedCodeEditorId = h;
         ed->blink_t = 0.0f;
+        _needsAnim = YES;
     }
     BOOL isFocused = (_focusedInputId == h);
     if (isFocused) _focusedCodeEditorId = h;
@@ -3752,9 +4181,26 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                                     contentSize:simd_make_float2(estContentW, totalH)
                                           state:scroll];
 
-    /* Pointer click-to-place cursor, shift-click & drag-to-select */
-    BOOL clickInCode = _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:codeRect] && !sa.is_scrolling;
+    /* Pointer click-to-place cursor, shift-click & drag-to-select (works even while scroll coasting) */
+    BOOL clickInCode = _mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:codeRect];
     if (clickInCode) {
+        /* Arrest any coasting momentum when tapping to place caret */
+        MfScrollView *activeSv = scroll;
+        if (!activeSv) {
+            uint64_t sh = mf_fnv1a(scrollWid, strlen(scrollWid), 0x5C8011ULL);
+            activeSv = [self _internalScrollViewForHash:sh viewportW:innerRect.z viewportH:innerRect.w
+                                               contentW:estContentW contentH:totalH];
+        }
+        if (activeSv) {
+            activeSv->vx = 0.0f;
+            activeSv->vy = 0.0f;
+            activeSv->has_target_x = false;
+            activeSv->has_target_y = false;
+            if (activeSv->x >= 0.0f && activeSv->x <= sa.max_scroll_x &&
+                activeSv->y >= 0.0f && activeSv->y <= sa.max_scroll_y) {
+                activeSv->active = false;
+            }
+        }
         BOOL shiftHeld = (([NSEvent modifierFlags] & NSEventModifierFlagShift) != 0);
         float docY = (float)_mouseDownPos.y - (innerRect.y + textPadY) + sa.scroll_y;
         int32_t clickLine = (int32_t)floorf(docY / lineH);
@@ -3768,6 +4214,7 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
             mf_textbuf_set_cursor(buffer, lStart + relByte, shiftHeld ? true : false);
             mf_textbuf_break_undo_group(buffer);
+            _pressConsumed = YES;
             if (_mouseDown) {
                 _activeDragId = h;
             } else {
@@ -3786,12 +4233,16 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                     }
                 }
                 _dragConsumedRelease = YES;
+                _releaseConsumed = YES;
             }
             ed->blink_t = 0.0f;
             _needsAnim = YES;
         }
-    } else if (_activeDragId == h && _mouseDown) {
-        float docY = (float)_mouse.y - (innerRect.y + textPadY) + sa.scroll_y;
+    } else if ((_activeDragId == h && _mouseDown) ||
+               (_releasedDragId == h && _mouseJustReleased && !_releaseConsumed)) {
+        BOOL isReleaseFrame = !(_activeDragId == h && _mouseDown);
+        NSPoint dragPt = isReleaseFrame ? _mouseUpPos : _mouse;
+        float docY = (float)dragPt.y - (innerRect.y + textPadY) + sa.scroll_y;
         int32_t dragLine = (int32_t)floorf(docY / lineH);
         if (dragLine < 0) dragLine = 0;
         if ((uint32_t)dragLine >= lineCount) dragLine = (int32_t)(lineCount - 1u);
@@ -3799,9 +4250,10 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         size_t lStart = 0, lLen = 0;
         if (mf_textbuf_line_range(buffer, (uint32_t)dragLine, &lStart, &lLen)) {
             size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, _codeLineBuf, sizeof(_codeLineBuf));
-            float relX = (float)_mouse.x - codeOriginX + sa.scroll_x;
+            float relX = (float)dragPt.x - codeOriginX + sa.scroll_x;
             size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
             mf_textbuf_set_cursor(buffer, lStart + relByte, true);
+            if (isReleaseFrame) _releaseConsumed = YES;
             ed->blink_t = 0.0f;
             _needsAnim = YES;
         }
@@ -5542,7 +5994,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     if (hovPort >= 0 || hovNode >= 0) _anyHover = YES;
 
     /* Interactive wire drag & node drag handling */
-    BOOL pressInCanvas = _mouseJustPressed && [self hitTestPoint:_mouseDownPos rect:r];
+    BOOL pressInCanvas = _mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:r];
     if (pressInCanvas) {
         float px = (float)_mouseDownPos.x - r.x;
         float py = (float)_mouseDownPos.y - r.y;
@@ -5552,16 +6004,19 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
             graph->ports[pressPort].alive && graph->ports[pressPort].dir == MF_PORT_OUTPUT) {
             _graphWireWid = h;
             _graphWireFromPort = pressPort;
+            _pressConsumed = YES;
             if (_mouseDown) {
                 _activeDragId = wireDragId;
             } else {
                 _dragConsumedRelease = YES;
+                _releaseConsumed = YES;
             }
             _needsAnim = YES;
         } else if (pressNode >= 0 && (uint32_t)pressNode < MF_GRAPH_MAX_NODES && graph->nodes[pressNode].alive) {
             for (uint32_t i = 0; i < MF_GRAPH_MAX_NODES; i++) {
                 if (graph->nodes[i].alive) graph->nodes[i].selected = ((int32_t)i == pressNode);
             }
+            _pressConsumed = YES;
             if (_mouseDown) {
                 _graphDragWid = h;
                 _graphDragNodeId = pressNode;
@@ -5570,21 +6025,28 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
                 _activeDragId = h;
             } else {
                 _dragConsumedRelease = YES;
+                _releaseConsumed = YES;
             }
             _needsAnim = YES;
         }
     }
 
-    if (_graphDragWid == h && _activeDragId == h && _mouseDown &&
+    BOOL nodeDragging = (_graphDragWid == h && _activeDragId == h && _mouseDown);
+    BOOL nodeReleased = (_graphDragWid == h && _releasedDragId == h && _mouseJustReleased && !_releaseConsumed);
+    if ((nodeDragging || nodeReleased) &&
         _graphDragNodeId >= 0 && (uint32_t)_graphDragNodeId < MF_GRAPH_MAX_NODES &&
         graph->nodes[_graphDragNodeId].alive) {
+        NSPoint samplePt = nodeDragging ? _mouse : _mouseUpPos;
+        float sgx = (float)samplePt.x - r.x;
+        float sgy = (float)samplePt.y - r.y;
         MfGraphNode *dn = &graph->nodes[_graphDragNodeId];
-        dn->x = fmaxf(6.0f, fminf(fmaxf(6.0f, r.z - dn->w - 6.0f), gx - _graphDragOffX));
-        dn->y = fmaxf(6.0f, fminf(fmaxf(6.0f, r.w - dn->h - 6.0f), gy - _graphDragOffY));
+        dn->x = fmaxf(6.0f, fminf(fmaxf(6.0f, r.z - dn->w - 6.0f), sgx - _graphDragOffX));
+        dn->y = fmaxf(6.0f, fminf(fmaxf(6.0f, r.w - dn->h - 6.0f), sgy - _graphDragOffY));
+        if (nodeReleased) _releaseConsumed = YES;
         _needsAnim = YES;
     }
 
-    if (_graphWireWid == h && _graphWireFromPort >= 0 && _mouseJustReleased) {
+    if (_graphWireWid == h && _graphWireFromPort >= 0 && _mouseJustReleased && !_releaseConsumed) {
         float rx = (float)_mouseUpPos.x - r.x;
         float ry = (float)_mouseUpPos.y - r.y;
         int32_t targetPort = mf_graph_hit_port(graph, rx, ry, 15.0f);
@@ -5601,6 +6063,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
             }
             _needsAnim = YES;
         }
+        _releaseConsumed = YES;
         _graphWireFromPort = -1;
         _graphWireWid = 0;
     }
@@ -5820,21 +6283,76 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     BOOL shiftHeld  = (mods & NSEventModifierFlagShift) != 0;
     BOOL altHeld    = (mods & NSEventModifierFlagOption) != 0;
     BOOL cmdHeld    = (mods & NSEventModifierFlagCommand) != 0;
+    BOOL ctrlHeld   = (mods & NSEventModifierFlagControl) != 0;
     BOOL middleDown = ([NSEvent pressedMouseButtons] & (1u << 2)) != 0;
     BOOL spacePan   = (_focusedInputId == 0) &&
                       CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState, (CGKeyCode)49);
 
-    /* 1. Scroll-Wheel / Trackpad Zoom-to-Cursor (blocked when overlays active) */
-    if (hovered && _hasScrollEvent && !overlayBlocked) {
-        if (fabsf(_scrollDeltaY) > 0.0001f) {
-            float clampedDy = fmaxf(-12.0f, fminf(12.0f, _scrollDeltaY));
-            float zoomFactor = expf(clampedDy * 0.045f);
-            mf_canvas_zoom_at(canvas, (float)_mouse.x, (float)_mouse.y,
-                              r.x, r.y, r.z, r.w, zoomFactor);
+    if (!overlayBlocked && _activeScrollGestureWid == h) {
+        _activeScrollSeenFrame = YES;
+    }
+
+    /* 1a. Trackpad Pinch-to-Zoom (magnifyWithEvent:) */
+    if (!overlayBlocked && _hasMagnifyEvent && [self hitTestPoint:_magnifyPos rect:r]) {
+        float clampedMag = fmaxf(-0.6f, fminf(0.6f, _magnifyDelta));
+        if (fabsf(clampedMag) > 0.0001f) {
+            mf_canvas_zoom_at(canvas, (float)_magnifyPos.x, (float)_magnifyPos.y,
+                              r.x, r.y, r.z, r.w, expf(clampedMag));
             _needsAnim = YES;
-        } else if (fabsf(_scrollDeltaX) > 0.0001f && !cmdHeld) {
-            mf_canvas_pan_by(canvas, _scrollDeltaX * 4.0f, 0.0f);
-            _needsAnim = YES;
+        }
+        _magnifyDelta = 0.0f;
+        _hasMagnifyEvent = NO;
+    }
+
+    /* 1b. Native Trackpad 2D Pan / Cmd-Zoom & Mouse-Wheel Zoom-to-Cursor */
+    BOOL scrollTargeted = !overlayBlocked && _hasScrollEvent &&
+                          ((_activeScrollGestureWid == h) ||
+                           (_activeScrollGestureWid == 0 && [self hitTestPoint:_scrollPos rect:r]));
+    if (scrollTargeted) {
+        if (_scrollHasRichEvent) {
+            if (_scrollGestureTouching || _scrollGestureEnded || _scrollGestureInMomentum || _scrollMomentumEnded) {
+                _activeScrollGestureWid = h;
+                _activeScrollSeenFrame = YES;
+            }
+            if (_scrollIsPrecise) {
+                /* Trackpad: Cmd/Ctrl + 2-finger scroll zooms smoothly (ignore momentum tail);
+                 * plain 2-finger scroll pans 1:1 in both X & Y simultaneously. */
+                if (cmdHeld || ctrlHeld) {
+                    if (!_scrollGestureInMomentum && !_scrollMomentumEnded && fabsf(_scrollDeltaY) > 0.0001f) {
+                        float clampedDy = fmaxf(-40.0f, fminf(40.0f, _scrollDeltaY));
+                        mf_canvas_zoom_at(canvas, (float)_scrollPos.x, (float)_scrollPos.y,
+                                          r.x, r.y, r.z, r.w, expf(clampedDy * 0.008f));
+                        _needsAnim = YES;
+                    }
+                } else if (fabsf(_scrollDeltaX) > 0.0001f || fabsf(_scrollDeltaY) > 0.0001f) {
+                    mf_canvas_pan_by(canvas, _scrollDeltaX, _scrollDeltaY);
+                    _needsAnim = YES;
+                }
+            } else {
+                /* Discrete notched mouse wheel: vertical notches zoom, horizontal tilt/Shift+wheel pans */
+                if (fabsf(_scrollDeltaY) > 0.0001f) {
+                    float clampedDy = fmaxf(-6.0f, fminf(6.0f, _scrollDeltaY));
+                    mf_canvas_zoom_at(canvas, (float)_scrollPos.x, (float)_scrollPos.y,
+                                      r.x, r.y, r.z, r.w, expf(clampedDy * 0.09f));
+                    _needsAnim = YES;
+                }
+                if (fabsf(_scrollDeltaX) > 0.0001f) {
+                    mf_canvas_pan_by(canvas, _scrollDeltaX * 24.0f, 0.0f);
+                    _needsAnim = YES;
+                }
+            }
+        } else {
+            /* Legacy API fallback without device metadata */
+            if (fabsf(_scrollDeltaY) > 0.0001f) {
+                float clampedDy = fmaxf(-12.0f, fminf(12.0f, _scrollDeltaY));
+                mf_canvas_zoom_at(canvas, (float)_scrollPos.x, (float)_scrollPos.y,
+                                  r.x, r.y, r.z, r.w, expf(clampedDy * 0.025f));
+                _needsAnim = YES;
+            }
+            if (fabsf(_scrollDeltaX) > 0.0001f && !cmdHeld) {
+                mf_canvas_pan_by(canvas, _scrollDeltaX, 0.0f);
+                _needsAnim = YES;
+            }
         }
         _scrollDeltaX = 0.0f;
         _scrollDeltaY = 0.0f;
@@ -5843,6 +6361,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
 
     /* 2. Coalesced Sub-Frame Pointer Input (zero single-click drops, Force Touch pressure) */
     if (!overlayBlocked) {
+        BOOL canvasPressBlocked = _pressConsumed;
         const MfPointerSample *samples = NULL;
         uint32_t sampleCount = [self pointerSamples:&samples];
 
@@ -5853,7 +6372,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
             if (s.kind == 1u) { /* Mouse Down */
                 NSPoint downPt = NSMakePoint(s.x, s.y);
                 BOOL insideDown = [self hitTestPoint:downPt rect:r];
-                if (insideDown && (_activeDragId == 0 || _activeDragId == h)) {
+                if (!canvasPressBlocked && insideDown && (_activeDragId == 0 || _activeDragId == h)) {
                     /* Finalize any stale active stroke before starting fresh */
                     if (_canvasActiveWid == h && _canvasDragMode == 1 && mf_canvas_has_active_stroke(canvas)) {
                         if (mf_canvas_stroke_end(canvas)) res.stroke_committed = true;
@@ -5863,8 +6382,9 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
                         _canvasActiveWid = h;
                         _canvasDragMode = 3;
                         _canvasLastPanPt = downPt;
+                        _pressConsumed = YES;
                         if (_mouseDown) _activeDragId = h;
-                        else _dragConsumedRelease = YES;
+                        else { _dragConsumedRelease = YES; _releaseConsumed = YES; }
                         _needsAnim = YES;
                     } else if (effBrush.tool == MF_CANVAS_TOOL_ERASER) {
                         float wx = 0.0f, wy = 0.0f;
@@ -5880,8 +6400,9 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
                         _canvasActiveWid = h;
                         _canvasDragMode = 2;
                         _canvasLastSamplePt = downPt;
+                        _pressConsumed = YES;
                         if (_mouseDown) _activeDragId = h;
-                        else _dragConsumedRelease = YES;
+                        else { _dragConsumedRelease = YES; _releaseConsumed = YES; }
                     } else {
                         float wx = 0.0f, wy = 0.0f;
                         if (mf_canvas_screen_to_world(canvas, s.x, s.y, r.x, r.y, r.z, r.w, &wx, &wy)) {
@@ -5891,8 +6412,9 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
                                 _canvasDragMode = 1;
                                 _canvasLastSamplePt = downPt;
                                 _canvasLastPressure = p;
+                                _pressConsumed = YES;
                                 if (_mouseDown) _activeDragId = h;
-                                else _dragConsumedRelease = YES;
+                                else { _dragConsumedRelease = YES; _releaseConsumed = YES; }
                                 _needsAnim = YES;
                             }
                         }

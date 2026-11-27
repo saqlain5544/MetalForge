@@ -108,6 +108,46 @@ typedef struct {
     simd_float4 color;     /* Straight RGBA color in [0, 1] */
 } MfVecVertex;
 
+/* 576-byte 16-byte-aligned CSS Box/Shadow/Gradient/Border/Backdrop uniform block (matches mf_shaders.metal 1:1) */
+typedef struct {
+    simd_float4x4 world_matrix;
+    simd_float4   rect;
+    simd_float4   radii;
+    simd_float4   border_widths;
+    simd_float4   border_styles;
+    simd_float4   border_colors[4];
+    simd_float4   bg_color;
+    simd_float4   grad_params;
+    simd_float4   grad_extra;
+    simd_float4   grad_colors[8];
+    simd_float4   grad_pos_03;
+    simd_float4   grad_pos_47;
+    simd_float4   shadow_params;
+    simd_float4   shadow_offset;
+    simd_float4   clip_params;
+    simd_float4   clip_meta;
+    simd_float4   rclip_rect;
+    simd_float4   rclip_params;
+    simd_float4x4 filter_matrix;
+    simd_float4   filter_bias;
+} MfCssBoxUniforms;
+
+/* 288-byte 16-byte-aligned CSS Image/Text quad uniform block (matches mf_shaders.metal 1:1) */
+typedef struct {
+    simd_float4x4 world_matrix;
+    simd_float4   dest_rect;
+    simd_float4   box_rect;
+    simd_float4   radii;
+    simd_float4   uv_rect;
+    simd_float4   params;
+    simd_float4   clip_params;
+    simd_float4   clip_meta;
+    simd_float4   rclip_rect;
+    simd_float4   rclip_params;
+    simd_float4x4 filter_matrix;
+    simd_float4   filter_bias;
+} MfCssImageUniforms;
+
 static inline MfVecVertex mf_vec_vertex(simd_float2 pos, simd_float4 color, float edgeAA) {
     MfVecVertex v;
     v.pos = pos;
@@ -140,6 +180,8 @@ static inline simd_float4 mf_no_clip(void) {
 - (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt;
 - (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt;
 - (void)metalContext:(MFMetalContext *)ctx scrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt;
+- (void)metalContext:(MFMetalContext *)ctx scrollWithEvent:(NSEvent *)event at:(NSPoint)pt;
+- (void)metalContext:(MFMetalContext *)ctx magnify:(CGFloat)magnification at:(NSPoint)pt;
 - (void)metalContext:(MFMetalContext *)ctx keyDownWithEvent:(NSEvent *)event;
 @end
 
@@ -167,6 +209,7 @@ static inline simd_float4 mf_no_clip(void) {
 
 - (instancetype)initWithView:(MFMetalView *)view;
 - (void)wake;
+- (void)clearMouseDown;
 - (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;
 
 /* Hardware Metal Scissor & Rounded-Corner SDF Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */
@@ -217,6 +260,21 @@ static inline simd_float4 mf_no_clip(void) {
 - (void)drawTextClipped:(const char *)utf8 x:(float)x y:(float)y maxWidth:(float)maxW
                    font:(MfFontKind)fk size:(float)sz bold:(BOOL)bold color:(simd_float4)color
                   alpha:(float)alpha overlay:(BOOL)overlay;
+
+/* GPU Image Texture Cache (RGBA8 / CGImage / NSImage / File -> uint32_t imageId) */
+- (uint32_t)createImageFromRGBA8:(const uint8_t *)rgba width:(uint32_t)w height:(uint32_t)h;
+- (uint32_t)createImageFromCGImage:(CGImageRef)cgImage;
+- (uint32_t)createImageFromNSImage:(NSImage *)image;
+- (uint32_t)loadImageFromFile:(NSString *)path;
+- (void)releaseImage:(uint32_t)imageId;
+- (BOOL)imageSizeForId:(uint32_t)imageId outWidth:(float *)outW outHeight:(float *)outH;
+- (id<MTLTexture>)textureForImageId:(uint32_t)imageId;
+
+/* Ordered General CSS GPU Pipeline Submission (Boxes, Shadows, Multi-Stop Gradients, Images, Backdrop Blur) */
+- (void)submitCssBox:(const MfCssBoxUniforms *)box blendMode:(uint8_t)blendMode overlay:(BOOL)overlay;
+- (void)submitCssImage:(const MfCssImageUniforms *)img texture:(id<MTLTexture>)tex blendMode:(uint8_t)blendMode overlay:(BOOL)overlay;
+- (void)submitCssImage:(const MfCssImageUniforms *)img imageId:(uint32_t)imageId blendMode:(uint8_t)blendMode overlay:(BOOL)overlay;
+- (void)submitCssBackdrop:(const MfCssBoxUniforms *)box blurPx:(float)blurPx overlay:(BOOL)overlay;
 
 /* Headless Offscreen GPU Snapshot to Retina PNG (for visual regression tests) */
 - (BOOL)renderSnapshotToPng:(NSString *)pngPath width:(int)ptW height:(int)ptH dt:(float)dt time:(double)nowSec;

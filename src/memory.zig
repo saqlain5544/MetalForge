@@ -8,8 +8,8 @@ pub const APPLE_CACHELINE: usize = 128;
 pub const VERSION_MAJOR: u32 = 5;
 pub const VERSION_MINOR: u32 = 0;
 pub const VERSION_PATCH: u32 = 0;
-pub const VERSION_STRING: [:0]const u8 = "5.0.0";
-pub const ABI_VERSION: u32 = 50000;
+pub const VERSION_STRING: [:0]const u8 = "6.0.0";
+pub const ABI_VERSION: u32 = 60000;
 
 const SLAB_HEAD_CANARY: u64 = 0x4D46_534C_4142_4844; // "MFSLABHD"
 const SLAB_TAIL_CANARY: u64 = 0x4D46_534C_4142_544C; // "MFSLABTL"
@@ -1314,6 +1314,6 @@ test "SmallBlockPool segregated 6-class O(1) alloc/free, canary detection, poiso
     try std.testing.expectEqual(@as(u32, 0), st_end.live_blocks);
     try std.testing.expectEqual(@as(usize, 0), st_end.live_bytes);
     try std.testing.expectEqual(@as(usize, 0), st_end.live_class_bytes);
-    try std.testing.expectEqual(@as(u32, 50000), mf_abi_version());
-    try std.testing.expectEqualStrings("5.0.0", std.mem.span(mf_version_string()));
+    try std.testing.expectEqual(@as(u32, 60000), mf_abi_version());
+    try std.testing.expectEqualStrings("6.0.0", std.mem.span(mf_version_string()));
 }

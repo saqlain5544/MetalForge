@@ -1,13 +1,21 @@
-# MetalForge v5.0.0 Production — OKLCH Color, ARM64 NEON ASM, 128B Cache-Line Engine, Geometry/XPBD, SVGs, Charts, Pro Audio & Any-Style UI
+# MetalForge v6.0.0 Production — Zero-GC HTML+CSS Grid Web Engine, OKLCH Color, ARM64 NEON ASM, Geometry/XPBD, SVGs, Charts, Pro Audio & Any-Style UI
 
-**A zero-dependency, production-packaged, pure-native macOS Apple Silicon framework written in Zig 0.17 + ARM64 NEON Assembly + Objective-C + Metal Shading Language — combining Björn Ottosson's OKLCH Perceptual Color Engine, 5 hand-tuned Mach-O ARM64 NEON assembly kernels (up to 133.8 GB/s), a 128-byte Apple Silicon L2 cache-line memory & lock-free concurrency engine, Computational Geometry & 2D BVH/XPBD physics, an infinite-zoom Native GPU Drawing Canvas, Zero-Alloc SVG & 1M-point Charts/FFT/DAG Node-Graphs, Production Multi-Bus Pro Audio DSP, 2-Pass CSS Flexbox, a GPU Code Editor, and a crash-free Any-Style UI kit.**
+**A zero-dependency, production-packaged, pure-native macOS Apple Silicon framework written in Zig 0.17 + ARM64 NEON Assembly + Objective-C + Metal Shading Language — combining a Zero-GC Declarative HTML + CSS Grid Level 2 + Knuth-Plass Auto-Wrapping Web UI Engine (zero JavaScript, zero browser, zero GC), Björn Ottosson's OKLCH Perceptual Color Engine, 5 hand-tuned Mach-O ARM64 NEON assembly kernels (up to 133.8 GB/s), a 128-byte Apple Silicon L2 cache-line memory & lock-free concurrency engine, Computational Geometry & 2D BVH/XPBD physics, an infinite-zoom Native GPU Drawing Canvas, Zero-Alloc SVG & 1M-point Charts/FFT/DAG Node-Graphs, Production Multi-Bus Pro Audio DSP, 2-Pass CSS Flexbox, a GPU Code Editor, and a crash-free Any-Style UI kit.**
 
-Build almost any desktop application — DAWs, vector design tools, CAD/physics editors, financial terminals, IDEs, node editors, or hardware control surfaces — in **any visual style** (Liquid Glass, Neobrutalist, Cyberpunk HUD, Swiss Minimal, Tactile Hardware, WCAG AAA, or seed-generated OKLCH themes). Zero Electron. Zero WebView. Zero SwiftUI overhead. Zero per-frame heap churn. Sub-millisecond GPU frames with automatic 0% idle sleep.
+Build almost any desktop application — web-grade SaaS dashboards, DAWs, vector design tools, CAD/physics editors, financial terminals, IDEs, node editors, or hardware control surfaces — using **declarative HTML + CSS + pure Zig/C callbacks** OR **immediate-mode Any-Style widgets** (Liquid Glass, Neobrutalist, Cyberpunk HUD, Swiss Minimal, Tactile Hardware, WCAG AAA, or seed-generated OKLCH themes). Zero Electron. Zero WebView. Zero JavaScript GC pauses. Sub-millisecond GPU frames with automatic 0% idle sleep.
 
 ---
 
-## MetalForge v5.0.0 Production Highlights
+## MetalForge v6.0.0 Production Highlights
 
+- **Zero-GC Declarative HTML + CSS DOM & Auto-Wrapping Engine (`src/dom.zig` + `src/css_parser.zig` + `include/mf_dom.h` + `src/mf_dom_metal.m`)** — Full web-style UI authoring compiled natively in Zig/C with zero GC and zero JavaScript:
+  - **Single-Pass HTML & CSS Parsers**: Parse `<style>` sheets (compound selectors `.nav-tab.active`, `:hover`/`:active`/`:focus`, `:root` `var(--token)` custom properties, `@media (prefers-color-scheme)` & viewport breakpoints, `@keyframes`) and declarative HTML (`<div>`, `<section>`, `<h1>`–`<h6>`, `<p>`, `<span>`, `<blockquote>`, `<pre>`, `<badge>`, `<img>`, `<button>`, `<input>`, `<textarea>`, `<checkbox>`, `<switch>`, `<slider>`, `<progress>`, `<scroll>`) directly into a flat SoA Zig arena.
+  - **Automatic Overflow Wrapping & Container Reflow**: Knuth-Plass dynamic-programming optimal line breaking + automatic word and UTF-8 grapheme-cluster mid-word breaking (`overflow-wrap: break-word`), inline-block flow wrapping, justified spacing, `-webkit-line-clamp` + ellipsis, and analytical wavy/dashed/dotted/double `text-decoration` via CoreText + O(1) LRU Retina texture cache.
+  - **W3C Event Runtime & Embedded `MFDomHost`**: Capture/target/bubble pointer, scroll, focus, and keyboard dispatch directly into pure Zig/C callbacks (`mf_dom_on`). `MFDomHost` works both as a standalone `MFMetalSceneDelegate` and embedded inside any sub-rectangle of a larger app (`updateAndRenderInRect:dark:dt:time:` with hardware scissor clipping, live Dark/Light `@media` sync, and `lastLayoutUs` telemetry).
+- **General CSS Styling, Grid Level 2 & 3D GPU Pipeline (`src/css*.zig` + `include/mf_css.h` + `src/mf_css_metal.m` + `src/mf_shaders.metal`)**:
+  - **CSS Grid Level 2 & Positioning**: `minmax()`, `repeat()`, `auto-fit`/`auto-fill`, iterative `fr` water-filling, `span`, explicit/dense placement, `aspect-ratio`, Retina pixel snapping (**512-node Grid solve in ~180 µs/frame**), plus `static`/`relative`/`absolute`/`fixed`/`sticky` stacking contexts.
+  - **Analytical GPU CSS Shaders (`mf_css_vs` / `mf_css_fs`)**: Independent 4-corner SDF + Apple G2 Superellipse squircles (`corner-squircle`), Evan Wallace analytical Gaussian `erf()` outer & inset box shadows, multi-stop (≤8) linear/radial/conic Oklab & sRGB gradients + IGN dithering, per-side dashed/dotted/double borders & outlines, `clip-path`, 4×4 GPU CSS `filter` color matrix, Dual-Kawase `backdrop-filter: blur()`, 3D projective `mat4` transforms with Thomas decomposition + quaternion SLERP (**0.11 µs/op**), and a GPU Image Texture Cache (`createImageFromRGBA8/CGImage/NSImage`, `loadImageFromFile:`).
+  - **Phase-Aware macOS Trackpad Momentum Scroll & Fast-Tap Input (`src/mf_metal.m`, `src/mf_ui.m`, `src/anim.zig`)**: Native `NSEventPhase` + `momentumPhase` scroll physics preventing rubber-band fighting and stray overscroll, paired with reliable trackpad tap-to-click registration.
 - **Björn Ottosson Perceptual OKLCH Color Engine (`src/oklch.zig` + `include/mf_oklch.h` + `src/mf_shaders.metal`)** — Zero-heap, NaN/Inf/NULL-proof perceptual color math across both CPU and GPU:
   - **Constant-`L`/`H` Halley-Newton sRGB Gamut Clipping (`mf_oklch_gamut_clip`)**: Analytic cusp intersection + Halley-Newton refinement clamps out-of-gamut chroma strictly onto the exact sRGB boundary with zero hue shifts (**12.21 M ops/s**, **81.87 ns/op** for full Halley gamut clip + sRGB conversion).
   - **APCA-W3 (0.0.98G-4g) & WCAG 2.1 Contrast Solvers**: Exact perceptual lightness contrast `Lc` (`[-108, +106]`, `mf_oklch_contrast_apca`), WCAG 2.1 luminance ratios (`[1, 21]`, `mf_oklch_contrast_wcag`), and binary-search lightness adjustment (`mf_oklch_ensure_contrast`) that guarantees target WCAG ratios while preserving hue and chroma.
@@ -41,11 +49,12 @@ Build almost any desktop application — DAWs, vector design tools, CAD/physics 
 
 ---
 
-## MetalForge v5.0 vs. GPUI & Tauri
+## MetalForge v6.0 vs. GPUI & Tauri
 
-| Capability | MetalForge v5.0.0 | GPUI (Zed) | Tauri v2 (WebView) |
+| Capability | MetalForge v6.0.0 | GPUI (Zed) | Tauri v2 (WebView) |
 |---|---|---|---|
 | **Core Stack** | Zig 0.17 + ARM64 NEON ASM + ObjC + Metal (zero deps) | Rust + Metal / Vulkan / DX12 | Rust backend + WKWebView (HTML/CSS/JS) |
+| **Declarative Web UI & Layout** | **Zero-GC HTML + CSS DOM**, **CSS Grid L2** (**~180 µs / 512 nodes**), **Knuth-Plass auto-wrapping**, **3D projective transforms**, **analytical `erf()` shadows & squircles**, **pure Zig/C events (0 B GC)** | Imperative Rust `div()` builder (Flexbox/Taffy) | Full browser engine (high RAM + JS GC pauses) |
 | **Perceptual Color & Shaders** | **Björn Ottosson OKLCH + Halley gamut clip** (**12.21 M ops/s**), **APCA-W3 & WCAG 2.1**, **GPU Oklab gradients + Mode 15 OKLCH Wheel** | sRGB/HSLA tokens | CSS `oklch()` (browser layout/repaint cost) |
 | **ARM64 Hardware Acceleration** | **5 hand-tuned Mach-O ARM64 NEON ASM kernels** (**up to 133.8 GB/s**), **128B L2 cache-line allocators/deques**, **O(N) LSD Radix Sort** (**317.6 M pairs/s**) | Rust LLVM auto-vectorization | JS/WASM VM overhead |
 | **Geometry, Spatial & Physics** | Built-in **2D BVH** (**59 ns query / 118 ns raycast**), **Shewchuk `orient2d`**, **Convex Hull**, **RDP**, **One-Euro Filter**, **XPBD** (**1.39 µs/step**) | External crates | JS physics/geometry libs (GC pauses) |
@@ -55,9 +64,9 @@ Build almost any desktop application — DAWs, vector design tools, CAD/physics 
 
 ---
 
-## Apple Silicon Benchmarks (v5.0.0 ReleaseFast)
+## Apple Silicon Benchmarks (v6.0.0 ReleaseFast)
 
-Verified with `zig build bench -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`, Zig 0.17.0) on Apple Silicon across all 22 benchmark suites (`[1]`–`[22]`):
+Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`, Zig 0.17.0) on Apple Silicon:
 
 | ID | Benchmark | Workload | Throughput / Result | Latency |
 |---|---|---|---|---|
@@ -85,6 +94,8 @@ Verified with `zig build bench -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`,
 | `[20]` | **O(N) 4-Pass LSD Radix Sort** | 100,000 random `u32` key/payload pairs × 60 sorts | **317.6 M pairs/s** | **0.315 ms / sort** |
 | `[21]` | **Flat 2D BVH (1,000 items)** | 1,000 builds, 50,000 rect queries, 50,000 slab raycasts | **25.85 µs build** · **59 ns query** · **118 ns raycast** | 0.059 µs / 0.118 µs |
 | `[22]` | **XPBD 2D Elastic Physics** | 16-link pinned chain × 8 substeps × 20,000 steps | **721,845 steps/s** | **1.39 µs / step** |
+| `[CSS]` | **CSS Grid Level 2 + 3D Mat4 SLERP** | 512-node Grid solve + Thomas 3D matrix decompose/SLERP | **5,650 solves/s** · **9.0 M SLERP/s** | **177 µs / solve** · **0.11 µs / op** |
+| `[DOM]` | **Retained HTML/CSS DOM + Text Wrap** | 201-node cascade + CSS Grid + Knuth-Plass auto-wrap (0 B GC) | **1,448 full solves/s** (0.46 ms GPU encode) | **690 µs / solve** |
 
 ---
 
@@ -96,22 +107,22 @@ Verified with `zig build bench -Doptimize=ReleaseFast` (`clang -O3 -arch arm64`,
 
 ### Build, Verify, Benchmark & Launch Studio
 ```bash
-# Run everything: Zig unit tests + all 12 C-ABI suites (-Werror) + Showcase & Studio Retina GPU snapshots
+# Run everything: Zig unit tests + all 17 C/ObjC suites (-Werror) + Showcase & 15 Studio Retina GPU snapshots
 zig build verify-all -Doptimize=ReleaseFast
 
-# Build and launch MetalForge Studio (interactive native macOS companion app)
+# Build and launch MetalForge Studio (9-tab interactive native macOS companion app, incl. Tab 9 HTML+CSS Web UI)
 zig build companion -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeStudio
 
-# Headless offscreen Retina GPU snapshot verification for MetalForge Studio
+# Headless offscreen Retina GPU snapshot verification for MetalForge Studio (15 Retina PNGs)
 zig build verify-companion -Doptimize=ReleaseFast
 
 # Build and launch the interactive Showcase app
 zig build showcase -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeShowcase
 
-# Run all 12 C-ABI integration test suites (clang -O2 -Wall -Wextra -Werror)
+# Run all 17 C/ObjC integration test suites (clang -O2 -Wall -Wextra -Werror)
 zig build test-c
 
-# Run all 22 ReleaseFast microbenchmarks ([1]-[22])
+# Run all ReleaseFast core microbenchmarks
 zig build bench -Doptimize=ReleaseFast
 
 # Build unified static archive (build/libmetalforge.a) for C / Objective-C / Swift apps
@@ -120,7 +131,7 @@ make lib
 
 ### Installing & Consuming via `make install` + `pkg-config`
 
-MetalForge v5.0.0 installs its unified static archive (`libmetalforge.a`), all headers (`include/metalforge/*.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
+MetalForge v6.0.0 installs its unified static archive (`libmetalforge.a`), all 28 headers (`include/metalforge/*.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
 
 ```bash
 # Install to /usr/local (override PREFIX or DESTDIR as needed)
@@ -132,7 +143,7 @@ export PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig:${PKG_CONFIG_PATH}"
 
 # Validate pkg-config metadata and inspect flags
 pkg-config --validate metalforge
-pkg-config --modversion metalforge   # 5.0.0
+pkg-config --modversion metalforge   # 6.0.0
 pkg-config --cflags --libs metalforge
 ```
 
@@ -192,11 +203,25 @@ mf.audio.playPluck(60.0, 0.25, 0.72, -0.2, 0.55);
 ```
 
 ### Using in an Objective-C / Metal Project
-Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 21 C headers — including `mf_version.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h` and `mf_ui.h` under `__OBJC__`):
+Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 23 C headers — including `mf_version.h`, `mf_css.h`, `mf_dom.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h` under `__OBJC__`):
 ```objc
 // Runtime ABI check + optional lock-free safety fault hook
 NSCAssert(mf_abi_is_compatible(), @"MetalForge ABI mismatch");
 mf_safety_set_fault_callback(my_fault_logger, NULL);
+
+// Zero-GC Declarative HTML + CSS Grid Web UI (standalone OR embedded in any sub-rect)
+MFDomHost *webHost = [[MFDomHost alloc] initWithMetalContext:ctx];
+[webHost mountHTML:
+    @"<style>"
+     "  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; padding: 16px; }"
+     "  .card { background: oklch(0.22 0.02 258deg); border-radius: 14px; corner-squircle: 4.0; padding: 14px; }"
+     "</style>"
+     "<div class='grid'>"
+     "  <section class='card'><h3>Zero-GC DOM</h3><p>Auto-wrapping Knuth-Plass text!</p></section>"
+     "  <button id='cta'>Trigger Pure-C Callback</button>"
+     "</div>"];
+mf_dom_on(webHost.dom, mf_dom_get_by_id(webHost.dom, "cta"), MF_EVT_CLICK, on_click_c, user_ctx);
+[webHost updateAndRenderInRect:contentRect dark:YES dt:dt time:nowSec];
 
 // Re-skin Liquid Glass from any OKLCH seed hue & chroma
 MfThemeSpec seeded = mf_style_from_oklch_seed(255.0f, 0.22f, true, MF_STYLE_LIQUID_GLASS);
@@ -218,8 +243,8 @@ MfCanvasWidgetResult cr = [ui drawingCanvas:"studio_canvas" rect:canvasRect
 
 ## Documentation & Governance
 
-- [Architecture & GPU/ASM/DSP Pipeline Guide](docs/ARCHITECTURE.md)
-- [Complete v5.0.0 API Reference](docs/API_REFERENCE.md)
+- [Architecture & GPU/ASM/CSS/DOM/DSP Pipeline Guide](docs/ARCHITECTURE.md)
+- [Complete v6.0.0 API Reference](docs/API_REFERENCE.md)
 - [Changelog](CHANGELOG.md)
 - [Security & Memory Safety Policy](SECURITY.md)
 - [Contributing Guide](CONTRIBUTING.md)

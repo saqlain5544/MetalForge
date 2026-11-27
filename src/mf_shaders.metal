@@ -1023,3 +1023,484 @@ fragment float4 mf_vec_fs(MfVecOut in [[stage_in]],
     if (out_a <= 0.002f) discard_fragment();
     return float4(in.color.rgb * out_a, out_a);
 }
+
+/* =========================================================================
+ * 6. MetalForge General CSS GPU Rendering Pipelines
+ *    - Independent 4-corner SDF + Apple G2 Superellipse Squircle
+ *    - Evan Wallace Analytical Gaussian erf() Outer & Inset Box Shadows
+ *    - Multi-Stop (<=8) Linear / Radial / Conic Oklab & sRGB Gradients + IGN
+ *    - Per-Side Border Widths, Colors & Solid/Dashed/Dotted/Double Styles
+ *    - Full 4x4 Perspective-Correct Projective Transforms (2D & 3D)
+ *    - CSS Image Pipeline with Repeat, Pixelated Mode & 4x4 Filter Color Matrix
+ *    - Transformed 4-Corner Dual-Kawase Backdrop Filter Pipeline
+ * ========================================================================= */
+static inline float mf_erf_approx(float x) {
+    float s = sign(x);
+    float a = abs(x);
+    a = 1.0f + (0.278393f + (0.230389f + 0.078108f * (a * a)) * a) * a;
+    a *= a;
+    return s - s / (a * a);
+}
+
+static inline float mf_sd_rbox4(float2 p, float2 b, float4 radii, float squircle_n) {
+    /* radii: x=TL, y=TR, z=BR, w=BL */
+    float r_top = (p.x > 0.0f) ? radii.y : radii.x;
+    float r_bot = (p.x > 0.0f) ? radii.z : radii.w;
+    float r = (p.y > 0.0f) ? r_bot : r_top;
+    r = min(r, min(b.x, b.y));
+    float2 q = abs(p) - b + float2(r);
+    float2 qpos = max(q, float2(0.0f));
+    float corner_d;
+    if (squircle_n > 2.05f && r > 0.5f && (qpos.x > 0.0f || qpos.y > 0.0f)) {
+        float pn = clamp(squircle_n, 2.0f, 6.0f);
+        float2 u = qpos / r;
+        corner_d = pow(pow(u.x, pn) + pow(u.y, pn), 1.0f / pn) * r;
+    } else {
+        corner_d = length(qpos);
+    }
+    return corner_d + min(max(q.x, q.y), 0.0f) - r;
+}
+
+static inline float mf_shadow_gaussian_rbox(float2 p, float2 half_sz, float4 radii, float blur_radius) {
+    float2 b = max(half_sz, float2(0.001f));
+    float avg_r = clamp((radii.x + radii.y + radii.z + radii.w) * 0.25f, 0.0f, min(b.x, b.y));
+    if (blur_radius <= 0.5f) {
+        float d = mf_sd_rbox4(p, b, radii, 2.0f);
+        return 1.0f - smoothstep(-0.55f, 0.55f, d);
+    }
+    float sigma = max(0.5f, blur_radius * 0.5f);
+    float inv_s2 = 1.0f / (sigma * 1.41421356f);
+    float y0 = max(-b.y, p.y - 3.0f * sigma);
+    float y1 = min( b.y, p.y + 3.0f * sigma);
+    if (y1 <= y0) return 0.0f;
+    float step_y = (y1 - y0) * (1.0f / 6.0f);
+    float inv_2s2 = 1.0f / (2.0f * sigma * sigma);
+    float norm_y = 0.39894228f / sigma;
+    float acc = 0.0f;
+    for (int i = 0; i < 6; i++) {
+        float y = y0 + (float(i) + 0.5f) * step_y;
+        float dy_c = max(0.0f, abs(y) - (b.y - avg_r));
+        float inset_x = (avg_r > 0.01f && dy_c > 0.0f)
+            ? (avg_r - sqrt(max(0.0f, avg_r * avg_r - dy_c * dy_c)))
+            : 0.0f;
+        float hx = max(0.0f, b.x - inset_x);
+        float gx = 0.5f * (mf_erf_approx((p.x + hx) * inv_s2) - mf_erf_approx((p.x - hx) * inv_s2));
+        float gy = exp(-(p.y - y) * (p.y - y) * inv_2s2) * norm_y;
+        acc += gx * gy * step_y;
+    }
+    return clamp(acc, 0.0f, 1.0f);
+}
+
+static inline float mf_css_clip_path_alpha(float2 local_px, float2 half_sz, float4 clip_params, float2 clip_meta, float aa_w) {
+    /* clip_meta.x: kind (0=none, 1=inset, 2=circle, 3=ellipse), clip_meta.y: radius */
+    int kind = (int)round(clip_meta.x);
+    if (kind == 0) return 1.0f;
+    float2 sz = half_sz * 2.0f;
+    float2 p01 = (local_px + half_sz) / max(sz, float2(1.0f));
+    if (kind == 1) {
+        /* inset(top, right, bottom, left round radius) */
+        float2 cmin = -half_sz + float2(clip_params.w, clip_params.x);
+        float2 cmax =  half_sz - float2(clip_params.y, clip_params.z);
+        float2 ch = max((cmax - cmin) * 0.5f, float2(0.0f));
+        float2 cc = (cmin + cmax) * 0.5f;
+        float d = mf_sd_rbox(local_px - cc, ch, clip_meta.y);
+        return 1.0f - smoothstep(-aa_w, aa_w, d);
+    } else if (kind == 2) {
+        /* circle(r at cx cy) */
+        float2 center = (clip_params.xy - 0.5f) * sz;
+        float rad = (clip_params.z > 0.0f) ? clip_params.z : min(half_sz.x, half_sz.y);
+        float d = length(local_px - center) - rad;
+        return 1.0f - smoothstep(-aa_w, aa_w, d);
+    } else if (kind == 3) {
+        /* ellipse(rx ry at cx cy) */
+        float2 center = (clip_params.xy - 0.5f) * sz;
+        float2 rad = max(float2(clip_params.z > 0.0f ? clip_params.z : half_sz.x,
+                                clip_params.w > 0.0f ? clip_params.w : half_sz.y), float2(1.0f));
+        float2 q = (local_px - center) / rad;
+        float k0 = length(q);
+        float k1 = length(q / rad);
+        float d = (k0 > 1e-5f) ? (k0 * (k0 - 1.0f) / max(k1, 1e-5f)) : -min(rad.x, rad.y);
+        return 1.0f - smoothstep(-aa_w, aa_w, d);
+    }
+    (void)p01;
+    return 1.0f;
+}
+
+static inline float4 mf_css_project_pos(float2 logical_px, float4x4 world_m, float2 viewport_size, thread float2 &out_screen_px) {
+    float4 wp = world_m * float4(logical_px, 0.0f, 1.0f);
+    float w = (abs(wp.w) > 1e-5f) ? wp.w : 1.0f;
+    out_screen_px = wp.xy / w;
+    /* Preserve clip-space w so Metal executes hardware perspective-correct interpolation for 3D transforms */
+    float2 ndc = float2((out_screen_px.x / viewport_size.x) * 2.0f - 1.0f,
+                        1.0f - (out_screen_px.y / viewport_size.y) * 2.0f);
+    return float4(ndc * w, 0.0f, w);
+}
+
+struct MfCssBoxUniforms {
+    float4x4 world_matrix;
+    float4   rect;              /* x, y, w, h in local space */
+    float4   radii;             /* TL, TR, BR, BL */
+    float4   border_widths;     /* top, right, bottom, left */
+    float4   border_styles;     /* top, right, bottom, left (0..4) */
+    float4   border_colors[4];  /* top, right, bottom, left straight RGBA */
+    float4   bg_color;          /* straight RGBA */
+    float4   grad_params;       /* x: type (0..3), y: angle_rad, z: center_x, w: center_y */
+    float4   grad_extra;        /* x: radius_x, y: radius_y, z: stop_count, w: interp_space + 16*repeating */
+    float4   grad_colors[8];    /* straight RGBA stops */
+    float4   grad_pos_03;       /* stop positions 0..3 */
+    float4   grad_pos_47;       /* stop positions 4..7 */
+    float4   shadow_params;     /* x: mode (0=box, 1=outer shadow, 2=inset shadow), y: blur, z: spread, w: squircle_n */
+    float4   shadow_offset;     /* x: ox, y: oy, z: opacity, w: pad */
+    float4   clip_params;       /* clip-path params */
+    float4   clip_meta;         /* x: clip kind, y: clip radius, z: reserved, w: reserved */
+    float4   rclip_rect;        /* active rounded ancestor clip */
+    float4   rclip_params;      /* x: rounded clip radius */
+    float4x4 filter_matrix;     /* composed CSS filter 4x4 color matrix */
+    float4   filter_bias;       /* additive bias; w > 0.5 => filter active */
+};
+
+struct MfCssBoxOut {
+    float4 position [[position]];
+    float2 local_px;
+    float2 half_size;
+    float2 screen_px;
+    float2 viewport_size;
+};
+
+vertex MfCssBoxOut mf_css_box_vs(uint vid [[vertex_id]],
+                                 constant MfFrameUniforms &u [[buffer(0)]],
+                                 constant MfCssBoxUniforms &b [[buffer(1)]]) {
+    const float2 corners[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+        float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+    };
+    float2 half_sz = b.rect.zw * 0.5f;
+    float2 center  = b.rect.xy + half_sz;
+    float pad = max(2.0f, b.shadow_offset.w);
+    float2 local = corners[vid] * (half_sz + float2(pad));
+    float2 pos_px = center + local;
+
+    float2 screen_px;
+    MfCssBoxOut out;
+    out.position      = mf_css_project_pos(pos_px, b.world_matrix, u.viewport_size, screen_px);
+    out.local_px      = local;
+    out.half_size     = half_sz;
+    out.screen_px     = screen_px;
+    out.viewport_size = u.viewport_size;
+    return out;
+}
+
+static inline float4 mf_css_sample_gradient(float2 local_px, float2 half_sz, float2 screen_px, constant MfCssBoxUniforms &b) {
+    int gtype = (int)round(b.grad_params.x);
+    int scount = clamp((int)round(b.grad_extra.z), 0, 8);
+    if (gtype == 0 || scount <= 0) return float4(0.0f);
+
+    float2 sz = max(half_sz * 2.0f, float2(1.0f));
+    float2 uv = (local_px + half_sz) / sz;
+    float t = 0.0f;
+
+    if (gtype == 1) {
+        /* CSS linear-gradient: 0deg = to top (0,-1), 90deg = to right (1,0), 180deg = to bottom (0,1) */
+        float ang = b.grad_params.y;
+        float2 dir = float2(sin(ang), -cos(ang));
+        float proj_len = abs(dir.x) * half_sz.x + abs(dir.y) * half_sz.y;
+        t = (dot(local_px, dir) / max(proj_len, 1e-4f)) * 0.5f + 0.5f;
+    } else if (gtype == 2) {
+        /* CSS radial-gradient */
+        float2 ctr = float2(b.grad_params.z, b.grad_params.w);
+        float2 d = uv - ctr;
+        float rx = (b.grad_extra.x > 0.01f) ? b.grad_extra.x : max(ctr.x, 1.0f - ctr.x);
+        float ry = (b.grad_extra.y > 0.01f) ? b.grad_extra.y : max(ctr.y, 1.0f - ctr.y);
+        t = length(d / max(float2(rx, ry), float2(1e-4f)));
+    } else if (gtype == 3) {
+        /* CSS conic-gradient: 0deg = 12 o'clock clockwise */
+        float2 ctr = (float2(b.grad_params.z, b.grad_params.w) - 0.5f) * sz;
+        float2 d = local_px - ctr;
+        float ang = atan2(d.x, -d.y) - b.grad_params.y;
+        t = fract(ang / 6.28318530718f);
+    }
+
+    float stops[8] = {
+        b.grad_pos_03.x, b.grad_pos_03.y, b.grad_pos_03.z, b.grad_pos_03.w,
+        b.grad_pos_47.x, b.grad_pos_47.y, b.grad_pos_47.z, b.grad_pos_47.w
+    };
+    bool repeating = (b.grad_extra.w >= 16.0f);
+    int interp = (int)round(fmod(b.grad_extra.w, 16.0f));
+    if (repeating) {
+        float span = max(1e-4f, stops[scount - 1] - stops[0]);
+        t = stops[0] + fract((t - stops[0]) / span) * span;
+    }
+    t = clamp(t, 0.0f, 1.0f);
+
+    if (t <= stops[0] || scount == 1) return b.grad_colors[0];
+    if (t >= stops[scount - 1]) return b.grad_colors[scount - 1];
+
+    float4 ca = b.grad_colors[0];
+    float4 cb = b.grad_colors[scount - 1];
+    float frac = 0.0f;
+    for (int i = 0; i < scount - 1; i++) {
+        if (t >= stops[i] && t <= stops[i + 1]) {
+            ca = b.grad_colors[i];
+            cb = b.grad_colors[i + 1];
+            float dspan = stops[i + 1] - stops[i];
+            frac = (dspan > 1e-5f) ? clamp((t - stops[i]) / dspan, 0.0f, 1.0f) : 0.0f;
+            break;
+        }
+    }
+
+    float4 res;
+    if (interp == 2 || interp == 3) {
+        /* Perceptual Oklab/OKLCH interpolation */
+        res.rgb = oklab_mix(ca.rgb, cb.rgb, frac);
+    } else if (interp == 1) {
+        res.rgb = linear_to_srgb(mix(srgb_to_linear(ca.rgb), srgb_to_linear(cb.rgb), frac));
+    } else {
+        res.rgb = mix(ca.rgb, cb.rgb, frac);
+    }
+    res.rgb = clamp(res.rgb + float3(mf_ign_dither(screen_px)), 0.0f, 1.0f);
+    res.a = mix(ca.a, cb.a, frac);
+    return res;
+}
+
+fragment float4 mf_css_box_fs(MfCssBoxOut in [[stage_in]],
+                              constant MfCssBoxUniforms &b [[buffer(0)]]) {
+    float rclip_a = mf_rounded_clip_alpha(in.screen_px, b.rclip_rect, b.rclip_params.x);
+    if (rclip_a <= 0.002f) discard_fragment();
+
+    float aa_w = max(0.55f, length(fwidth(in.local_px)) * 0.5f);
+    float opacity = clamp(b.shadow_offset.z, 0.0f, 1.0f);
+    int pass_mode = (int)round(b.shadow_params.x);
+    float squircle_n = max(2.0f, b.shadow_params.w);
+
+    /* Mode 1: Outer Drop Shadow (Evan Wallace analytical Gaussian erf() rounded-box convolution) */
+    if (pass_mode == 1) {
+        float blur = max(0.0f, b.shadow_params.y);
+        float spread = b.shadow_params.z;
+        float2 sh_half = max(in.half_size + float2(spread), float2(0.5f));
+        float4 sh_rad = max(b.radii + float4(spread), float4(0.0f));
+        float2 sp = in.local_px - b.shadow_offset.xy;
+        float cov = mf_shadow_gaussian_rbox(sp, sh_half, sh_rad, blur);
+        /* Cut out opaque interior only? No, CSS box-shadow draws behind the box; keep full smooth shadow */
+        float out_a = clamp(cov * b.bg_color.a * opacity * rclip_a, 0.0f, 1.0f);
+        if (out_a <= 0.002f) discard_fragment();
+        return float4(b.bg_color.rgb * out_a, out_a);
+    }
+
+    /* Mode 2: Inset Inner Shadow (clipped strictly inside the element's rounded box) */
+    if (pass_mode == 2) {
+        float d_outer = mf_sd_rbox4(in.local_px, in.half_size, b.radii, squircle_n);
+        float box_mask = 1.0f - smoothstep(-aa_w, aa_w, d_outer);
+        if (box_mask <= 0.002f) discard_fragment();
+        float blur = max(0.0f, b.shadow_params.y);
+        float spread = b.shadow_params.z;
+        float2 sh_half = max(in.half_size - float2(spread), float2(0.5f));
+        float4 sh_rad = max(b.radii - float4(spread), float4(0.0f));
+        float2 sp = in.local_px - b.shadow_offset.xy;
+        float inner_cov = mf_shadow_gaussian_rbox(sp, sh_half, sh_rad, blur);
+        float inset_a = (1.0f - inner_cov) * box_mask;
+        float out_a = clamp(inset_a * b.bg_color.a * opacity * rclip_a, 0.0f, 1.0f);
+        if (out_a <= 0.002f) discard_fragment();
+        return float4(b.bg_color.rgb * out_a, out_a);
+    }
+
+    /* Mode 0: Main CSS Box (Background Color + Multi-Stop Gradient + Per-Side Borders + Clip-Path + Filter Matrix) */
+    float clip_a = mf_css_clip_path_alpha(in.local_px, in.half_size, b.clip_params, b.clip_meta.xy, aa_w);
+    if (clip_a <= 0.002f) discard_fragment();
+
+    float d_outer = mf_sd_rbox4(in.local_px, in.half_size, b.radii, squircle_n);
+    float outer_mask = 1.0f - smoothstep(-aa_w, aa_w, d_outer);
+    if (outer_mask <= 0.002f) discard_fragment();
+
+    /* Base background color + gradient composite */
+    float4 col = b.bg_color;
+    if (b.grad_params.x > 0.5f) {
+        float4 g = mf_css_sample_gradient(in.local_px, in.half_size, in.screen_px, b);
+        float out_a = g.a + col.a * (1.0f - g.a);
+        float3 out_rgb = (g.rgb * g.a + col.rgb * col.a * (1.0f - g.a)) / max(out_a, 1e-5f);
+        col = float4(out_rgb, out_a);
+    }
+
+    /* Per-side borders (top=x, right=y, bottom=z, left=w) */
+    float max_bw = max(max(b.border_widths.x, b.border_widths.y), max(b.border_widths.z, b.border_widths.w));
+    if (max_bw > 0.01f) {
+        float2 inner_half = max(in.half_size - float2((b.border_widths.y + b.border_widths.w) * 0.5f,
+                                                      (b.border_widths.x + b.border_widths.z) * 0.5f), float2(0.0f));
+        float2 inner_shift = float2((b.border_widths.w - b.border_widths.y) * 0.5f,
+                                    (b.border_widths.x - b.border_widths.z) * 0.5f);
+        float4 inner_rad = max(b.radii - float4(max(b.border_widths.x, b.border_widths.w),
+                                                max(b.border_widths.x, b.border_widths.y),
+                                                max(b.border_widths.z, b.border_widths.y),
+                                                max(b.border_widths.z, b.border_widths.w)), float4(0.0f));
+        float d_inner = mf_sd_rbox4(in.local_px - inner_shift, inner_half, inner_rad, squircle_n);
+        float inner_mask = 1.0f - smoothstep(-aa_w, aa_w, d_inner);
+        float border_band = clamp(1.0f - inner_mask, 0.0f, 1.0f);
+
+        if (border_band > 0.002f) {
+            /* Select closest border side via diagonal corner miter */
+            float dt = (in.local_px.y + in.half_size.y) / max(b.border_widths.x, 1e-4f);
+            float dr = (in.half_size.x - in.local_px.x) / max(b.border_widths.y, 1e-4f);
+            float db = (in.half_size.y - in.local_px.y) / max(b.border_widths.z, 1e-4f);
+            float dl = (in.local_px.x + in.half_size.x) / max(b.border_widths.w, 1e-4f);
+            if (b.border_widths.x <= 0.01f) dt = 1e6f;
+            if (b.border_widths.y <= 0.01f) dr = 1e6f;
+            if (b.border_widths.z <= 0.01f) db = 1e6f;
+            if (b.border_widths.w <= 0.01f) dl = 1e6f;
+
+            float min_d = min(min(dt, dr), min(db, dl));
+            int side = 0;
+            float side_bw = b.border_widths.x;
+            float along = in.local_px.x;
+            if (min_d == dr) { side = 1; side_bw = b.border_widths.y; along = in.local_px.y; }
+            else if (min_d == db) { side = 2; side_bw = b.border_widths.z; along = in.local_px.x; }
+            else if (min_d == dl) { side = 3; side_bw = b.border_widths.w; along = in.local_px.y; }
+
+            int bstyle = (int)round(b.border_styles[side]);
+            float4 bcol = b.border_colors[side];
+            float pattern = 1.0f;
+            if (bstyle == 0) {
+                pattern = 0.0f;
+            } else if (bstyle == 2) { /* dashed */
+                float per = max(4.0f, side_bw * 4.5f);
+                pattern = (fmod(abs(along), per) < per * 0.58f) ? 1.0f : 0.0f;
+            } else if (bstyle == 3) { /* dotted */
+                float per = max(3.0f, side_bw * 2.2f);
+                float cell = fmod(abs(along), per) - per * 0.5f;
+                pattern = 1.0f - smoothstep(side_bw * 0.42f, side_bw * 0.58f, abs(cell));
+            } else if (bstyle == 4 && side_bw >= 2.5f) { /* double */
+                float frac = clamp(-d_outer / max(side_bw, 1.0f), 0.0f, 1.0f);
+                pattern = (frac < 0.34f || frac > 0.66f) ? 1.0f : 0.0f;
+            }
+
+            float bm = border_band * pattern * bcol.a;
+            float out_a = bm + col.a * (1.0f - bm);
+            float3 out_rgb = (bcol.rgb * bm + col.rgb * col.a * (1.0f - bm)) / max(out_a, 1e-5f);
+            col = float4(out_rgb, out_a);
+        }
+    }
+
+    /* Optional composed 4x4 CSS Filter color matrix */
+    if (b.filter_bias.w > 0.5f) {
+        float4 fc = b.filter_matrix * float4(col.rgb, 1.0f) + float4(b.filter_bias.rgb, 0.0f);
+        col.rgb = clamp(fc.rgb, 0.0f, 1.0f);
+    }
+
+    col.a *= outer_mask * clip_a * opacity * rclip_a;
+    if (col.a <= 0.002f) discard_fragment();
+    return float4(col.rgb * col.a, col.a);
+}
+
+/* =========================================================================
+ * 6B. CSS Transformed Image & Background-Image Pipeline + 4x4 Filter Matrix
+ * ========================================================================= */
+struct MfCssImageUniforms {
+    float4x4 world_matrix;
+    float4   dest_rect;     /* target quad x, y, w, h in element local space */
+    float4   box_rect;      /* element border/clip box x, y, w, h */
+    float4   radii;         /* TL, TR, BR, BL */
+    float4   uv_rect;       /* u0, v0, u1, v1 */
+    float4   params;        /* x: opacity, y: squircle_n, z: repeat_mode (0..3), w: pixelated (0/1) */
+    float4   clip_params;
+    float4   clip_meta;
+    float4   rclip_rect;
+    float4   rclip_params;
+    float4x4 filter_matrix;
+    float4   filter_bias;   /* w > 0.5 => apply filter_matrix */
+};
+
+struct MfCssImageOut {
+    float4 position [[position]];
+    float2 uv;
+    float2 box_local_px;
+    float2 box_half_size;
+    float2 screen_px;
+};
+
+vertex MfCssImageOut mf_css_image_vs(uint vid [[vertex_id]],
+                                     constant MfFrameUniforms &u [[buffer(0)]],
+                                     constant MfCssImageUniforms &img [[buffer(1)]]) {
+    const float2 kPos[6] = {
+        float2(0.0, 0.0), float2(1.0, 0.0), float2(1.0, 1.0),
+        float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)
+    };
+    float2 f = kPos[vid];
+    float2 px = img.dest_rect.xy + f * img.dest_rect.zw;
+    float2 box_half = img.box_rect.zw * 0.5f;
+    float2 box_ctr  = img.box_rect.xy + box_half;
+
+    float2 screen_px;
+    MfCssImageOut out;
+    out.position      = mf_css_project_pos(px, img.world_matrix, u.viewport_size, screen_px);
+    out.uv            = mix(img.uv_rect.xy, img.uv_rect.zw, f);
+    out.box_local_px  = px - box_ctr;
+    out.box_half_size = box_half;
+    out.screen_px     = screen_px;
+    return out;
+}
+
+fragment float4 mf_css_image_fs(MfCssImageOut in [[stage_in]],
+                                constant MfCssImageUniforms &img [[buffer(0)]],
+                                texture2d<float> tex [[texture(0)]]) {
+    float rclip_a = mf_rounded_clip_alpha(in.screen_px, img.rclip_rect, img.rclip_params.x);
+    if (rclip_a <= 0.002f) discard_fragment();
+
+    float aa_w = max(0.55f, length(fwidth(in.box_local_px)) * 0.5f);
+    float clip_a = mf_css_clip_path_alpha(in.box_local_px, in.box_half_size, img.clip_params, img.clip_meta.xy, aa_w);
+    if (clip_a <= 0.002f) discard_fragment();
+
+    float d = mf_sd_rbox4(in.box_local_px, in.box_half_size, img.radii, max(2.0f, img.params.y));
+    float box_a = 1.0f - smoothstep(-aa_w, aa_w, d);
+    if (box_a <= 0.002f) discard_fragment();
+
+    float2 uv = in.uv;
+    int rep = (int)round(img.params.z);
+    if (rep == 1) { uv = fract(uv); }
+    else if (rep == 2) { uv.x = fract(uv.x); if (uv.y < 0.0f || uv.y > 1.0f) discard_fragment(); }
+    else if (rep == 3) { uv.y = fract(uv.y); if (uv.x < 0.0f || uv.x > 1.0f) discard_fragment(); }
+
+    float4 texel;
+    if (img.params.w > 0.5f) {
+        constexpr sampler s_near(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+        texel = tex.sample(s_near, uv);
+    } else {
+        constexpr sampler s_lin(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        texel = tex.sample(s_lin, uv);
+    }
+
+    /* Convert premultiplied texture sample to straight RGB if needed for filter matrix */
+    float3 rgb = (texel.a > 1e-4f) ? clamp(texel.rgb / texel.a, 0.0f, 1.0f) : texel.rgb;
+    if (img.filter_bias.w > 0.5f) {
+        float4 fc = img.filter_matrix * float4(rgb, 1.0f) + float4(img.filter_bias.rgb, 0.0f);
+        rgb = clamp(fc.rgb, 0.0f, 1.0f);
+    }
+    float out_a = clamp(texel.a * img.params.x * box_a * clip_a * rclip_a, 0.0f, 1.0f);
+    if (out_a <= 0.002f) discard_fragment();
+    return float4(rgb * out_a, out_a);
+}
+
+/* =========================================================================
+ * 6C. CSS Transformed 4-Corner Dual-Kawase Backdrop Filter Pipeline
+ * ========================================================================= */
+fragment float4 mf_css_backdrop_fs(MfCssBoxOut in [[stage_in]],
+                                   constant MfCssBoxUniforms &b [[buffer(0)]],
+                                   texture2d<float> blurTex [[texture(0)]]) {
+    float rclip_a = mf_rounded_clip_alpha(in.screen_px, b.rclip_rect, b.rclip_params.x);
+    if (rclip_a <= 0.002f) discard_fragment();
+
+    float aa_w = max(0.55f, length(fwidth(in.local_px)) * 0.5f);
+    float d = mf_sd_rbox4(in.local_px, in.half_size, b.radii, max(2.0f, b.shadow_params.w));
+    float mask = 1.0f - smoothstep(-aa_w, aa_w, d);
+    if (mask <= 0.002f) discard_fragment();
+
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float2 suv = clamp(in.screen_px / max(in.viewport_size, float2(1.0f)), float2(0.0f), float2(1.0f));
+    float4 bg = blurTex.sample(s, suv);
+
+    float sat = max(0.0f, b.clip_meta.z > 0.0f ? b.clip_meta.z : 1.0f);
+    float bri = max(0.0f, b.clip_meta.w > 0.0f ? b.clip_meta.w : 1.0f);
+    float luma = dot(bg.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 rgb = clamp(mix(float3(luma), bg.rgb, sat) * bri, 0.0f, 1.0f);
+
+    float out_a = clamp(mask * b.shadow_offset.z * rclip_a, 0.0f, 1.0f);
+    if (out_a <= 0.002f) discard_fragment();
+    return float4(rgb * out_a, out_a);
+}

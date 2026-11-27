@@ -22,10 +22,14 @@
 #include "mf_charts.h"
 #include "mf_style.h"
 #include "mf_canvas.h"
+#include "mf_css.h"
+#include "mf_dom.h"
 
 #ifdef __OBJC__
 #include "mf_metal.h"
 #include "mf_ui.h"
+#include "mf_css_metal.h"
+#include "mf_dom_metal.h"
 #endif
 
 #define METALFORGE_VERSION_MAJOR MF_VERSION_MAJOR

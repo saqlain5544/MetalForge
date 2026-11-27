@@ -97,6 +97,48 @@ static int test_scroll_view(void) {
     while (mf_scroll_view_step(&sv, 1.0f / 120.0f) && steps < 500) steps++;
     float rem = fmodf(sv.y, 100.0f);
     CHECK(!mf_scroll_view_is_active(&sv) && (rem < 0.5f || rem > 99.5f), "ScrollView snaps cleanly to item detent");
+
+    /* Regression: 100k-row VirtualList large-offset settle (f32 ULP == 0.25 at y=3.2M) */
+    MfScrollView big;
+    mf_scroll_view_init(&big, 400.0f, 500.0f, 400.0f, 3200000.0f);
+    mf_scroll_view_scroll_to(&big, 0.0f, 3199000.0f, true);
+    steps = 0;
+    while (mf_scroll_view_step(&big, 1.0f / 120.0f) && steps < 600) steps++;
+    CHECK(!mf_scroll_view_is_active(&big), "100k-row ScrollView settles to 0% idle at large offset");
+    CHECK(fabsf(big.y - 3199000.0f) < 1.0f, "100k-row ScrollView converges accurately");
+
+    /* Bottom overscroll rebound at y = 3,199,500 also settles cleanly */
+    mf_scroll_view_drag_begin(&big);
+    mf_scroll_view_drag_move(&big, 0.0f, 700.0f, 1.0f / 60.0f);
+    CHECK(big.y > 3199500.0f, "100k-row bottom overscroll rubber-bands past maxY");
+    mf_scroll_view_drag_end(&big, 0.0f, 0.0f);
+    steps = 0;
+    while (mf_scroll_view_step(&big, 1.0f / 120.0f) && steps < 600) steps++;
+    CHECK(!mf_scroll_view_is_active(&big) && fabsf(big.y - 3199500.0f) < 1.0f,
+          "100k-row bottom overscroll rebounds cleanly to maxY and sleeps");
+
+    /* Regression: Re-grabbing during overscroll preserves exact position (zero pop) */
+    MfScrollView regrab;
+    mf_scroll_view_init(&regrab, 400.0f, 500.0f, 400.0f, 2000.0f);
+    mf_scroll_view_drag_begin(&regrab);
+    mf_scroll_view_drag_move(&regrab, 0.0f, -180.0f, 1.0f / 60.0f);
+    float overY = regrab.y;
+    CHECK(overY < -40.0f && overY > -180.0f, "overscroll compressed by rubber-band");
+    mf_scroll_view_drag_end(&regrab, 0.0f, 0.0f);
+    mf_scroll_view_step(&regrab, 1.0f / 60.0f);
+    float midY = regrab.y;
+    mf_scroll_view_drag_begin(&regrab);
+    mf_scroll_view_drag_move(&regrab, 0.0f, 0.0f, 1.0f / 60.0f);
+    CHECK(fabsf(regrab.y - midY) < 0.05f, "re-grab during overscroll has zero position pop");
+
+    /* Regression: Wheel opposite-sign velocity reverses direction immediately */
+    MfScrollView rev;
+    mf_scroll_view_init(&rev, 400.0f, 500.0f, 400.0f, 3000.0f);
+    mf_scroll_view_scroll_to(&rev, 0.0f, 500.0f, false);
+    mf_scroll_view_wheel(&rev, 0.0f, 10.0f, 0.0f, 1000.0f);
+    CHECK(rev.vy > 900.0f, "wheel downward builds positive velocity");
+    mf_scroll_view_wheel(&rev, 0.0f, -10.0f, 0.0f, -200.0f);
+    CHECK(rev.vy < -150.0f, "opposite-sign wheel impulse reverses velocity immediately");
     return 0;
 }
 

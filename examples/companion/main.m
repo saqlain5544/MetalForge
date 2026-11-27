@@ -1,6 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import "metalforge.h"
 #include "studio_helpers.h"
+#import "studio_webui.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,7 +108,7 @@ static const char *kCanvasLayerLockIds[MF_CANVAS_MAX_LAYERS] = {
     "                     ", "                      ", "                       ", "                        "
 };
 
-static const MfCommandItem kStudioCommands[27] = {
+static const MfCommandItem kStudioCommands[28] = {
     { "tab_motion",   "Switch to Motion & Physics",          "Tab 1 · Analytical Springs, XPBD Chain, 2D BVH & Hull",     "⌘1"      },
     { "tab_gpu",      "Switch to GPU & Shaders",             "Tab 2 · 13 SDF Modes, OKLCH Wheel (Mode 15) & Ramp",        "⌘2"      },
     { "tab_utf8",     "Switch to UTF-8 & 100k Virtual",      "Tab 3 · BiDi, Split-Pane & 100,000-Row VirtualList",        "⌘3"      },
@@ -116,6 +117,7 @@ static const MfCommandItem kStudioCommands[27] = {
     { "tab_ide",      "Switch to IDE & v3 (Beyond GPUI)",    "Tab 6 · GPU CodeEditor, Flexbox, Dual-Kawase Blur, Atlas",  "⌘K ⌘E"   },
     { "tab_graphs",   "Switch to SVGs & Graphs (v4.0)",      "Tab 7 · 100k LTTB, OHLC, Donut, Node-Graph & SVG Gallery",  "⌘K ⌘G"   },
     { "tab_canvas",   "Switch to Native GPU Canvas",         "Tab 8 · Infinite Zoom, 9 Tools, 8 Layers & SVG Export",     "⌘K ⌘C"   },
+    { "tab_webui",    "Switch to Web UI · HTML+CSS Studio",  "Tab 9 · Zero-GC HTML DOM, CSS Grid L2, Auto-Wrap & Glass",  "⌘9"      },
     { "style_cycle",  "Cycle Any-Style Preset",              "v4.0 Any-Style · Cycle all 7 built-in design token presets", "⌘K ⌘S"   },
     { "style_def",    "Style Preset: Default (Light/Dark)",  "v4.0 Any-Style · Classic adaptive macOS Light/Dark theme",  "S0"      },
     { "style_glass",  "Style Preset: Liquid Glass",          "v4.0 Any-Style · Translucent frosted glass & soft elevation","S1"      },
@@ -132,28 +134,14 @@ static const MfCommandItem kStudioCommands[27] = {
     { "delay_fx",     "Toggle Stereo Ping-Pong Delay FX",    "Audio DSP · 220ms cross-coupled stereo feedback delay",     "FX"      },
     { "run_bench",    "Run ARM64 ASM, Radix & ParFor Bench", "Performance · Execute ASM + NEON + Radix + MPSC suite",     "⚡"      },
     { "drawer",       "Open Studio Settings Drawer",         "Overlay · Dual-Kawase drawer + OKLCH Seed controls",        "☰"       },
-    { "modal",        "Open About MetalForge v5.0 Modal",    "Overlay · v5.0.0 Architecture, OKLCH, XPBD & ARM64 ASM",    "ℹ"       },
+    { "modal",        "Open About MetalForge v6.0 Modal",    "Overlay · v6.0.0 HTML+CSS Grid, OKLCH, XPBD & ARM64 ASM", "ℹ"       },
     { "oklch_seed",   "Apply OKLCH Seed Theme",              "v5.0 OKLCH · Generate WCAG-verified theme from OKLCH seed", "⌘K ⌘O"   },
     { "oklch_cycle",  "Cycle OKLCH Hue (+30°)",              "v5.0 OKLCH · Rotate perceptual OKLCH seed hue & live ramp", "H+30°"   }
 };
 
-/* MFMetalView subclass that forwards both X & Y trackpad/wheel scroll deltas to MFUICtx */
-@interface StudioMetalView : MFMetalView
-@property (nonatomic, weak) MFUICtx *uiCtx;
-@end
-
-@implementation StudioMetalView
-- (void)scrollWheel:(NSEvent *)event {
-    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    NSPoint tl = NSMakePoint(p.x, self.bounds.size.height - p.y);
-    [self.uiCtx onScrollDeltaX:event.scrollingDeltaX deltaY:event.scrollingDeltaY at:tl];
-    [super scrollWheel:event];
-}
-@end
-
 @interface StudioApp : NSObject <NSApplicationDelegate, MFMetalSceneDelegate>
 @property (strong, nonatomic) NSWindow *window;
-@property (strong, nonatomic) StudioMetalView *view;
+@property (strong, nonatomic) MFMetalView *view;
 @property (strong, nonatomic) MFMetalContext *gfx;
 @property (strong, nonatomic) MFUICtx *ui;
 @end
@@ -195,6 +183,9 @@ static const MfCommandItem kStudioCommands[27] = {
     uint32_t        _loopTweenId;
     uint32_t        _staggerIds[6];
     MfScrollPhysics _scrollPhys;
+    MfRect          _scrollDemoCardRect;
+    BOOL            _scrollDemoTouching;
+    BOOL            _scrollDemoLatched;
     MfShake         _motionShake;
     MfRipplePool    _ripples;
     MfParticlePool  _particles;
@@ -326,6 +317,9 @@ static const MfCommandItem kStudioCommands[27] = {
     BOOL                 _canvasShowGrid;
     int                  _canvasColorIdx;
     MfCanvasWidgetResult _canvasLastResult;
+
+    /* Tab 8 (Tab 9 in UI): Zero-GC HTML + CSS Grid Web UI Studio */
+    StudioWebUIController *_webUi;
 }
 
 /* =========================================================================
@@ -727,6 +721,7 @@ static const MfCommandItem kStudioCommands[27] = {
         case STUDIO_ACT_TAB_6: _tab = 5; break;
         case STUDIO_ACT_TAB_7: _tab = 6; break;
         case STUDIO_ACT_TAB_8: _tab = 7; break;
+        case STUDIO_ACT_TAB_9: _tab = 8; break;
         case STUDIO_ACT_LOAD_10K_ZIG:
             [self loadCode10kStress];
             break;
@@ -746,33 +741,34 @@ static const MfCommandItem kStudioCommands[27] = {
         case 5: _tab = 5; [_ui pushToast:"Switched to IDE & v3 (Beyond GPUI)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 6: _tab = 6; [_ui pushToast:"Switched to SVGs & Graphs (v4.0)" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
         case 7: _tab = 7; [_ui pushToast:"Switched to Native GPU Canvas" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
-        case 8: [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES]; break;
-        case 9:  [self selectStylePresetIndex:0 showToast:YES]; break;
-        case 10: [self selectStylePresetIndex:1 showToast:YES]; break;
-        case 11: [self selectStylePresetIndex:2 showToast:YES]; break;
-        case 12: [self selectStylePresetIndex:3 showToast:YES]; break;
-        case 13: [self selectStylePresetIndex:4 showToast:YES]; break;
-        case 14: [self selectStylePresetIndex:5 showToast:YES]; break;
-        case 15: [self selectStylePresetIndex:6 showToast:YES]; break;
-        case 16:
+        case 8: _tab = 8; [_ui pushToast:"Switched to Zero-GC HTML+CSS Web UI" accentHex:kAccentPalette[_accentIdx] duration:1.8f]; break;
+        case 9:  [self selectStylePresetIndex:((_stylePresetIdx + 1) % (MF_STYLE_PRESET_COUNT + 1)) showToast:YES]; break;
+        case 10: [self selectStylePresetIndex:0 showToast:YES]; break;
+        case 11: [self selectStylePresetIndex:1 showToast:YES]; break;
+        case 12: [self selectStylePresetIndex:2 showToast:YES]; break;
+        case 13: [self selectStylePresetIndex:3 showToast:YES]; break;
+        case 14: [self selectStylePresetIndex:4 showToast:YES]; break;
+        case 15: [self selectStylePresetIndex:5 showToast:YES]; break;
+        case 16: [self selectStylePresetIndex:6 showToast:YES]; break;
+        case 17:
             _stylePresetIdx = 0;
             _dark = !_dark;
             [self syncActiveTheme];
             [_ui pushToast:(_dark ? "Dark Theme Active" : "Light Theme Active") accentHex:kAccentPalette[_accentIdx] duration:2.0f];
             break;
-        case 17:
+        case 18:
             _perfHudOpen = !_perfHudOpen;
             [_ui pushToast:(_perfHudOpen ? "PerfHUD Overlay Enabled" : "PerfHUD Hidden") accentHex:0x10B981 duration:2.0f];
             break;
-        case 18:
+        case 19:
             _ui.highContrast = !_ui.highContrast;
             [_ui pushToast:(_ui.highContrast ? "High Contrast Enabled" : "High Contrast Off") accentHex:0x8B5CF6 duration:2.0f];
             break;
-        case 19:
+        case 20:
             _ui.reducedMotion = !_ui.reducedMotion;
             [_ui pushToast:(_ui.reducedMotion ? "Reduced Motion Enabled" : "Full 120Hz Springs") accentHex:0x0284C7 duration:2.0f];
             break;
-        case 20:
+        case 21:
             [self triggerKarplusChord];
             [self triggerFmRhodesChord];
             if (mf_audio_sample_is_valid(_demoSample)) {
@@ -780,23 +776,23 @@ static const MfCommandItem kStudioCommands[27] = {
             }
             [_ui pushToast:"Playing Karplus-Strong + FM + WAV Jam" accentHex:0x10B981 duration:2.0f];
             break;
-        case 21:
+        case 22:
             _delayWet = (_delayWet > 0.05f) ? 0.0f : 0.38f;
             [self applyAudioFxRack];
             [_ui pushToast:(_delayWet > 0.05f ? "Stereo Ping-Pong Delay ON" : "Stereo Delay Bypassed") accentHex:0xF59E0B duration:2.0f];
             break;
-        case 22:
+        case 23:
             _tab = 3;
             [self runV2BenchmarkSuite];
             [_ui pushToast:"NEON SIMD + ParallelFor Bench Done" accentHex:0x0284C7 duration:2.2f];
             break;
-        case 23:
+        case 24:
             _drawerOpen = YES;
             break;
-        case 24:
+        case 25:
             _modalOpen = YES;
             break;
-        case 25:
+        case 26:
             _useOklchSeed = YES;
             [self syncActiveTheme];
             {
@@ -805,7 +801,7 @@ static const MfCommandItem kStudioCommands[27] = {
                 [_ui pushToast:msg accentHex:0x10B981 duration:2.2f];
             }
             break;
-        case 26:
+        case 27:
             _oklchHue = fmodf(_oklchHue + 30.0f, 360.0f);
             _useOklchSeed = YES;
             [self syncActiveTheme];
@@ -899,6 +895,8 @@ static const MfCommandItem kStudioCommands[27] = {
     [self startStaggerTimeline];
     mf_scroll_init(&_scrollPhys, 0.0f, 400.0f);
     _scrollPhys.pos = 140.0f;
+    _scrollDemoTouching = NO;
+    _scrollDemoLatched = NO;
     memset(&_motionShake, 0, sizeof(_motionShake));
     mf_ripples_init(&_ripples);
     mf_particles_init(&_particles, 2026);
@@ -1094,6 +1092,7 @@ static const MfCommandItem kStudioCommands[27] = {
     if (_jobPool)   { mf_jobpool_destroy(_jobPool);       _jobPool   = NULL; }
     if (_codeBuf)   { mf_textbuf_destroy(_codeBuf);       _codeBuf   = NULL; }
     if (_canvas)    { mf_canvas_destroy(_canvas);         _canvas    = NULL; }
+    if (_webUi)     { [_webUi cleanup];                   _webUi     = nil;  }
 }
 
 - (void)dealloc {
@@ -1127,7 +1126,7 @@ static const MfCommandItem kStudioCommands[27] = {
     if (fabsf(_batchX[0] - prevBx) > 0.0005f || fabsf(_batchV[0]) > 0.005f) anim = YES;
 
     if (mf_timeline_tick(&_timeline, dt)) anim = YES;
-    if (mf_scroll_step(&_scrollPhys, dt)) anim = YES;
+    if (!_scrollDemoTouching && mf_scroll_step(&_scrollPhys, dt)) anim = YES;
     if (mf_shake_step(&_motionShake, dt)) anim = YES;
     if (mf_ripples_step(&_ripples, dt)) anim = YES;
     if (mf_particles_step(&_particles, dt)) anim = YES;
@@ -1425,6 +1424,7 @@ static const MfCommandItem kStudioCommands[27] = {
     }
 
     /* --- Card 0D: Momentum + Rubber-Band Scroll & Trauma Shake --- */
+    _scrollDemoCardRect = botCols[1];
     simd_float4 shakeCard = simd_make_float4(botCols[1].x + _motionShake.offset_x,
                                              botCols[1].y + _motionShake.offset_y,
                                              botCols[1].w, botCols[1].h);
@@ -3808,6 +3808,19 @@ static const MfCommandItem kStudioCommands[27] = {
 }
 
 /* =========================================================================
+ * Tab 9: Zero-GC HTML + CSS Web UI Showcase (Grid · Auto-Wrap · Glass)
+ * ========================================================================= */
+- (BOOL)drawWebUiTab:(MFMetalContext *)ctx area:(MfRect)area dt:(float)dt time:(double)nowSec {
+    if (!_webUi && ctx) {
+        _webUi = [[StudioWebUIController alloc] initWithMetalContext:ctx];
+    }
+    if (!_webUi) return NO;
+    BOOL isDark = _dark || (_stylePresetIdx > 0 && _ui.theme.bg.x < 0.25f);
+    return [_webUi drawInRect:simd_make_float4(area.x, area.y, area.w, area.h)
+                         dark:isDark dt:dt time:nowSec];
+}
+
+/* =========================================================================
  * Main 120Hz Render Frame (with MfFrameProfiler + Named Spans + v2 Overlays)
  * ========================================================================= */
 - (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
@@ -3935,10 +3948,10 @@ static const MfCommandItem kStudioCommands[27] = {
     [ctx drawRoundedRect:simd_make_float4(0, 54.0f, sideW, h - 54.0f) fill:_ui.theme.surface
                   border:_ui.theme.border radius:0.0f borderWidth:chromeBorderW clip:mf_no_clip() overlay:NO];
 
-    [ctx drawText:"STUDIO MODULES (v5.0)" x:14.0f y:69.0f align:MF_ALIGN_LEFT
-             font:MF_FONT_MONO size:9.5f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
+    [ctx drawText:"STUDIO MODULES (v6.0)" x:14.0f y:66.0f align:MF_ALIGN_LEFT
+             font:MF_FONT_MONO size:9.2f bold:YES color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:NO];
 
-    const char *navLabels[8] = {
+    const char *navLabels[9] = {
         "1 · Motion & Physics",
         "2 · GPU & Shaders",
         "3 · UTF-8 & Virtual",
@@ -3946,9 +3959,10 @@ static const MfCommandItem kStudioCommands[27] = {
         "5 · Pro Audio & UI",
         "6 · IDE & v3",
         "7 · SVGs & Graphs",
-        "8 · Canvas"
+        "8 · Canvas",
+        "9 · Web UI · HTML+CSS"
     };
-    const char *navSubs[8] = {
+    const char *navSubs[9] = {
         "Springs · XPBD · BVH · Hull",
         "13 SDF · OKLCH Wheel · Ramp",
         "BiDi · SplitPane · 100k List",
@@ -3956,16 +3970,20 @@ static const MfCommandItem kStudioCommands[27] = {
         "FFT · Pluck · FM · WAV · Mixer",
         "Editor · Flex · Blur · Chords",
         "LTTB · OHLC · Donut · Nodes",
-        "Infinite Zoom · 8 Layers · SVG"
+        "Infinite Zoom · 8 Layers · SVG",
+        "Zero-GC HTML · CSS Grid · Wrap"
     };
-    for (int i = 0; i < 8; i++) {
-        float ny = 80.0f + (float)i * 46.0f;
-        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, 29.0f);
+    float navAvailH = (h - 296.0f) - 82.0f;
+    float navStride = fminf(44.5f, fmaxf(37.5f, navAvailH / 9.0f));
+    float navBtnH   = fminf(27.0f, navStride - 14.5f);
+    for (int i = 0; i < 9; i++) {
+        float ny = 75.0f + (float)i * navStride;
+        simd_float4 nr = simd_make_float4(12.0f, ny, sideW - 24.0f, navBtnH);
         if ([_ui button:navLabels[i] rect:nr variant:(i == _tab ? MF_BTN_PRIMARY : MF_BTN_GHOST)]) {
             _tab = i;
         }
-        [ctx drawText:navSubs[i] x:20.0f y:(ny + 36.5f) align:MF_ALIGN_LEFT
-                 font:MF_FONT_MONO size:8.8f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
+        [ctx drawText:navSubs[i] x:20.0f y:(ny + navBtnH + 7.5f) align:MF_ALIGN_LEFT
+                 font:MF_FONT_MONO size:8.5f bold:NO color:_ui.theme.text_muted alpha:0.92f clip:mf_no_clip() overlay:NO];
     }
 
     /* Sidebar Any-Style + OKLCH Live Seed & WCAG/APCA Contrast Card */
@@ -4043,7 +4061,8 @@ static const MfCommandItem kStudioCommands[27] = {
     else if (_tab == 4) anim = [self drawAudioUiTab:ctx area:content];
     else if (_tab == 5) anim = [self drawIdeV3Tab:ctx area:content dt:dt];
     else if (_tab == 6) anim = [self drawSvgGraphsTab:ctx area:content dt:dt];
-    else                anim = [self drawCanvasTab:ctx area:content dt:dt];
+    else if (_tab == 7) anim = [self drawCanvasTab:ctx area:content dt:dt];
+    else                anim = [self drawWebUiTab:ctx area:content dt:dt time:nowSec];
     mf_profiler_end_span(&_profiler, spTab);
 
     /* 4. Global Overlays (Drawer, Modal, ⌘K Command Palette, Frosted PerfHUD) */
@@ -4130,16 +4149,16 @@ static const MfCommandItem kStudioCommands[27] = {
     snprintf(modalTitle, sizeof(modalTitle), "About MetalForge Studio v%s", mf_version_string());
     if ([_ui beginModal:"studio_modal" open:&_modalOpen size:simd_make_float2(576.0f, 272.0f)
                   title:modalTitle outRect:&mr]) {
-        [ctx drawText:"OKLCH Color System, XPBD/BVH Physics, ARM64 ASM & Zero-Leak Safety"
+        [ctx drawText:"Zero-GC HTML+CSS Grid Engine, OKLCH, XPBD/BVH & ARM64 ASM"
                     x:(mr.x + 20.0f) y:(mr.y + 62.0f) align:MF_ALIGN_LEFT font:MF_FONT_SANS size:12.5f bold:YES
                 color:_ui.theme.text_primary alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• v5.0 OKLCH Engine: GPU Wheel (Mode 15) · 11-Step Ramp · WCAG/APCA"
+        [ctx drawText:"• v6.0 Web Engine: Zero-GC HTML+CSS DOM · Grid L2 · Knuth-Plass Wrap"
                     x:(mr.x + 20.0f) y:(mr.y + 88.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• v5.0 Geometry/Physics: XPBD Elastic Chain · 2D BVH · Convex Hull"
+        [ctx drawText:"• v5.0 OKLCH & Physics: GPU Wheel (Mode 15) · XPBD · 2D BVH · Hull"
                     x:(mr.x + 20.0f) y:(mr.y + 110.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
-        [ctx drawText:"• v5.0 Performance: ARM64 NEON ASM · O(N) Radix Sort · SmallBlockPool"
+        [ctx drawText:"• ARM64 NEON ASM · O(N) Radix Sort · SmallBlockPool · 0-Leak Safety"
                     x:(mr.x + 20.0f) y:(mr.y + 132.0f) align:MF_ALIGN_LEFT font:MF_FONT_MONO size:10.2f bold:NO
                 color:_ui.theme.text_muted alpha:1.0f clip:mf_no_clip() overlay:YES];
         [ctx drawText:"• Any-Style · 100k LTTB · OHLC · Node-Graph · Pro Audio · GPU Canvas"
@@ -4164,7 +4183,7 @@ static const MfCommandItem kStudioCommands[27] = {
                             open:&_paletteOpen
                            state:&_paletteState
                            items:kStudioCommands
-                           count:27
+                           count:28
                 outExecutedIndex:&execCmd]) {
         [_ui endCommandPalette];
     }
@@ -4218,16 +4237,25 @@ static const MfCommandItem kStudioCommands[27] = {
 
 - (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt {
     float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleMouseDownAt:pt]) { [self.gfx wake]; return; }
+    }
     [_ui onMouseDownAt:pt pressure:p];
     [self handleInteractiveDownAt:pt];
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDownAt:(NSPoint)pt pressure:(float)pressure {
     (void)ctx;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleMouseDownAt:pt]) { [self.gfx wake]; return; }
+    }
     [_ui onMouseDownAt:pt pressure:pressure];
     [self handleInteractiveDownAt:pt];
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt {
     float p = (ctx && ctx.lastPointerPressure > 0.0f) ? ctx.lastPointerPressure : 1.0f;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleMouseDraggedAt:pt]) { [self.gfx wake]; return; }
+    }
     [_ui onMouseDraggedAt:pt pressure:p];
     if (_draggingOklchWheel) {
         [self updateOklchWheelFromPoint:pt];
@@ -4236,6 +4264,9 @@ static const MfCommandItem kStudioCommands[27] = {
 }
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt pressure:(float)pressure {
     (void)ctx;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleMouseDraggedAt:pt]) { [self.gfx wake]; return; }
+    }
     [_ui onMouseDraggedAt:pt pressure:pressure];
     if (_draggingOklchWheel) {
         [self updateOklchWheelFromPoint:pt];
@@ -4245,19 +4276,100 @@ static const MfCommandItem kStudioCommands[27] = {
 - (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt {
     (void)ctx;
     _draggingOklchWheel = NO;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        [_webUi handleMouseUpAt:pt];
+    }
     [_ui onMouseUpAt:pt];
 }
-- (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt   { (void)ctx; [_ui onMouseMovedAt:pt]; }
-
-- (void)metalContext:(MFMetalContext *)ctx scrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt {
-    (void)ctx; (void)pt;
-    if (_tab == 0 && !_paletteOpen && !_drawerOpen && !_modalOpen) {
-        mf_scroll_impulse(&_scrollPhys, -(float)deltaY * 1.5f, -(float)deltaY * 22.0f);
-        [self.gfx wake];
-    } else if (_tab == 7 && !_paletteOpen && !_drawerOpen && !_modalOpen) {
-        /* StudioMetalView scrollWheel: already routed deltaX/deltaY to [_ui onScrollDeltaX:deltaY:at:] */
-        [self.gfx wake];
+- (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt {
+    (void)ctx;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleMouseMovedAt:pt]) [self.gfx wake];
     }
+    [_ui onMouseMovedAt:pt];
+}
+
+- (void)metalContext:(MFMetalContext *)ctx scrollWithEvent:(NSEvent *)event at:(NSPoint)pt {
+    (void)ctx;
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen) {
+        if ([_webUi handleScrollEvent:event at:pt]) {
+            [self.gfx wake];
+            return;
+        }
+    }
+    [_ui onScrollEvent:event at:pt];
+
+    /* Tab 0 Card 0D ("Scroll & Trauma Shake") interactive horizontal tile strip */
+    if (_tab == 0 && !_paletteOpen && !_drawerOpen && !_modalOpen) {
+        NSEventPhase phase = event.phase;
+        NSEventPhase mphase = event.momentumPhase;
+        BOOL inCard = (_scrollDemoCardRect.w > 10.0f &&
+                       pt.x >= _scrollDemoCardRect.x && pt.x <= _scrollDemoCardRect.x + _scrollDemoCardRect.w &&
+                       pt.y >= _scrollDemoCardRect.y && pt.y <= _scrollDemoCardRect.y + _scrollDemoCardRect.h);
+        if (phase == NSEventPhaseMayBegin || phase == NSEventPhaseBegan) {
+            _scrollDemoLatched = inCard;
+            if (_scrollDemoLatched) {
+                _scrollDemoTouching = YES;
+                _scrollPhys.vel = 0.0f;
+            }
+        }
+        BOOL target = _scrollDemoLatched || (phase == NSEventPhaseNone && mphase == NSEventPhaseNone && inCard);
+        if (target) {
+            float dx = isfinite((float)event.scrollingDeltaX) ? (float)event.scrollingDeltaX : 0.0f;
+            float dy = isfinite((float)event.scrollingDeltaY) ? (float)event.scrollingDeltaY : 0.0f;
+            float delta = (fabsf(dx) >= fabsf(dy)) ? dx : dy;
+            if (phase == NSEventPhaseChanged || phase == NSEventPhaseStationary) {
+                _scrollDemoTouching = YES;
+                _scrollPhys.pos -= delta;
+                _scrollPhys.vel = 0.0f;
+            } else if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+                _scrollDemoTouching = NO;
+                _scrollPhys.pos -= delta;
+                _scrollPhys.vel = 0.0f;
+            } else if (mphase == NSEventPhaseBegan || mphase == NSEventPhaseChanged) {
+                _scrollDemoTouching = NO;
+                float move = -delta;
+                if (_scrollPhys.pos >= _scrollPhys.min_pos && _scrollPhys.pos <= _scrollPhys.max_pos) {
+                    _scrollPhys.vel = 0.0f;
+                    _scrollPhys.pos += move;
+                } else if ((_scrollPhys.pos < _scrollPhys.min_pos && move < 0.0f) ||
+                           (_scrollPhys.pos > _scrollPhys.max_pos && move > 0.0f)) {
+                    _scrollPhys.pos += move * 0.18f;
+                } else {
+                    _scrollPhys.pos += move;
+                }
+            } else if (mphase == NSEventPhaseEnded || mphase == NSEventPhaseCancelled) {
+                _scrollDemoTouching = NO;
+                _scrollDemoLatched = NO;
+            } else if (!event.hasPreciseScrollingDeltas) {
+                float step = -delta;
+                if (!((_scrollPhys.pos <= _scrollPhys.min_pos && step < 0.0f) ||
+                      (_scrollPhys.pos >= _scrollPhys.max_pos && step > 0.0f))) {
+                    if (_scrollPhys.vel * step < 0.0f) _scrollPhys.vel = 0.0f;
+                    mf_scroll_impulse(&_scrollPhys, step * 7.0f, step * 110.0f);
+                }
+            } else {
+                _scrollPhys.pos = fmaxf(_scrollPhys.min_pos, fminf(_scrollPhys.max_pos, _scrollPhys.pos - delta));
+                _scrollPhys.vel = 0.0f;
+            }
+        }
+        if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+            _scrollDemoTouching = NO;
+        }
+        if (mphase == NSEventPhaseEnded || mphase == NSEventPhaseCancelled) {
+            _scrollDemoLatched = NO;
+        }
+    } else {
+        _scrollDemoTouching = NO;
+        _scrollDemoLatched = NO;
+    }
+    [self.gfx wake];
+}
+
+- (void)metalContext:(MFMetalContext *)ctx magnify:(CGFloat)magnification at:(NSPoint)pt {
+    (void)ctx;
+    [_ui onMagnify:magnification at:pt];
+    [self.gfx wake];
 }
 
 - (void)metalContext:(MFMetalContext *)ctx keyDownWithEvent:(NSEvent *)e {
@@ -4278,8 +4390,17 @@ static const MfCommandItem kStudioCommands[27] = {
         return;
     }
 
-    /* UndoStack shortcut when not editing in the v3 CodeEditor */
-    if (cmd && !_paletteOpen && !(_tab == 5 && _codeFocused) && [chars isEqualToString:@"z"]) {
+    /* Tab 9 Zero-GC HTML+CSS DOM text input routing (preserve ⌘ shortcuts when not typing) */
+    if (_tab == 8 && _webUi && !_drawerOpen && !_modalOpen && !_paletteOpen && !cmd) {
+        if ([_webUi hasFocusedTextInput] && [_webUi handleKeyDownEvent:e]) {
+            [self.gfx wake];
+            return;
+        }
+    }
+
+    /* UndoStack shortcut when not editing in the v3 CodeEditor or Tab 9 Web UI */
+    BOOL webTyping = (_tab == 8 && _webUi && [_webUi hasFocusedTextInput]);
+    if (cmd && !_paletteOpen && !(_tab == 5 && _codeFocused) && !webTyping && [chars isEqualToString:@"z"]) {
         if (shift) {
             if (studio_undo_step_forward(&_undoStack)) [_ui pushToast:"Redo (⇧⌘Z)" accentHex:0x10B981 duration:1.8f];
         } else {
@@ -4303,18 +4424,17 @@ static const MfCommandItem kStudioCommands[27] = {
                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
                                                          NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered defer:NO];
-    self.window.title = [NSString stringWithFormat:@"MetalForge Studio v%s — OKLCH, XPBD/BVH, ARM64 ASM & Any-Style", mf_version_string()];
+    self.window.title = [NSString stringWithFormat:@"MetalForge Studio v%s — Zero-GC HTML+CSS Grid, OKLCH, XPBD/BVH & ARM64 ASM", mf_version_string()];
     self.window.minSize = NSMakeSize(1160, 720);
     [self.window center];
 
-    self.view = [[StudioMetalView alloc] initWithFrame:frame device:MTLCreateSystemDefaultDevice()];
+    self.view = [[MFMetalView alloc] initWithFrame:frame device:MTLCreateSystemDefaultDevice()];
     self.view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.window.contentView = self.view;
 
     self.gfx = [[MFMetalContext alloc] initWithView:self.view];
     self.gfx.delegate = self;
     self.ui = [[MFUICtx alloc] initWithMetalContext:self.gfx];
-    self.view.uiCtx = self.ui;
 
     [self.window makeKeyAndOrderFront:nil];
     [self.window makeFirstResponder:self.view];
@@ -4340,11 +4460,10 @@ static const MfCommandItem kStudioCommands[27] = {
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
 
     const int W = 1280, H = 800;
-    self.view = [[StudioMetalView alloc] initWithFrame:NSMakeRect(0, 0, W, H) device:MTLCreateSystemDefaultDevice()];
+    self.view = [[MFMetalView alloc] initWithFrame:NSMakeRect(0, 0, W, H) device:MTLCreateSystemDefaultDevice()];
     self.gfx = [[MFMetalContext alloc] initWithView:self.view];
     self.gfx.delegate = self;
     self.ui = [[MFUICtx alloc] initWithMetalContext:self.gfx];
-    self.view.uiCtx = self.ui;
 
     /* 1. Motion & Physics (Light) with XPBD/BVH/Hull, active particles, ripples, springs & toast */
     _tab = 0; _dark = NO; _accentIdx = 0; _stylePresetIdx = 0; _useOklchSeed = NO; _perfHudOpen = NO; _paletteOpen = NO;
@@ -4352,7 +4471,7 @@ static const MfCommandItem kStudioCommands[27] = {
     studio_xpbd_impulse_chain(&_xpbdLab, -260.0f, -55.0f);
     mf_particles_confetti(&_particles, 1135.0f, 595.0f, 56);
     mf_ripples_spawn(&_ripples, 1135.0f, 595.0f, 76.0f, 0.70f, 0.01f, 0.52f, 0.78f, 0.95f);
-    [_ui pushToast:"MetalForge Studio v5.0.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
+    [_ui pushToast:"MetalForge Studio v6.0.0 · 120Hz Ready" accentHex:0x10B981 duration:0.65f];
     for (int i = 0; i < 16; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:(double)i * 0.016];
     BOOL ok1 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"01_motion_light.png"]
                                        width:W height:H dt:(1.0f / 60.0f) time:0.35];
@@ -4473,10 +4592,28 @@ static const MfCommandItem kStudioCommands[27] = {
     BOOL ok13 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"13_v5_oklch_xpbd.png"]
                                         width:W height:H dt:(1.0f / 60.0f) time:8.15];
 
+    /* 14. v6.0 Zero-GC HTML + CSS Web UI Showcase — SaaS Bento Dashboard (Dark) */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 8; _dark = YES; _stylePresetIdx = 0; _useOklchSeed = NO; _accentIdx = 0;
+    if (!_webUi) _webUi = [[StudioWebUIController alloc] initWithMetalContext:self.gfx];
+    [_webUi selectPreset:0];
+    [_webUi triggerDemoDeploy];
+    for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:8.4 + (double)i * 0.016];
+    BOOL ok14 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"14_v6_webui_bento_dark.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:8.75];
+
+    /* 15. v6.0 Zero-GC HTML + CSS Web UI Showcase — Auto-Wrap Typography Lab (Light) */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 8; _dark = NO; _stylePresetIdx = 0; _useOklchSeed = NO; _accentIdx = 0;
+    [_webUi selectPreset:1];
+    for (int i = 0; i < 12; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:9.0 + (double)i * 0.016];
+    BOOL ok15 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"15_v6_webui_typo_light.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:9.35];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d oklch_v5=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d oklch_v5=%d webui_bento=%d webui_typo=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13, ok14, ok15);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15) ? 0 : 1;
 }
 
 @end

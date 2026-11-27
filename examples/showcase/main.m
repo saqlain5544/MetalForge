@@ -294,6 +294,16 @@ static const uint32_t kAccents[4] = { 0x0284C7, 0x10B981, 0x8B5CF6, 0xF59E0B };
 - (void)metalContext:(MFMetalContext *)ctx mouseDraggedAt:(NSPoint)pt { (void)ctx; [_ui onMouseDraggedAt:pt]; }
 - (void)metalContext:(MFMetalContext *)ctx mouseUpAt:(NSPoint)pt      { (void)ctx; [_ui onMouseUpAt:pt]; }
 - (void)metalContext:(MFMetalContext *)ctx mouseMovedAt:(NSPoint)pt   { (void)ctx; [_ui onMouseMovedAt:pt]; }
+- (void)metalContext:(MFMetalContext *)ctx scrollWithEvent:(NSEvent *)event at:(NSPoint)pt {
+    (void)ctx;
+    [_ui onScrollEvent:event at:pt];
+    [self.gfx wake];
+}
+- (void)metalContext:(MFMetalContext *)ctx magnify:(CGFloat)magnification at:(NSPoint)pt {
+    (void)ctx;
+    [_ui onMagnify:magnification at:pt];
+    [self.gfx wake];
+}
 - (void)metalContext:(MFMetalContext *)ctx keyDownWithEvent:(NSEvent *)e { (void)ctx; [_ui onKeyDown:e]; }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)n {

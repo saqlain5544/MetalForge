@@ -441,6 +441,27 @@ fn snapDetent(projected: f32, max_pos: f32, snap: f32) f32 {
     return clampf(@round(clamped / snap) * snap, 0.0, max_pos);
 }
 
+fn axisPosEps(ref_pos: f32) f32 {
+    // At large f32 offsets (e.g. 100k-row VirtualList at 3.2M pt, 1 ULP = 0.25pt),
+    // scale settle epsilon above 1 ULP so springs always settle to 0% idle GPU.
+    return @max(@as(f32, 0.25), @abs(ref_pos) * 2.5e-7);
+}
+
+fn axisVelEps(ref_pos: f32, omega: f32) f32 {
+    // A critical spring quantized to 1 f32 ULP at large offsets has a restoring limit-cycle
+    // velocity of ~0.5 * omega * ULP. Scale velocity settle threshold cleanly above that floor.
+    const ulp = @abs(ref_pos) * 1.1920929e-7;
+    return @max(@as(f32, 1.0), ulp * omega * 1.5);
+}
+
+fn inverseRubberBand(rubber: f32, dimension: f32, coeff: f32) f32 {
+    if (!math.isFinite(rubber) or !math.isFinite(dimension) or dimension <= 1.0) return 0.0;
+    const c = if (math.isFinite(coeff) and coeff > 0.0) coeff else 0.55;
+    const sign: f32 = if (rubber < 0.0) -1.0 else 1.0;
+    const ar = @min(@abs(rubber), dimension * 0.95);
+    return sign * (ar * dimension) / (c * (dimension - ar));
+}
+
 fn stepScrollAxis(
     pos: *f32,
     vel: *f32,
@@ -462,8 +483,10 @@ fn stepScrollAxis(
     if (has_target.*) {
         const tgt = clampf(target.*, 0.0, max_pos);
         target.* = tgt;
+        const eps = axisPosEps(tgt);
+        const veps = axisVelEps(tgt, tw);
         springCriticalStep(pos, vel, tgt, tw, dt);
-        if (@abs(pos.* - tgt) < 0.25 and @abs(vel.*) < 1.0) {
+        if (@abs(pos.* - tgt) <= eps and @abs(vel.*) <= veps) {
             pos.* = tgt;
             vel.* = 0.0;
             has_target.* = false;
@@ -474,7 +497,7 @@ fn stepScrollAxis(
 
     if (pos.* < 0.0) {
         springCriticalStep(pos, vel, 0.0, rw, dt);
-        if (@abs(pos.*) < 0.25 and @abs(vel.*) < 1.0) {
+        if (@abs(pos.*) <= 0.25 and @abs(vel.*) < 1.0) {
             pos.* = 0.0;
             vel.* = 0.0;
             return false;
@@ -483,8 +506,10 @@ fn stepScrollAxis(
     }
 
     if (pos.* > max_pos) {
+        const eps = axisPosEps(max_pos);
+        const veps = axisVelEps(max_pos, rw);
         springCriticalStep(pos, vel, max_pos, rw, dt);
-        if (@abs(pos.* - max_pos) < 0.25 and @abs(vel.*) < 1.0) {
+        if (@abs(pos.* - max_pos) <= eps and @abs(vel.*) <= veps) {
             pos.* = max_pos;
             vel.* = 0.0;
             return false;
@@ -496,11 +521,13 @@ fn stepScrollAxis(
     if (math.isFinite(snap) and snap > 0.0 and @abs(vel.*) < 120.0) {
         const projected = pos.* + vel.* / r;
         const detent = snapDetent(projected, max_pos, snap);
-        if (@abs(pos.* - detent) >= 0.25 or @abs(vel.*) >= 1.0) {
+        const eps = axisPosEps(detent);
+        const veps = axisVelEps(detent, tw);
+        if (@abs(pos.* - detent) > eps or @abs(vel.*) > veps) {
             target.* = detent;
             has_target.* = true;
             springCriticalStep(pos, vel, detent, tw, dt);
-            if (@abs(pos.* - detent) < 0.25 and @abs(vel.*) < 1.0) {
+            if (@abs(pos.* - detent) <= eps and @abs(vel.*) <= veps) {
                 pos.* = detent;
                 vel.* = 0.0;
                 has_target.* = false;
@@ -590,8 +617,10 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     if (!math.isFinite(p.vel)) p.vel = 0.0;
     const dt = @min(dt_in, 0.1);
     if (p.pos < p.min_pos) {
+        const eps = axisPosEps(p.min_pos);
+        const veps = axisVelEps(p.min_pos, p.rubber_omega);
         springCriticalStep(&p.pos, &p.vel, p.min_pos, p.rubber_omega, dt);
-        if (@abs(p.pos - p.min_pos) < 0.25 and @abs(p.vel) < 1.0) {
+        if (@abs(p.pos - p.min_pos) <= eps and @abs(p.vel) <= veps) {
             p.pos = p.min_pos;
             p.vel = 0.0;
             return false;
@@ -599,8 +628,10 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
         return true;
     }
     if (p.pos > p.max_pos) {
+        const eps = axisPosEps(p.max_pos);
+        const veps = axisVelEps(p.max_pos, p.rubber_omega);
         springCriticalStep(&p.pos, &p.vel, p.max_pos, p.rubber_omega, dt);
-        if (@abs(p.pos - p.max_pos) < 0.25 and @abs(p.vel) < 1.0) {
+        if (@abs(p.pos - p.max_pos) <= eps and @abs(p.vel) <= veps) {
             p.pos = p.max_pos;
             p.vel = 0.0;
             return false;
@@ -669,12 +700,14 @@ export fn mf_scroll_view_wheel(sv: ?*ScrollView, dx: f32, dy: f32, vel_x: f32, v
         touched = true;
     }
     if (math.isFinite(vel_x) and vel_x != 0.0) {
-        p.vx = clampf(p.vx + vel_x, -25000.0, 25000.0);
+        const base_vx = if ((p.vx > 0.0 and vel_x < 0.0) or (p.vx < 0.0 and vel_x > 0.0)) @as(f32, 0.0) else p.vx;
+        p.vx = clampf(base_vx + vel_x, -25000.0, 25000.0);
         p.has_target_x = false;
         touched = true;
     }
     if (math.isFinite(vel_y) and vel_y != 0.0) {
-        p.vy = clampf(p.vy + vel_y, -25000.0, 25000.0);
+        const base_vy = if ((p.vy > 0.0 and vel_y < 0.0) or (p.vy < 0.0 and vel_y > 0.0)) @as(f32, 0.0) else p.vy;
+        p.vy = clampf(base_vy + vel_y, -25000.0, 25000.0);
         p.has_target_y = false;
         touched = true;
     }
@@ -690,8 +723,25 @@ export fn mf_scroll_view_drag_begin(sv: ?*ScrollView) void {
     p.has_target_y = false;
     p.vx = 0.0;
     p.vy = 0.0;
-    p.drag_raw_x = if (math.isFinite(p.x)) p.x else 0.0;
-    p.drag_raw_y = if (math.isFinite(p.y)) p.y else 0.0;
+    const mx = scrollViewMaxX(p);
+    const my = scrollViewMaxY(p);
+    const dim_x = @max(p.viewport_w, 100.0);
+    const dim_y = @max(p.viewport_h, 100.0);
+    const coeff = if (math.isFinite(p.rubber_coeff) and p.rubber_coeff > 0.0) p.rubber_coeff else 0.55;
+    const sx = if (math.isFinite(p.x)) p.x else 0.0;
+    const sy = if (math.isFinite(p.y)) p.y else 0.0;
+    p.drag_raw_x = if (sx < 0.0)
+        inverseRubberBand(sx, dim_x, coeff)
+    else if (sx > mx)
+        mx + inverseRubberBand(sx - mx, dim_x, coeff)
+    else
+        sx;
+    p.drag_raw_y = if (sy < 0.0)
+        inverseRubberBand(sy, dim_y, coeff)
+    else if (sy > my)
+        my + inverseRubberBand(sy - my, dim_y, coeff)
+    else
+        sy;
     p.active = true;
 }
 
@@ -1322,4 +1372,44 @@ test "Regression: Springs NaN/Inf/overdamped, invalid C enum, ping-pong multi-pe
     mf_particles_burst(&pp, 0, 0, 4, 10, 20, 4, math.nan(f32), 100, 1, 1, 1);
     for (0..100) |_| _ = mf_particles_step(&pp, 0.02);
     try std.testing.expect(!mf_particles_step(&pp, 0.02));
+}
+
+test "Regression: 100k-row ScrollView large-offset ULP settle, zero-pop re-drag, and wheel direction reversal" {
+    // 1. At 100,000 rows * 32pt = 3,200,000pt (f32 ULP = 0.25pt), scroll_to & overscroll must settle to 0% idle
+    var sv = ScrollView{};
+    mf_scroll_view_init(&sv, 480.0, 290.0, 480.0, 100000.0 * 32.0);
+    mf_scroll_view_scroll_to(&sv, 0.0, 99990.0 * 32.0, true);
+    var steps: usize = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 600) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expectApproxEqAbs(@as(f32, 99990.0 * 32.0), sv.y, 1.0);
+
+    // Overscroll past bottom of 100k list must rebound and sleep
+    sv.y = (100000.0 * 32.0 - 290.0) + 45.0;
+    sv.active = true;
+    steps = 0;
+    while (mf_scroll_view_step(&sv, 1.0 / 120.0) and steps < 600) : (steps += 1) {}
+    try std.testing.expect(!mf_scroll_view_is_active(&sv));
+    try std.testing.expectApproxEqAbs(@as(f32, 100000.0 * 32.0 - 290.0), sv.y, 1.0);
+
+    // 2. Re-grabbing while already overscrolled must not pop position
+    var sv2 = ScrollView{};
+    mf_scroll_view_init(&sv2, 400.0, 600.0, 400.0, 2000.0);
+    mf_scroll_view_drag_begin(&sv2);
+    mf_scroll_view_drag_move(&sv2, 0.0, -200.0, 1.0 / 60.0);
+    const over_y = sv2.y;
+    try std.testing.expect(over_y < -20.0 and over_y > -200.0);
+    mf_scroll_view_drag_end(&sv2, 0.0, 0.0);
+    _ = mf_scroll_view_step(&sv2, 1.0 / 120.0);
+    const mid_y = sv2.y;
+    mf_scroll_view_drag_begin(&sv2);
+    mf_scroll_view_drag_move(&sv2, 0.0, 0.0, 1.0 / 120.0);
+    try std.testing.expectApproxEqAbs(mid_y, sv2.y, 1e-2);
+
+    // 3. Reversing wheel direction mid-coast immediately reverses velocity
+    mf_scroll_view_scroll_to(&sv2, 0.0, 500.0, false);
+    mf_scroll_view_wheel(&sv2, 0.0, 10.0, 0.0, 1400.0);
+    try std.testing.expect(sv2.vy > 0.0);
+    mf_scroll_view_wheel(&sv2, 0.0, -10.0, 0.0, -200.0);
+    try std.testing.expect(sv2.vy < 0.0);
 }

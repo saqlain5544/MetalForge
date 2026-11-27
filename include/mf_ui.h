@@ -295,6 +295,14 @@ typedef struct {
 - (void)onMouseMovedAt:(NSPoint)pt;
 - (void)onScrollDeltaY:(CGFloat)deltaY at:(NSPoint)pt;
 - (void)onScrollDeltaX:(CGFloat)deltaX deltaY:(CGFloat)deltaY at:(NSPoint)pt;
+- (void)onScrollDeltaX:(CGFloat)deltaX
+                deltaY:(CGFloat)deltaY
+               precise:(BOOL)precise
+                 phase:(NSEventPhase)phase
+         momentumPhase:(NSEventPhase)momentumPhase
+                    at:(NSPoint)pt;
+- (void)onScrollEvent:(NSEvent *)event at:(NSPoint)pt;
+- (void)onMagnify:(CGFloat)magnification at:(NSPoint)pt;
 - (void)onKeyDown:(NSEvent *)event;
 
 /* Per-frame coalesced sub-frame pointer samples (cleared at endFrame) */

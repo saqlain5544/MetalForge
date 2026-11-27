@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 12 C-ABI test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 15 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
@@ -59,6 +59,8 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test_canvas", .src = "tests/test_canvas.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_oklch", .src = "tests/test_oklch.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_geom_physics", .src = "tests/test_geom_physics.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_css", .src = "tests/test_css.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_dom", .src = "tests/test_dom.c", .extra_flags = &.{"-lm"} },
     };
 
     for (c_tests) |tc| {
@@ -107,6 +109,96 @@ pub fn build(b: *std.Build) void {
     a11y_run_cmd.step.dependOn(&a11y_cc_cmd.step);
     test_c_step.dependOn(&a11y_run_cmd.step);
 
+    // test_ui_input verifies MFUICtx tap-to-click, drag commit, native trackpad/wheel scroll & pinch gestures
+    const ui_input_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iinclude",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
+        "src/mf_ui.m",
+        "tests/test_ui_input.m",
+    });
+    ui_input_cc_cmd.addArtifactArg(zig_lib);
+    ui_input_cc_cmd.addArgs(&.{
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-lm",
+        "-o", "zig-out/bin/test_ui_input",
+    });
+    ui_input_cc_cmd.step.dependOn(&mkdir_bin.step);
+
+    const ui_input_run_cmd = b.addSystemCommand(&.{"zig-out/bin/test_ui_input"});
+    ui_input_run_cmd.step.dependOn(&ui_input_cc_cmd.step);
+    test_c_step.dependOn(&ui_input_run_cmd.step);
+
+    // test_css_render verifies full Metal GPU CSS Grid, gradients, Gaussian shadows, 3D transforms, images, backdrop blur & CoreText
+    const css_render_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iinclude",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "tests/test_css_render.m",
+    });
+    css_render_cc_cmd.addArtifactArg(zig_lib);
+    css_render_cc_cmd.addArgs(&.{
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-lm",
+        "-o", "zig-out/bin/test_css_render",
+    });
+    css_render_cc_cmd.step.dependOn(&mkdir_bin.step);
+
+    const css_render_run_cmd = b.addSystemCommand(&.{"zig-out/bin/test_css_render"});
+    css_render_run_cmd.step.dependOn(&css_render_cc_cmd.step);
+    test_c_step.dependOn(&css_render_run_cmd.step);
+
+    // test_dom_render verifies declarative HTML + CSS + pure C event runtime + Metal GPU MFDomHost rendering
+    const dom_render_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iinclude",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
+        "tests/test_dom_render.m",
+    });
+    dom_render_cc_cmd.addArtifactArg(zig_lib);
+    dom_render_cc_cmd.addArgs(&.{
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-lm",
+        "-o", "zig-out/bin/test_dom_render",
+    });
+    dom_render_cc_cmd.step.dependOn(&mkdir_bin.step);
+
+    const dom_render_run_cmd = b.addSystemCommand(&.{"zig-out/bin/test_dom_render"});
+    dom_render_run_cmd.step.dependOn(&dom_render_cc_cmd.step);
+    test_c_step.dependOn(&dom_render_run_cmd.step);
+
     // 3c. Core Microbenchmarks (`zig build bench`, always ReleaseFast + -O3)
     const bench_zig_lib = if (optimize == .fast)
         zig_lib
@@ -149,6 +241,8 @@ pub fn build(b: *std.Build) void {
         "src/mf_audio_mac.c",
         "src/mf_platform.m",
         "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
         "src/mf_ui.m",
         "examples/showcase/main.m",
         "zig-out/lib/libmetalforge_zig.a",
@@ -186,6 +280,8 @@ pub fn build(b: *std.Build) void {
         "src/mf_audio_mac.c",
         "src/mf_platform.m",
         "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
         "src/mf_ui.m",
         "examples/companion/main.m",
         "zig-out/lib/libmetalforge_zig.a",

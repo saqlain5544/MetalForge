@@ -347,7 +347,7 @@ int main(void) {
 
     /* 13. Version & ABI contract */
     CHECK(strcmp(mf_version_string(), MF_VERSION_STRING) == 0 && mf_abi_is_compatible(),
-          "version & ABI contract match 5.0.0 / 50000");
+          "version & ABI contract match 6.0.0 / 60000");
 
     printf("test_memory_concurrent: %d checks PASSED\n", g_pass);
     return 0;
