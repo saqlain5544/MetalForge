@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
+#import <objc/runtime.h>
 #import "mf_ui.h"
 #import "mf_metal.h"
 #import "mf_text_buffer.h"
@@ -629,7 +630,11 @@ static int test_memory_bounds_and_lazy_alloc(void) {
     MFMetalContext *localGfx = [[MFMetalContext alloc] initWithView:localView];
     localView.paused = YES;
 
-    /* 9a. Lazy GPU buffer & blur target allocation (0 bytes upfront vs old ~12.2 MB) */
+    /* 9a. Lazy GPU buffer, CPU queue & blur target allocation (upfront RAM < 128 KB vs old ~1.1 MB) */
+    CHECK(class_getInstanceSize([MFMetalContext class]) < 128u * 1024u,
+          "MFMetalContext lazy CPU queues keep upfront instance RAM under 128 KB");
+    CHECK(class_getInstanceSize([MFUICtx class]) < 200u * 1024u,
+          "MFUICtx lazy MfFlexTree keeps upfront instance RAM under 200 KB");
     CHECK(localGfx.gpuBufferBytes == 0, "fresh MFMetalContext starts with 0 GPU buffer bytes");
     CHECK(localGfx.hasBlurTargets == NO, "fresh MFMetalContext starts with no blur render targets");
     CHECK(localGfx.textCacheBytes == 0, "fresh MFMetalContext starts with 0 text cache bytes");

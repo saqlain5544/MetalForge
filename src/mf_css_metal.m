@@ -207,6 +207,36 @@ static inline uint32_t mf_css_weight_bucket(float w) {
     return 900u;
 }
 
+static inline uint64_t mf_css_hash_bytes(const void *data, size_t len, uint64_t h) {
+    const uint8_t *p = (const uint8_t *)data;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static inline uint64_t mf_css_hash_u32(uint32_t v, uint64_t h) {
+    h ^= (uint64_t)v;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static inline uint64_t mf_css_hash_f32(float f, uint64_t h) {
+    uint32_t bits = 0;
+    memcpy(&bits, &f, sizeof(bits));
+    h ^= (uint64_t)bits;
+    h *= 1099511628211ULL;
+    return h;
+}
+
+static inline uint64_t mf_css_hash_c4(MfColor4 c, uint64_t h) {
+    h = mf_css_hash_f32(c.r, h);
+    h = mf_css_hash_f32(c.g, h);
+    h = mf_css_hash_f32(c.b, h);
+    return mf_css_hash_f32(c.a, h);
+}
+
 static inline uint64_t mf_css_font_cache_key(const MfCssTypography *typo, float sz) {
     uint32_t qFS = (uint32_t)lroundf(fmaxf(4.0f, sz) * 4.0f);
     uint32_t wb  = mf_css_weight_bucket(typo ? typo->font_weight : 400.0f);
@@ -214,13 +244,13 @@ static inline uint64_t mf_css_font_cache_key(const MfCssTypography *typo, float 
     uint32_t sty = typo ? typo->font_style : 0u;
     uint32_t tab = typo ? (uint32_t)typo->tabular_nums : 0u;
     uint64_t h = 14695981039346656037ULL;
-    h = mf_fnv1a(&qFS, sizeof(qFS), h);
-    h = mf_fnv1a(&wb,  sizeof(wb),  h);
-    h = mf_fnv1a(&gen, sizeof(gen), h);
-    h = mf_fnv1a(&sty, sizeof(sty), h);
-    h = mf_fnv1a(&tab, sizeof(tab), h);
+    h = mf_css_hash_u32(qFS, h);
+    h = mf_css_hash_u32(wb,  h);
+    h = mf_css_hash_u32(gen, h);
+    h = mf_css_hash_u32(sty, h);
+    h = mf_css_hash_u32(tab, h);
     if (typo && typo->font_family[0] != '\0') {
-        h = mf_fnv1a(typo->font_family, strnlen(typo->font_family, sizeof(typo->font_family)), h);
+        h = mf_css_hash_bytes(typo->font_family, strnlen(typo->font_family, sizeof(typo->font_family)), h);
     }
     return h;
 }
@@ -228,18 +258,19 @@ static inline uint64_t mf_css_font_cache_key(const MfCssTypography *typo, float 
 static inline uint64_t mf_css_measure_base_key(const char *utf8, size_t len, const MfCssTypography *typo) {
     float fs = (typo && typo->font_size.unit == MF_CSS_UNIT_PX && typo->font_size.value > 0.0f)
         ? typo->font_size.value : 14.0f;
-    uint64_t h = mf_fnv1a(utf8, len, 14695981039346656037ULL);
+    uint64_t h = mf_css_hash_bytes(utf8, len, 14695981039346656037ULL);
     uint64_t fk = mf_css_font_cache_key(typo, fs);
-    h = mf_fnv1a(&fk, sizeof(fk), h);
+    h ^= fk;
+    h *= 1099511628211ULL;
     if (typo) {
-        h = mf_fnv1a(&typo->line_height, sizeof(typo->line_height), h);
-        h = mf_fnv1a(&typo->line_height_px, sizeof(typo->line_height_px), h);
-        h = mf_fnv1a(&typo->letter_spacing, sizeof(typo->letter_spacing), h);
-        h = mf_fnv1a(&typo->word_spacing, sizeof(typo->word_spacing), h);
-        h = mf_fnv1a(&typo->white_space, sizeof(typo->white_space), h);
-        h = mf_fnv1a(&typo->overflow_wrap, sizeof(typo->overflow_wrap), h);
-        h = mf_fnv1a(&typo->line_clamp, sizeof(typo->line_clamp), h);
-        h = mf_fnv1a(&typo->optimal_wrapping, sizeof(typo->optimal_wrapping), h);
+        h = mf_css_hash_f32(typo->line_height, h);
+        h = mf_css_hash_f32(typo->line_height_px, h);
+        h = mf_css_hash_f32(typo->letter_spacing, h);
+        h = mf_css_hash_f32(typo->word_spacing, h);
+        h = mf_css_hash_u32(typo->white_space, h);
+        h = mf_css_hash_u32(typo->overflow_wrap, h);
+        h = mf_css_hash_u32(typo->line_clamp, h);
+        h = mf_css_hash_u32((uint32_t)typo->optimal_wrapping, h);
     }
     return h;
 }
@@ -384,6 +415,10 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
     uint32_t               _textCacheCount;
     uint64_t               _useClock;
     MfCssMeasureBridge     _measureBridge;
+    NSMutableParagraphStyle *_paraLtr;
+    NSMutableParagraphStyle *_paraRtl;
+    NSMutableDictionary     *_bakeAttrs;
+    NSMutableDictionary     *_measureAttrs;
 }
 
 - (MFMetalContext *)metalContext { return _gfx; }
@@ -612,11 +647,16 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
 
     NSFont *font = fc ? fc->font : mf_css_build_nsfont(typo, fs);
     if (!font) return (float)len * fs * 0.55f;
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObject:font forKey:NSFontAttributeName];
-    if (typo && fabsf(typo->letter_spacing) > 1e-4f) {
-        attrs[NSKernAttributeName] = @(typo->letter_spacing);
+    if (!_measureAttrs) {
+        _measureAttrs = [[NSMutableDictionary alloc] initWithCapacity:2];
     }
-    NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:attrs];
+    _measureAttrs[NSFontAttributeName] = font;
+    if (typo && fabsf(typo->letter_spacing) > 1e-4f) {
+        _measureAttrs[NSKernAttributeName] = @(typo->letter_spacing);
+    } else {
+        [_measureAttrs removeObjectForKey:NSKernAttributeName];
+    }
+    NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:_measureAttrs];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
     if (!line) return (float)len * fs * 0.55f;
     double adv = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
@@ -694,47 +734,46 @@ static void mf_css_draw_decoration(CGContextRef cg,
     float safeMaxH = (isfinite(maxH) && maxH > 0.0f) ? fminf(maxH, 16384.0f) : 0.0f;
     float safeFS   = (isfinite(resolvedFS) && resolvedFS > 0.0f) ? fminf(resolvedFS, 512.0f) : 14.0f;
 
-    MfCssTypography effTypo = *typo;
-    effTypo.font_size = mf_css_px(safeFS);
-
-    /* Compute cache hash covering text + all typography styling + layout width + scale */
+    /* Compute cache hash inline (0 FFI calls, 0 struct copy before cache lookup!) */
     uint32_t qW  = (uint32_t)lroundf(safeMaxW * 2.0f);
-    uint32_t qFS = (uint32_t)lroundf(effTypo.font_size.value * 4.0f);
+    uint32_t qFS = (uint32_t)lroundf(safeFS * 4.0f);
     uint32_t qSc = (uint32_t)lroundf(scale * 2.0f);
-    MfColor4 rgbaC = effTypo.color.srgb;
-    MfColor4 decC  = effTypo.text_decoration_color.srgb;
-    MfColor4 shC   = effTypo.text_shadow.color.srgb;
+    MfColor4 rgbaC = typo->color.srgb;
+    MfColor4 decC  = typo->text_decoration_color.srgb;
+    MfColor4 shC   = typo->text_shadow.color.srgb;
 
-    uint64_t h = mf_fnv1a(utf8, len, 14695981039346656037ULL);
-    h = mf_fnv1a(&qW, sizeof(qW), h);
-    h = mf_fnv1a(&qFS, sizeof(qFS), h);
-    h = mf_fnv1a(&qSc, sizeof(qSc), h);
-    h = mf_fnv1a(&rgbaC, sizeof(rgbaC), h);
-    h = mf_fnv1a(&effTypo.font_generic, sizeof(effTypo.font_generic), h);
-    if (effTypo.font_family[0] != '\0') {
-        h = mf_fnv1a(effTypo.font_family, strnlen(effTypo.font_family, sizeof(effTypo.font_family)), h);
+    uint64_t h = mf_css_hash_bytes(utf8, len, 14695981039346656037ULL);
+    h = mf_css_hash_u32(qW, h);
+    h = mf_css_hash_u32(qFS, h);
+    h = mf_css_hash_u32(qSc, h);
+    h = mf_css_hash_c4(rgbaC, h);
+    h = mf_css_hash_u32(typo->font_generic, h);
+    if (typo->font_family[0] != '\0') {
+        h = mf_css_hash_bytes(typo->font_family, strnlen(typo->font_family, sizeof(typo->font_family)), h);
     }
-    h = mf_fnv1a(&effTypo.font_weight, sizeof(effTypo.font_weight), h);
-    h = mf_fnv1a(&effTypo.font_style, sizeof(effTypo.font_style), h);
-    h = mf_fnv1a(&effTypo.line_height, sizeof(effTypo.line_height), h);
-    h = mf_fnv1a(&effTypo.line_height_px, sizeof(effTypo.line_height_px), h);
-    h = mf_fnv1a(&effTypo.letter_spacing, sizeof(effTypo.letter_spacing), h);
-    h = mf_fnv1a(&effTypo.word_spacing, sizeof(effTypo.word_spacing), h);
-    h = mf_fnv1a(&effTypo.text_align, sizeof(effTypo.text_align), h);
-    h = mf_fnv1a(&effTypo.text_decoration_line, sizeof(effTypo.text_decoration_line), h);
-    h = mf_fnv1a(&effTypo.text_decoration_style, sizeof(effTypo.text_decoration_style), h);
-    h = mf_fnv1a(&effTypo.text_decoration_thickness, sizeof(effTypo.text_decoration_thickness), h);
-    h = mf_fnv1a(&decC, sizeof(decC), h);
-    h = mf_fnv1a(&effTypo.text_transform, sizeof(effTypo.text_transform), h);
-    h = mf_fnv1a(&effTypo.white_space, sizeof(effTypo.white_space), h);
-    h = mf_fnv1a(&effTypo.overflow_wrap, sizeof(effTypo.overflow_wrap), h);
-    h = mf_fnv1a(&effTypo.text_overflow, sizeof(effTypo.text_overflow), h);
-    h = mf_fnv1a(&effTypo.line_clamp, sizeof(effTypo.line_clamp), h);
-    h = mf_fnv1a(&effTypo.direction, sizeof(effTypo.direction), h);
-    h = mf_fnv1a(&effTypo.tabular_nums, sizeof(effTypo.tabular_nums), h);
-    h = mf_fnv1a(&effTypo.optimal_wrapping, sizeof(effTypo.optimal_wrapping), h);
-    h = mf_fnv1a(&effTypo.text_shadow.offset_x, sizeof(float) * 3, h);
-    h = mf_fnv1a(&shC, sizeof(shC), h);
+    h = mf_css_hash_f32(typo->font_weight, h);
+    h = mf_css_hash_u32(typo->font_style, h);
+    h = mf_css_hash_f32(typo->line_height, h);
+    h = mf_css_hash_f32(typo->line_height_px, h);
+    h = mf_css_hash_f32(typo->letter_spacing, h);
+    h = mf_css_hash_f32(typo->word_spacing, h);
+    h = mf_css_hash_u32(typo->text_align, h);
+    h = mf_css_hash_u32(typo->text_decoration_line, h);
+    h = mf_css_hash_u32(typo->text_decoration_style, h);
+    h = mf_css_hash_f32(typo->text_decoration_thickness, h);
+    h = mf_css_hash_c4(decC, h);
+    h = mf_css_hash_u32(typo->text_transform, h);
+    h = mf_css_hash_u32(typo->white_space, h);
+    h = mf_css_hash_u32(typo->overflow_wrap, h);
+    h = mf_css_hash_u32(typo->text_overflow, h);
+    h = mf_css_hash_u32(typo->line_clamp, h);
+    h = mf_css_hash_u32(typo->direction, h);
+    h = mf_css_hash_u32((uint32_t)typo->tabular_nums, h);
+    h = mf_css_hash_u32((uint32_t)typo->optimal_wrapping, h);
+    h = mf_css_hash_f32(typo->text_shadow.offset_x, h);
+    h = mf_css_hash_f32(typo->text_shadow.offset_y, h);
+    h = mf_css_hash_f32(typo->text_shadow.blur_radius, h);
+    h = mf_css_hash_c4(shC, h);
 
     uint32_t setBase = (uint32_t)(h & (MF_CSS_TEXT_CACHE_SETS - 1u)) * MF_CSS_TEXT_CACHE_WAYS;
     int lruSlot = (int)setBase;
@@ -753,6 +792,9 @@ static void mf_css_draw_decoration(CGContextRef cg,
             lruSlot = i;
         }
     }
+
+    MfCssTypography effTypo = *typo;
+    effTypo.font_size = mf_css_px(safeFS);
 
     /* Apply CSS text-transform before Knuth-Plass line breaking */
     char xformBuf[4096];
@@ -859,16 +901,24 @@ static void mf_css_draw_decoration(CGContextRef cg,
     float descent = fc ? fc->descent : (float)CTFontGetDescent((__bridge CTFontRef)font);
     NSColor *fgColor = [NSColor colorWithSRGBRed:rgbaC.r green:rgbaC.g blue:rgbaC.b alpha:rgbaC.a];
 
-    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-    ps.baseWritingDirection = isRtl ? NSWritingDirectionRightToLeft : NSWritingDirectionLeftToRight;
-
-    NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObjectsAndKeys:
-        font, NSFontAttributeName,
-        fgColor, NSForegroundColorAttributeName,
-        ps, NSParagraphStyleAttributeName,
-        nil];
+    if (!_paraLtr) {
+        _paraLtr = [[NSMutableParagraphStyle alloc] init];
+        _paraLtr.baseWritingDirection = NSWritingDirectionLeftToRight;
+    }
+    if (!_paraRtl) {
+        _paraRtl = [[NSMutableParagraphStyle alloc] init];
+        _paraRtl.baseWritingDirection = NSWritingDirectionRightToLeft;
+    }
+    if (!_bakeAttrs) {
+        _bakeAttrs = [[NSMutableDictionary alloc] initWithCapacity:4];
+    }
+    _bakeAttrs[NSFontAttributeName] = font;
+    _bakeAttrs[NSForegroundColorAttributeName] = fgColor;
+    _bakeAttrs[NSParagraphStyleAttributeName] = isRtl ? _paraRtl : _paraLtr;
     if (fabsf(effTypo.letter_spacing) > 1e-4f) {
-        attrs[NSKernAttributeName] = @(effTypo.letter_spacing);
+        _bakeAttrs[NSKernAttributeName] = @(effTypo.letter_spacing);
+    } else {
+        [_bakeAttrs removeObjectForKey:NSKernAttributeName];
     }
 
     CGColorRef cgShadowCol = NULL;
@@ -889,14 +939,6 @@ static void mf_css_draw_decoration(CGContextRef cg,
         if (ln.start_byte > useLen) continue;
         size_t safeLen = ln.len_bytes;
         if (ln.start_byte + safeLen > useLen) safeLen = useLen - ln.start_byte;
-
-        NSString *lineStr = [[NSString alloc] initWithBytes:(useText + ln.start_byte)
-                                                     length:safeLen
-                                                   encoding:NSUTF8StringEncoding];
-        if (!lineStr) continue;
-        if (ln.truncated_ellipsis) {
-            lineStr = [lineStr stringByAppendingString:@"…"];
-        }
 
         /* Compute horizontal alignment inside safeMaxW */
         float lineW = ln.width;
@@ -923,36 +965,89 @@ static void mf_css_draw_decoration(CGContextRef cg,
 
         float drawnWidth = lineW;
         if (ln.extra_word_spacing > 0.05f && resolvedAlign == MF_CSS_TEXT_ALIGN_JUSTIFY && !isRtl) {
-            /* Draw word-by-word with exact Knuth-Plass justification glue */
-            NSArray<NSString *> *words = [lineStr componentsSeparatedByString:@" "];
+            /* Zero-NSArray C UTF-8 word scanner with exact Knuth-Plass justification glue */
+            const char *lp = useText + ln.start_byte;
+            size_t pos = 0;
             float penX = lx;
-            for (NSUInteger wi = 0; wi < words.count; wi++) {
-                NSString *wStr = words[wi];
-                if (wStr.length > 0) {
-                    NSAttributedString *was = [[NSAttributedString alloc] initWithString:wStr attributes:attrs];
-                    CTLineRef wLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)was);
-                    if (wLine) {
-                        CGContextSetTextPosition(cg, penX, cgBaselineY);
-                        CTLineDraw(wLine, cg);
-                        double wAdv = CTLineGetTypographicBounds(wLine, NULL, NULL, NULL);
-                        CFRelease(wLine);
-                        penX += (float)wAdv;
+            while (pos <= safeLen) {
+                size_t wordStart = pos;
+                while (pos < safeLen && lp[pos] != ' ') pos++;
+                size_t wordLen = pos - wordStart;
+                BOOL isLast = (pos >= safeLen);
+                if (wordLen > 0 || (isLast && ln.truncated_ellipsis)) {
+                    NSString *wStr = nil;
+                    if (isLast && ln.truncated_ellipsis) {
+                        if (wordLen == 0) {
+                            wStr = @"…";
+                        } else if (wordLen + 3u <= 512u) {
+                            char wTmp[516];
+                            memcpy(wTmp, lp + wordStart, wordLen);
+                            wTmp[wordLen]      = (char)0xE2;
+                            wTmp[wordLen + 1u] = (char)0x80;
+                            wTmp[wordLen + 2u] = (char)0xA6;
+                            wStr = [[NSString alloc] initWithBytes:wTmp
+                                                            length:(wordLen + 3u)
+                                                          encoding:NSUTF8StringEncoding];
+                        } else {
+                            NSString *base = [[NSString alloc] initWithBytes:(lp + wordStart)
+                                                                      length:wordLen
+                                                                    encoding:NSUTF8StringEncoding];
+                            wStr = base ? [base stringByAppendingString:@"…"] : @"…";
+                        }
+                    } else {
+                        wStr = [[NSString alloc] initWithBytes:(lp + wordStart)
+                                                        length:wordLen
+                                                      encoding:NSUTF8StringEncoding];
+                    }
+                    if (wStr && wStr.length > 0) {
+                        NSAttributedString *was = [[NSAttributedString alloc] initWithString:wStr attributes:_bakeAttrs];
+                        CTLineRef wLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)was);
+                        if (wLine) {
+                            CGContextSetTextPosition(cg, penX, cgBaselineY);
+                            CTLineDraw(wLine, cg);
+                            double wAdv = CTLineGetTypographicBounds(wLine, NULL, NULL, NULL);
+                            CFRelease(wLine);
+                            penX += (float)wAdv;
+                        }
                     }
                 }
-                if (wi + 1 < words.count) {
+                if (pos < safeLen && lp[pos] == ' ') {
                     penX += cachedSpaceAdv + ln.extra_word_spacing;
+                    pos++;
+                } else {
+                    break;
                 }
             }
             drawnWidth = penX - lx;
         } else {
-            NSAttributedString *las = [[NSAttributedString alloc] initWithString:lineStr attributes:attrs];
-            CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)las);
-            if (ctLine) {
-                CGContextSetTextPosition(cg, lx, cgBaselineY);
-                CTLineDraw(ctLine, cg);
-                double adv = CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL);
-                CFRelease(ctLine);
-                drawnWidth = (float)adv;
+            NSString *lineStr = nil;
+            if (ln.truncated_ellipsis && safeLen + 3u <= 1024u) {
+                char lTmp[1028];
+                memcpy(lTmp, useText + ln.start_byte, safeLen);
+                lTmp[safeLen]      = (char)0xE2;
+                lTmp[safeLen + 1u] = (char)0x80;
+                lTmp[safeLen + 2u] = (char)0xA6;
+                lineStr = [[NSString alloc] initWithBytes:lTmp
+                                                   length:(safeLen + 3u)
+                                                 encoding:NSUTF8StringEncoding];
+            } else {
+                lineStr = [[NSString alloc] initWithBytes:(useText + ln.start_byte)
+                                                   length:safeLen
+                                                 encoding:NSUTF8StringEncoding];
+                if (lineStr && ln.truncated_ellipsis) {
+                    lineStr = [lineStr stringByAppendingString:@"…"];
+                }
+            }
+            if (lineStr) {
+                NSAttributedString *las = [[NSAttributedString alloc] initWithString:lineStr attributes:_bakeAttrs];
+                CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)las);
+                if (ctLine) {
+                    CGContextSetTextPosition(cg, lx, cgBaselineY);
+                    CTLineDraw(ctLine, cg);
+                    double adv = CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL);
+                    CFRelease(ctLine);
+                    drawnWidth = (float)adv;
+                }
             }
         }
         CGContextRestoreGState(cg);
@@ -1024,29 +1119,44 @@ static void mf_css_draw_decoration(CGContextRef cg,
     return slot;
 }
 
-/* Populate common fields of MfCssBoxUniforms from a solved node */
-static void mf_css_fill_box_common(MfCssBoxUniforms *u,
-                                   const MfCssStyle *st,
-                                   const MfCssLayoutResult *lr,
-                                   const MfCssColorMatrix *cmat) {
-    memset(u, 0, sizeof(*u));
-    u->world_matrix = mf_css_mat4_to_simd(lr->world_matrix);
-    u->rect = simd_make_float4(lr->border_box.x, lr->border_box.y, lr->border_box.w, lr->border_box.h);
-    u->radii = simd_make_float4(lr->resolved_radius[0], lr->resolved_radius[1],
-                                lr->resolved_radius[2], lr->resolved_radius[3]);
-    u->shadow_params.w = fmaxf(2.0f, st->corner_squircle);
-    u->shadow_offset.z = lr->resolved_opacity;
-    u->shadow_offset.w = 2.5f;
-    u->clip_params = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
-                                      st->clip_path.params[2], st->clip_path.params[3]);
-    u->clip_meta   = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius,
-                                      st->backdrop_filter.saturate, st->backdrop_filter.brightness);
+static const MfCssColorMatrix kMfCssIdentityColorMatrix = {
+    .m = {
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f
+    },
+    .bias = { 0.0f, 0.0f, 0.0f, 0.0f },
+    .is_identity = true
+};
+
+/* Populate active header fields of MfCssBoxUniforms without full 576B memset
+ * (skips 288B of grad_colors[8], grad_pos, border_colors[4], filter_matrix when unused!) */
+static inline void mf_css_fill_box_common(MfCssBoxUniforms *u,
+                                          const MfCssStyle *st,
+                                          const MfCssLayoutResult *lr,
+                                          const MfCssColorMatrix *cmat) {
+    simd_float4 z4 = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    u->world_matrix  = mf_css_mat4_to_simd(lr->world_matrix);
+    u->rect          = simd_make_float4(lr->border_box.x, lr->border_box.y, lr->border_box.w, lr->border_box.h);
+    u->radii         = simd_make_float4(lr->resolved_radius[0], lr->resolved_radius[1],
+                                        lr->resolved_radius[2], lr->resolved_radius[3]);
+    u->border_widths = z4;
+    u->bg_color      = z4;
+    u->grad_params   = z4;
+    u->shadow_params = simd_make_float4(0.0f, 0.0f, 0.0f, fmaxf(2.0f, st->corner_squircle));
+    u->shadow_offset = simd_make_float4(0.0f, 0.0f, lr->resolved_opacity, 2.5f);
+    u->clip_params   = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
+                                        st->clip_path.params[2], st->clip_path.params[3]);
+    u->clip_meta     = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius,
+                                        st->backdrop_filter.saturate, st->backdrop_filter.brightness);
+    u->rclip_rect    = z4;
+    u->rclip_params  = z4;
     if (cmat && !cmat->is_identity) {
         u->filter_matrix = mf_css_cmat_to_simd(cmat);
         u->filter_bias   = simd_make_float4(cmat->bias[0], cmat->bias[1], cmat->bias[2], 1.0f);
     } else {
-        u->filter_matrix = matrix_identity_float4x4;
-        u->filter_bias   = simd_make_float4(0, 0, 0, 0);
+        u->filter_bias   = z4;
     }
 }
 
@@ -1058,6 +1168,11 @@ static inline BOOL mf_css_mat4_is_simple_2d(const float *m) {
 
 static inline BOOL mf_css_filter_is_identity(const MfCssFilter *f) {
     if (!f) return YES;
+    if (f->brightness == 1.0f && f->contrast == 1.0f && f->saturate == 1.0f &&
+        f->grayscale == 0.0f && f->sepia == 0.0f && f->invert == 0.0f &&
+        f->hue_rotate_deg == 0.0f) {
+        return YES;
+    }
     return (fabsf(f->brightness - 1.0f) < 1e-4f &&
             fabsf(f->contrast - 1.0f) < 1e-4f &&
             fabsf(f->saturate - 1.0f) < 1e-4f &&
@@ -1273,11 +1388,11 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
             else                [_gfx pushClipRect:clipRect];
         }
 
-        MfCssColorMatrix cmat;
-        if (mf_css_filter_is_identity(&st->filter)) {
-            cmat.is_identity = true;
-        } else {
-            cmat = mf_css_filter_to_color_matrix(&st->filter);
+        MfCssColorMatrix cmatBuf;
+        const MfCssColorMatrix *cmat = &kMfCssIdentityColorMatrix;
+        if (!mf_css_filter_is_identity(&st->filter)) {
+            cmatBuf = mf_css_filter_to_color_matrix(&st->filter);
+            cmat = &cmatBuf;
         }
         uint8_t blend = (uint8_t)st->blend_mode;
 
@@ -1335,14 +1450,16 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
         }
         if ((bgCol.w > 0.002f || hasGrad || hasBorder) && lr.border_box.w > 0.01f && lr.border_box.h > 0.01f) {
             MfCssBoxUniforms bu;
-            mf_css_fill_box_common(&bu, st, &lr, &cmat);
+            mf_css_fill_box_common(&bu, st, &lr, cmat);
             bu.bg_color = bgCol;
-            bu.border_widths = simd_make_float4(st->border_width[0], st->border_width[1],
-                                                st->border_width[2], st->border_width[3]);
-            bu.border_styles = simd_make_float4((float)st->border_style[0], (float)st->border_style[1],
-                                                (float)st->border_style[2], (float)st->border_style[3]);
-            for (int s = 0; s < 4; s++) {
-                bu.border_colors[s] = mf_css_col4(st->border_color[s]);
+            if (hasBorder) {
+                bu.border_widths = simd_make_float4(st->border_width[0], st->border_width[1],
+                                                    st->border_width[2], st->border_width[3]);
+                bu.border_styles = simd_make_float4((float)st->border_style[0], (float)st->border_style[1],
+                                                    (float)st->border_style[2], (float)st->border_style[3]);
+                for (int s = 0; s < 4; s++) {
+                    bu.border_colors[s] = mf_css_col4(st->border_color[s]);
+                }
             }
             if (hasGrad) {
                 uint32_t sc = st->bg_gradient.stop_count;
@@ -1403,26 +1520,27 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                     pl = mf_css_compute_object_fit(targetBox, iw, ih, MF_CSS_OBJ_FIT_NONE, px01, py01);
                 }
 
+                simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                memset(&iu, 0, sizeof(iu));
                 iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
-                iu.dest_rect = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
-                iu.box_rect  = simd_make_float4(targetBox.x, targetBox.y, targetBox.w, targetBox.h);
-                iu.radii     = simd_make_float4(lr.resolved_radius[0], lr.resolved_radius[1],
-                                                lr.resolved_radius[2], lr.resolved_radius[3]);
-                iu.uv_rect   = simd_make_float4(pl.uv_x0, pl.uv_y0, pl.uv_x1, pl.uv_y1);
-                iu.params    = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle),
-                                                (float)st->bg_image.repeat,
-                                                (st->image_rendering == MF_CSS_IMG_RENDER_PIXELATED) ? 1.0f : 0.0f);
-                iu.clip_params = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
-                                                  st->clip_path.params[2], st->clip_path.params[3]);
-                iu.clip_meta   = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
-                if (!cmat.is_identity) {
-                    iu.filter_matrix = mf_css_cmat_to_simd(&cmat);
-                    iu.filter_bias   = simd_make_float4(cmat.bias[0], cmat.bias[1], cmat.bias[2], 1.0f);
+                iu.dest_rect    = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
+                iu.box_rect     = simd_make_float4(targetBox.x, targetBox.y, targetBox.w, targetBox.h);
+                iu.radii        = simd_make_float4(lr.resolved_radius[0], lr.resolved_radius[1],
+                                                   lr.resolved_radius[2], lr.resolved_radius[3]);
+                iu.uv_rect      = simd_make_float4(pl.uv_x0, pl.uv_y0, pl.uv_x1, pl.uv_y1);
+                iu.params       = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle),
+                                                   (float)st->bg_image.repeat,
+                                                   (st->image_rendering == MF_CSS_IMG_RENDER_PIXELATED) ? 1.0f : 0.0f);
+                iu.clip_params  = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
+                                                   st->clip_path.params[2], st->clip_path.params[3]);
+                iu.clip_meta    = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
+                iu.rclip_rect   = z4;
+                iu.rclip_params = z4;
+                if (!cmat->is_identity) {
+                    iu.filter_matrix = mf_css_cmat_to_simd(cmat);
+                    iu.filter_bias   = simd_make_float4(cmat->bias[0], cmat->bias[1], cmat->bias[2], 1.0f);
                 } else {
-                    iu.filter_matrix = matrix_identity_float4x4;
-                    iu.filter_bias   = simd_make_float4(0, 0, 0, 0);
+                    iu.filter_bias   = z4;
                 }
                 [_gfx submitCssImage:&iu texture:btex blendMode:blend overlay:inOverlay];
             }
@@ -1442,29 +1560,30 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                     : (mf_css_resolve_length(st->object_pos_y, lr.content_box.h, &env, lr.content_box.h * 0.5f) / fmaxf(1.0f, lr.content_box.h));
                 MfCssImagePlacement pl = mf_css_compute_object_fit(lr.content_box, iw, ih,
                                                                    (MfCssObjectFit)st->object_fit, px01, py01);
+                simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                memset(&iu, 0, sizeof(iu));
                 iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
-                iu.dest_rect = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
-                iu.box_rect  = simd_make_float4(lr.content_box.x, lr.content_box.y, lr.content_box.w, lr.content_box.h);
+                iu.dest_rect    = simd_make_float4(pl.dest_rect.x, pl.dest_rect.y, pl.dest_rect.w, pl.dest_rect.h);
+                iu.box_rect     = simd_make_float4(lr.content_box.x, lr.content_box.y, lr.content_box.w, lr.content_box.h);
                 /* Inset corner radii by border+padding for replaced content box */
                 float rTL = fmaxf(0.0f, lr.resolved_radius[0] - fmaxf(st->border_width[0], st->border_width[3]));
                 float rTR = fmaxf(0.0f, lr.resolved_radius[1] - fmaxf(st->border_width[0], st->border_width[1]));
                 float rBR = fmaxf(0.0f, lr.resolved_radius[2] - fmaxf(st->border_width[2], st->border_width[1]));
                 float rBL = fmaxf(0.0f, lr.resolved_radius[3] - fmaxf(st->border_width[2], st->border_width[3]));
-                iu.radii = simd_make_float4(rTL, rTR, rBR, rBL);
-                iu.uv_rect = simd_make_float4(pl.uv_x0, pl.uv_y0, pl.uv_x1, pl.uv_y1);
-                iu.params  = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle), 0.0f,
-                                              (st->image_rendering == MF_CSS_IMG_RENDER_PIXELATED) ? 1.0f : 0.0f);
-                iu.clip_params = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
-                                                  st->clip_path.params[2], st->clip_path.params[3]);
-                iu.clip_meta   = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
-                if (!cmat.is_identity) {
-                    iu.filter_matrix = mf_css_cmat_to_simd(&cmat);
-                    iu.filter_bias   = simd_make_float4(cmat.bias[0], cmat.bias[1], cmat.bias[2], 1.0f);
+                iu.radii        = simd_make_float4(rTL, rTR, rBR, rBL);
+                iu.uv_rect      = simd_make_float4(pl.uv_x0, pl.uv_y0, pl.uv_x1, pl.uv_y1);
+                iu.params       = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle), 0.0f,
+                                                   (st->image_rendering == MF_CSS_IMG_RENDER_PIXELATED) ? 1.0f : 0.0f);
+                iu.clip_params  = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
+                                                   st->clip_path.params[2], st->clip_path.params[3]);
+                iu.clip_meta    = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
+                iu.rclip_rect   = z4;
+                iu.rclip_params = z4;
+                if (!cmat->is_identity) {
+                    iu.filter_matrix = mf_css_cmat_to_simd(cmat);
+                    iu.filter_bias   = simd_make_float4(cmat->bias[0], cmat->bias[1], cmat->bias[2], 1.0f);
                 } else {
-                    iu.filter_matrix = matrix_identity_float4x4;
-                    iu.filter_bias   = simd_make_float4(0, 0, 0, 0);
+                    iu.filter_bias   = z4;
                 }
                 [_gfx submitCssImage:&iu texture:ctex blendMode:blend overlay:inOverlay];
             }
@@ -1508,10 +1627,10 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                 BOOL selfClip = (st->overflow_x != MF_CSS_OVERFLOW_VISIBLE ||
                                  st->overflow_y != MF_CSS_OVERFLOW_VISIBLE ||
                                  st->clip_path.kind != MF_CSS_CLIP_NONE);
+                simd_float4 z4 = simd_make_float4(0, 0, 0, 0);
                 MfCssImageUniforms iu;
-                memset(&iu, 0, sizeof(iu));
                 iu.world_matrix = mf_css_mat4_to_simd(lr.world_matrix);
-                iu.dest_rect = simd_make_float4(tx, ty, ts->pt_w, ts->pt_h);
+                iu.dest_rect    = simd_make_float4(tx, ty, ts->pt_w, ts->pt_h);
                 if (selfClip) {
                     iu.box_rect = simd_make_float4(lr.padding_box.x, lr.padding_box.y,
                                                    lr.padding_box.w, lr.padding_box.h);
@@ -1519,19 +1638,20 @@ static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
                                                    lr.resolved_radius[2], lr.resolved_radius[3]);
                 } else {
                     iu.box_rect = iu.dest_rect;
-                    iu.radii    = simd_make_float4(0, 0, 0, 0);
+                    iu.radii    = z4;
                 }
-                iu.uv_rect = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
-                iu.params  = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle), 0.0f, 0.0f);
-                iu.clip_params = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
-                                                  st->clip_path.params[2], st->clip_path.params[3]);
-                iu.clip_meta   = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
-                if (!cmat.is_identity) {
-                    iu.filter_matrix = mf_css_cmat_to_simd(&cmat);
-                    iu.filter_bias   = simd_make_float4(cmat.bias[0], cmat.bias[1], cmat.bias[2], 1.0f);
+                iu.uv_rect      = simd_make_float4(0.0f, 0.0f, 1.0f, 1.0f);
+                iu.params       = simd_make_float4(lr.resolved_opacity, fmaxf(2.0f, st->corner_squircle), 0.0f, 0.0f);
+                iu.clip_params  = simd_make_float4(st->clip_path.params[0], st->clip_path.params[1],
+                                                   st->clip_path.params[2], st->clip_path.params[3]);
+                iu.clip_meta    = simd_make_float4((float)st->clip_path.kind, st->clip_path.radius, 0, 0);
+                iu.rclip_rect   = z4;
+                iu.rclip_params = z4;
+                if (!cmat->is_identity) {
+                    iu.filter_matrix = mf_css_cmat_to_simd(cmat);
+                    iu.filter_bias   = simd_make_float4(cmat->bias[0], cmat->bias[1], cmat->bias[2], 1.0f);
                 } else {
-                    iu.filter_matrix = matrix_identity_float4x4;
-                    iu.filter_bias   = simd_make_float4(0, 0, 0, 0);
+                    iu.filter_bias   = z4;
                 }
                 [_gfx submitCssImage:&iu texture:ts->tex blendMode:blend overlay:inOverlay];
             }
