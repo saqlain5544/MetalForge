@@ -4610,10 +4610,20 @@ static const MfCommandItem kStudioCommands[28] = {
     BOOL ok15 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"15_v6_webui_typo_light.png"]
                                         width:W height:H dt:(1.0f / 60.0f) time:9.35];
 
+    /* 16. v6.0 Zero-GC HTML + CSS Web UI Showcase — Native <mf-*> Tools (Dark) */
+    _paletteOpen = NO; _perfHudOpen = NO; _drawerOpen = NO; _modalOpen = NO;
+    _tab = 8; _dark = YES; _stylePresetIdx = 0; _useOklchSeed = NO; _accentIdx = 0;
+    [_webUi selectPreset:3];
+    for (int i = 0; i < 4; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:9.5 + (double)i * 0.016];
+    [_webUi triggerToolsBurst];
+    for (int i = 0; i < 10; i++) [self metalContext:self.gfx updateAndDrawWithDt:(1.0f / 60.0f) time:9.58 + (double)i * 0.016];
+    BOOL ok16 = [self.gfx renderSnapshotToPng:[dir stringByAppendingPathComponent:@"16_v6_webui_tools_dark.png"]
+                                        width:W height:H dt:(1.0f / 60.0f) time:9.78];
+
     [self cleanupResources];
-    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d oklch_v5=%d webui_bento=%d webui_typo=%d\n",
-           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13, ok14, ok15);
-    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15) ? 0 : 1;
+    printf("METALFORGE_COMPANION_VERIFY: motion=%d gpu=%d utf8=%d math=%d audio=%d drawer=%d modal=%d palette_hud=%d ide_v3=%d svg_graphs=%d audio_pro=%d canvas=%d oklch_v5=%d webui_bento=%d webui_typo=%d webui_tools=%d\n",
+           ok1, ok2, ok3, ok4, ok5, ok6, ok7, ok8, ok9, ok10, ok11, ok12, ok13, ok14, ok15, ok16);
+    return (ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15 && ok16) ? 0 : 1;
 }
 
 @end

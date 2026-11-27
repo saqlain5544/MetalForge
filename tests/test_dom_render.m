@@ -366,6 +366,236 @@ int main(void) {
         [host purgeCaches];
         CHECK(host.cssRenderer.textCacheBytes == 0);
 
+        /* =================================================================
+         * Unified <mf-*> Native Elements Rendering, Interaction, A11y &
+         * Strict Zero-Leak Verification (All 18 MF_TAG_MF_* Elements)
+         * ================================================================= */
+        [host resetDocument];
+        NSString *mfHtml =
+            @"<style>\n"
+             "  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; padding: 12px; width: 100%; height: 100%; background: var(--mf-bg, #0f172a); color: var(--mf-text, #f8fafc); }\n"
+             "  .panel { background: var(--mf-surface, #1e293b); border: 1px solid var(--mf-border, rgba(255,255,255,0.14)); border-radius: 10px; padding: 8px; }\n"
+             "</style>\n"
+             "<div class='grid'>\n"
+             "  <div class='panel'>\n"
+             "    <mf-svg id='svg-icon' icon='sparkles' style='width: 28px; height: 28px; color: #38bdf8;' />\n"
+             "    <mf-svg id='svg-path' path='M4 12 L10 18 L20 6' viewbox='0 0 24 24' stroke-width='2.2' style='width: 28px; height: 28px; color: #34d399;' />\n"
+             "    <mf-color-wheel id='cw' lightness='0.72' chroma='0.20' hue='210' wheel-style='0' style='width: 110px; height: 110px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-canvas id='cv' seed='demo' style='width: 100%; height: 130px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-chart id='ch-spark' type='sparkline' data='10,40,25,80,65,95' style='height: 62px; min-height: 60px;' />\n"
+             "    <mf-chart id='ch-donut' type='donut' data='40,35,25' labels='GPU,Zig,DOM' style='height: 70px; min-height: 64px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-chart id='ch-line' type='line' title='Attached Line' style='height: 66px; min-height: 60px;' />\n"
+             "    <mf-chart id='ch-ohlc' type='candlestick' style='height: 66px; min-height: 60px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-chart id='ch-bar' type='bar' data='14,32,21,44' labels='A,B,C,D' style='height: 66px; min-height: 60px;' />\n"
+             "    <mf-spectrum id='spec' style='height: 66px; min-height: 60px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-oscilloscope id='osc' style='height: 66px; min-height: 60px;' />\n"
+             "    <mf-node-graph id='ng' style='height: 80px; min-height: 76px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-code-editor id='ed' lang='zig' value='pub fn main() void {\n    return;\n}' style='height: 110px; min-height: 96px;' />\n"
+             "  </div>\n"
+             "  <div class='panel' style='position: relative;'>\n"
+             "    <mf-xpbd id='xp' links='10' style='width: 100%; height: 110px; min-height: 96px;' />\n"
+             "    <mf-particles id='pt' style='position: absolute; top: 8px; left: 8px; width: 220px; height: 110px;' />\n"
+             "  </div>\n"
+             "  <div class='panel'>\n"
+             "    <mf-split-pane id='sp' direction='horizontal' ratio='0.5' style='width: 100%; height: 48px; min-height: 44px;'>\n"
+             "      <div id='sp-a' style='background: #334155;'>A</div>\n"
+             "      <div id='sp-b' style='background: #475569;'>B</div>\n"
+             "    </mf-split-pane>\n"
+             "    <mf-virtual-list id='vl' row-height='24' item-count='100000' style='width: 100%; height: 64px; min-height: 56px;' />\n"
+             "  </div>\n"
+             "  <mf-perf-hud id='hud' style='width: 240px; height: 44px;' />\n"
+             "  <mf-safety-badge id='sb' style='width: 256px; height: 26px;' />\n"
+             "  <span id='sig-lbl'>Init</span>\n"
+             "  <mf-modal id='mod' open style='left: 40px; top: 40px; width: 220px; height: 90px;'>Modal</mf-modal>\n"
+             "  <mf-drawer id='drw' style='right: 0px; top: 0px; width: 220px; height: 180px;'>Drawer</mf-drawer>\n"
+             "  <mf-toast id='tst' open style='left: 40px; bottom: 20px;'>Toast</mf-toast>\n"
+             "  <mf-palette id='pal' style='left: 300px; top: 60px; width: 280px; height: 120px;'>Palette</mf-palette>\n"
+             "</div>\n";
+        CHECK([host mountHTML:mfHtml] != MF_DOM_INVALID);
+
+        /* Theme presets + OKLCH seed + reactive signal binding + toast overlay */
+        CHECK([host applyThemePreset:MF_STYLE_LIQUID_GLASS] == YES);
+        CHECK([host applyOklchSeedHue:235.0f chroma:0.20f dark:YES basePreset:MF_STYLE_LIQUID_GLASS] == YES);
+        [host pushToast:@"Native <mf-*> tools online" accentHex:0x10B981u duration:2.0f];
+
+        MfSignalStore *sigStore = mf_dom_signal_store_create();
+        CHECK(sigStore != NULL);
+        MfSignalId sigVal = mf_dom_signal_create_f32(sigStore, 42.0f);
+        uint32_t sigLbl = mf_dom_get_by_id(host.dom, "sig-lbl");
+        CHECK(mf_dom_bind_signal_text(host.dom, sigLbl, sigStore, sigVal, "FPS=", "") == true);
+        CHECK([host syncSignals] == 1u);
+        size_t slen = 0;
+        const char *stxt = mf_dom_get_text(host.dom, sigLbl, &slen);
+        CHECK(stxt != NULL && strncmp(stxt, "FPS=42", 6) == 0);
+
+        /* Attach structured charts & virtual-list block renderer */
+        const float lineVals[6] = { 12.0f, 34.0f, 28.0f, 66.0f, 58.0f, 88.0f };
+        MfDomChartSeries lser = { .name = "Throughput", .values = lineVals, .count = 6u, .color = mf_rgba(0x38BDF8, 1.0f), .fill_area = true };
+        CHECK([host setChartLineSeries:&lser count:1u forNodeId:mf_dom_get_by_id(host.dom, "ch-line")] == YES);
+
+        const MfOhlcBar ohlc[4] = {
+            { 100.0f, 108.0f, 97.0f, 105.0f, 1200.0f },
+            { 105.0f, 112.0f, 101.0f, 103.0f, 950.0f },
+            { 103.0f, 115.0f, 102.0f, 114.0f, 1800.0f },
+            { 114.0f, 118.0f, 109.0f, 116.0f, 1400.0f }
+        };
+        CHECK([host setChartCandles:ohlc count:4u forNodeId:mf_dom_get_by_id(host.dom, "ch-ohlc")] == YES);
+
+        __block uint32_t vlRenderedRows = 0u;
+        __block uint32_t vlMaxRowIdx = 0u;
+        uint32_t vlId = mf_dom_get_by_id(host.dom, "vl");
+        CHECK([host setVirtualListRenderer:^(MFMetalContext *ctx, uint32_t rowIndex, simd_float4 rowRect, BOOL hovered, BOOL selected) {
+            (void)hovered; (void)selected;
+            vlRenderedRows++;
+            if (rowIndex > vlMaxRowIdx) vlMaxRowIdx = rowIndex;
+            [ctx drawRoundedRect:rowRect fill:mf_rgba(0x38BDF8, 0.12f) border:simd_make_float4(0)
+                          radius:3.0f borderWidth:0.0f clip:mf_no_clip() overlay:YES];
+        } forNodeId:vlId] == YES);
+
+        /* Render full 18-tag GPU snapshot */
+        NSString *mfPng = @"zig-out/verify_shots/dom_mf_tools.png";
+        CHECK([gfx renderSnapshotToPng:mfPng width:1140 height:760 dt:(1.0f / 60.0f) time:0.6]);
+        MFMetalStats stMf = mf_metal_get_stats(gfx);
+        CHECK(stMf.drawCalls >= 20u);
+        CHECK(stMf.vecTriangles > 0u);
+        CHECK(stMf.unbalancedClipPops == 0u);
+        CHECK(vlRenderedRows > 0u && vlRenderedRows < 20u); /* O(visible) out of 100,000! */
+
+        /* Verify VoiceOver a11y sync covers <mf-*> nodes cleanly */
+        MfA11yTree a11yTree;
+        mf_a11y_init(&a11yTree);
+        uint32_t a11yCount = [host syncAccessibilityToTree:&a11yTree];
+        CHECK(a11yCount >= 12u);
+        uint32_t cwId = mf_dom_get_by_id(host.dom, "cw");
+        uint32_t edId = mf_dom_get_by_id(host.dom, "ed");
+        uint32_t modId = mf_dom_get_by_id(host.dom, "mod");
+        int cwA11y = mf_a11y_find_by_id(&a11yTree, (uint64_t)cwId + 1u);
+        int edA11y = mf_a11y_find_by_id(&a11yTree, (uint64_t)edId + 1u);
+        int modA11y = mf_a11y_find_by_id(&a11yTree, (uint64_t)modId + 1u);
+        CHECK(cwA11y >= 0 && a11yTree.nodes[cwA11y].role == MF_A11Y_SLIDER);
+        CHECK(edA11y >= 0 && a11yTree.nodes[edA11y].role == MF_A11Y_TEXT_FIELD);
+        CHECK(modA11y >= 0 && a11yTree.nodes[modA11y].role == MF_A11Y_DIALOG);
+
+        /* Close modal before pointer interaction tests so hit-tests target underlying tools */
+        mf_dom_remove_attr(host.dom, modId, "open");
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.65];
+
+        /* 1. Color wheel drag updates hue (`value_f32` + `hue` attr) */
+        MfRect cwR = mf_dom_get_layout(host.dom, cwId).content_box;
+        CHECK([host handleMouseDownAt:NSMakePoint(cwR.x + cwR.w * 0.85f, cwR.y + cwR.h * 0.5f)] == YES);
+        CHECK([host handleMouseDraggedAt:NSMakePoint(cwR.x + cwR.w * 0.5f, cwR.y + cwR.h * 0.88f)] == YES);
+        CHECK([host handleMouseUpAt:NSMakePoint(cwR.x + cwR.w * 0.5f, cwR.y + cwR.h * 0.88f)] == YES);
+        float newHue = mf_dom_get_value_f32(host.dom, cwId);
+        CHECK(newHue > 70.0f && newHue < 110.0f);
+        const char *hueAttr = mf_dom_get_attr(host.dom, cwId, "hue");
+        CHECK(hueAttr != NULL && fabsf(strtof(hueAttr, NULL) - newHue) < 1.0f);
+
+        /* 2. Canvas pointer drag adds stroke & scroll wheel zooms */
+        uint32_t cvId = mf_dom_get_by_id(host.dom, "cv");
+        MfCanvas *cvPtr = (MfCanvas *)mf_dom_get_node_data(host.dom, cvId, MF_DOM_TOOL_KIND_CANVAS);
+        CHECK(cvPtr != NULL);
+        uint32_t strokesBefore = mf_dom_canvas_stroke_count(cvPtr);
+        MfRect cvR = mf_dom_get_layout(host.dom, cvId).padding_box;
+        CHECK([host handleMouseDownAt:NSMakePoint(cvR.x + 20.0f, cvR.y + 20.0f) pressure:0.8f] == YES);
+        CHECK([host handleMouseDraggedAt:NSMakePoint(cvR.x + 70.0f, cvR.y + 50.0f) pressure:0.9f] == YES);
+        CHECK([host handleMouseUpAt:NSMakePoint(cvR.x + 70.0f, cvR.y + 50.0f)] == YES);
+        CHECK(mf_dom_canvas_stroke_count(cvPtr) == strokesBefore + 1u);
+        float zoomBefore = mf_canvas_get_camera(cvPtr).zoom;
+        CHECK([host handleScrollDeltaX:0.0 deltaY:3.0 precise:NO phase:NSEventPhaseNone momentumPhase:NSEventPhaseNone
+                                    at:NSMakePoint(cvR.x + 40.0f, cvR.y + 40.0f)] == YES);
+        CHECK(mf_canvas_get_camera(cvPtr).zoom > zoomBefore);
+
+        /* 3. XPBD click impulses particles + Particles click & programmatic spawn */
+        uint32_t xpId = mf_dom_get_by_id(host.dom, "xp");
+        uint32_t ptId = mf_dom_get_by_id(host.dom, "pt");
+        MfXpbdWorld *xpW = (MfXpbdWorld *)mf_dom_get_node_data(host.dom, xpId, MF_DOM_TOOL_KIND_XPBD);
+        CHECK(xpW != NULL && xpW->particle_count == 10u);
+        MfRect xpR = mf_dom_get_layout(host.dom, xpId).padding_box;
+        NSPoint xpPt = NSMakePoint(xpR.x + xpR.w * 0.5f, xpR.y + xpR.h * 0.5f);
+        CHECK([host handleMouseDownAt:xpPt] == YES);
+        CHECK([host handleMouseUpAt:xpPt] == YES);
+        CHECK([host spawnParticlesAt:simd_make_float2((float)xpPt.x, (float)xpPt.y) forNodeId:ptId confetti:YES] == YES);
+        CHECK([host spawnRippleAt:simd_make_float2((float)xpPt.x, (float)xpPt.y) forNodeId:ptId] == YES);
+
+        /* 4. Split-pane drag adjusts ratio & updates CSS Grid children */
+        uint32_t spId = mf_dom_get_by_id(host.dom, "sp");
+        uint32_t spA  = mf_dom_get_by_id(host.dom, "sp-a");
+        MfRect spR = mf_dom_get_layout(host.dom, spId).content_box;
+        float spAWBefore = mf_dom_get_layout(host.dom, spA).border_box.w;
+        NSPoint divMid = NSMakePoint(spR.x + spR.w * 0.5f, spR.y + spR.h * 0.5f);
+        NSPoint divDst = NSMakePoint(spR.x + spR.w * 0.72f, spR.y + spR.h * 0.5f);
+        CHECK([host handleMouseDownAt:divMid] == YES);
+        CHECK([host handleMouseDraggedAt:divDst] == YES);
+        CHECK([host handleMouseUpAt:divDst] == YES);
+        float spRatio = mf_dom_get_value_f32(host.dom, spId);
+        CHECK(spRatio > 0.65f && spRatio < 0.80f);
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.70];
+        CHECK(mf_dom_get_layout(host.dom, spA).border_box.w > spAWBefore + 10.0f);
+
+        /* 5. Code editor click focus + typing + enter + backspace */
+        MfTextBuffer *edBuf = (MfTextBuffer *)mf_dom_get_node_data(host.dom, edId, MF_DOM_TOOL_KIND_EDITOR);
+        CHECK(edBuf != NULL && mf_dom_editor_len(edBuf) > 10u);
+        MfRect edR = mf_dom_get_layout(host.dom, edId).border_box;
+        CHECK([host handleMouseDownAt:NSMakePoint(edR.x + 50.0f, edR.y + 14.0f)] == YES);
+        CHECK([host handleMouseUpAt:NSMakePoint(edR.x + 50.0f, edR.y + 14.0f)] == YES);
+        CHECK([host hasFocusedTextInput] == YES);
+        size_t edLen0 = mf_dom_editor_len(edBuf);
+        NSEvent *typeZ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                     modifierFlags:0 timestamp:0 windowNumber:0
+                                           context:nil characters:@"Z" charactersIgnoringModifiers:@"z"
+                                         isARepeat:NO keyCode:6];
+        NSEvent *keyEnt = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                      modifierFlags:0 timestamp:0 windowNumber:0
+                                            context:nil characters:@"\r" charactersIgnoringModifiers:@"\r"
+                                          isARepeat:NO keyCode:36];
+        NSEvent *keyBs = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                     modifierFlags:0 timestamp:0 windowNumber:0
+                                           context:nil characters:@"\x7f" charactersIgnoringModifiers:@"\x7f"
+                                         isARepeat:NO keyCode:51];
+        CHECK([host handleKeyDownEvent:typeZ] == YES);
+        CHECK(mf_dom_editor_len(edBuf) == edLen0 + 1u);
+        CHECK([host handleKeyDownEvent:keyEnt] == YES);
+        CHECK(mf_dom_editor_len(edBuf) == edLen0 + 2u);
+        CHECK([host handleKeyDownEvent:keyBs] == YES);
+        CHECK(mf_dom_editor_len(edBuf) == edLen0 + 1u);
+
+        /* 6. Virtual list scroll advances visible range cleanly */
+        MfRect vlR = mf_dom_get_layout(host.dom, vlId).padding_box;
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-240.0 precise:YES phase:NSEventPhaseBegan momentumPhase:NSEventPhaseNone
+                                    at:NSMakePoint(vlR.x + 20.0f, vlR.y + 20.0f)] == YES);
+        vlMaxRowIdx = 0u;
+        [host updateAndRenderInRect:simd_make_float4(0, 0, 1140, 760) dark:YES dt:(1.0f / 60.0f) time:0.75];
+        CHECK(vlMaxRowIdx >= 8u);
+
+        /* 7. Node graph node drag */
+        uint32_t ngId = mf_dom_get_by_id(host.dom, "ng");
+        MfNodeGraph *ngPtr = (MfNodeGraph *)mf_dom_get_node_data(host.dom, ngId, MF_DOM_TOOL_KIND_GRAPH);
+        CHECK(ngPtr != NULL && ngPtr->node_count >= 3u);
+        MfRect ngR = mf_dom_get_layout(host.dom, ngId).padding_box;
+        float ngX0 = ngPtr->nodes[0].x;
+        NSPoint n0Pt = NSMakePoint(ngR.x + ngPtr->nodes[0].x + 20.0f, ngR.y + ngPtr->nodes[0].y + 12.0f);
+        CHECK([host handleMouseDownAt:n0Pt] == YES);
+        CHECK([host handleMouseDraggedAt:NSMakePoint(n0Pt.x + 25.0f, n0Pt.y + 8.0f)] == YES);
+        CHECK([host handleMouseUpAt:NSMakePoint(n0Pt.x + 25.0f, n0Pt.y + 8.0f)] == YES);
+        CHECK(fabsf(ngPtr->nodes[0].x - ngX0) > 10.0f);
+
+        /* Cleanly release signal store and verify deterministic zero-leak teardown */
+        mf_dom_unbind_signals(host.dom, sigLbl);
+        mf_dom_signal_store_destroy(sigStore);
+        [host resetDocument]; /* triggers all mf_dom_*_dtor attachments! */
+
         [gfx releaseImage:imgId];
         host = nil; /* triggers dealloc -> mf_dom_destroy */
 

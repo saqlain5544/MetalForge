@@ -11,7 +11,7 @@
 /* =========================================================================
  * MetalForge Studio Tab 9 — Complex Zero-GC HTML + CSS Web UI Showcase
  *
- * Demonstrates 3 complete, interactive web-grade interfaces built 100% in
+ * Demonstrates 4 complete, interactive web-grade interfaces built 100% in
  * declarative HTML + CSS + pure C callbacks (zero JavaScript, zero GC):
  *   View 0: SaaS Analytics Bento Dashboard (CSS Grid, 3D card, Dual-Kawase
  *           glass toast, <scroll> activity feed, <input>/<switch>/<slider>)
@@ -20,6 +20,10 @@
  *           inline-block tag cloud reflow, <textarea>, wavy decorations)
  *   View 2: Pricing & Glassmorphism Design System (monthly/annual toggle,
  *           multi-stop OKLCH gradients, conic wheel, CSS filter matrices)
+ *   View 3: Native <mf-*> Tools Showcase (<mf-svg>, live <mf-color-wheel>
+ *           OKLCH DOM re-skinning, <mf-chart> sparkline & donut, <mf-xpbd>,
+ *           <mf-particles>, <mf-code-editor lang="zig">, <mf-perf-hud>,
+ *           and <mf-safety-badge> — all declarative HTML + CSS Grid!)
  * ========================================================================= */
 
 @interface StudioWebUIController : NSObject
@@ -31,6 +35,7 @@
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx;
 - (void)selectPreset:(int)presetIndex;
 - (void)triggerDemoDeploy;
+- (void)triggerToolsBurst;
 - (void)cleanup;
 - (BOOL)drawInRect:(simd_float4)rect dark:(BOOL)dark dt:(float)dt time:(double)nowSec;
 
@@ -46,11 +51,14 @@
 static void studio_webui_on_tab0(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_tab1(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_tab2(MfDom *dom, MfDomEvent *e, void *ud);
+static void studio_webui_on_tab3(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_deploy(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_alloc_slider(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_width_slider(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_billing_toggle(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_filter_slider(MfDom *dom, MfDomEvent *e, void *ud);
+static void studio_webui_on_wheel_update(MfDom *dom, MfDomEvent *e, void *ud);
+static void studio_webui_on_tools_burst(MfDom *dom, MfDomEvent *e, void *ud);
 static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
 
 @implementation StudioWebUIController {
@@ -65,6 +73,10 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
     float                  _wrapBoxWidth;
     BOOL                   _annualBilling;
     float                  _filterHue;
+    float                  _toolsHue;
+    float                  _toolsChroma;
+    BOOL                   _toolsDark;
+    BOOL                   _toolsWheelDragging;
     BOOL                   _solveBadgeSynced;
     uint32_t               _lastSolveEventCount;
 }
@@ -85,6 +97,10 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
         _wrapBoxWidth = 310.0f;
         _annualBilling = YES;
         _filterHue = 35.0f;
+        _toolsHue = 220.0f;
+        _toolsChroma = 0.20f;
+        _toolsDark = YES;
+        _toolsWheelDragging = NO;
         [self _createArtworkTextures];
         [self selectPreset:0];
     }
@@ -149,9 +165,9 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
          "    --accent2: oklch(0.60 0.21 312deg);\n"
          "  }\n"
          "  .web-shell { display: grid; grid-template-columns: 1fr; grid-template-rows: 58px 1fr; gap: 14px; padding: 14px; width: 100%; height: 100%; background: #f8fafc; color: #0f172a; border-radius: 14px; }\n"
-         "  .web-nav { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 14px; padding: 8px 16px; border-radius: 14px; corner-squircle: 4.0; background: #ffffff; border: 1px solid rgba(15,23,42,0.12); box-shadow: 0 6px 18px -6px rgba(0,0,0,0.12); }\n"
-         "  .nav-pills { display: grid; grid-template-columns: auto auto auto; gap: 6px; justify-content: center; }\n"
-         "  .nav-tab { background: transparent; color: #475569; padding: 6px 11px; border-radius: 9px; font-size: 12px; font-weight: 600; white-space: nowrap; transition: all 0.2s spring(26, 0.88); }\n"
+         "  .web-nav { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; padding: 8px 14px; border-radius: 14px; corner-squircle: 4.0; background: #ffffff; border: 1px solid rgba(15,23,42,0.12); box-shadow: 0 6px 18px -6px rgba(0,0,0,0.12); }\n"
+         "  .nav-pills { display: grid; grid-template-columns: auto auto auto auto; gap: 4px; justify-content: center; }\n"
+         "  .nav-tab { background: transparent; color: #475569; padding: 6px 9px; border-radius: 9px; font-size: 11.5px; font-weight: 600; white-space: nowrap; transition: all 0.2s spring(26, 0.88); }\n"
          "  .nav-tab:hover { background: #f1f5f9; color: #0f172a; }\n"
          "  .nav-tab.active { background: linear-gradient(120deg, var(--accent), var(--accent2)); color: #ffffff; }\n"
          "  .card { background: #ffffff; border: 1px solid rgba(15,23,42,0.12); border-radius: 16px; corner-squircle: 4.0; padding: 16px; box-shadow: 0 8px 20px -8px rgba(0,0,0,0.12); }\n"
@@ -189,19 +205,21 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
     NSString *c0 = (_preset == 0) ? @"nav-tab active" : @"nav-tab";
     NSString *c1 = (_preset == 1) ? @"nav-tab active" : @"nav-tab";
     NSString *c2 = (_preset == 2) ? @"nav-tab active" : @"nav-tab";
+    NSString *c3 = (_preset == 3) ? @"nav-tab active" : @"nav-tab";
     return [NSString stringWithFormat:
         @"<header class='web-nav'>\n"
-         "  <div style='display: grid; grid-template-columns: auto auto; align-items: center; gap: 8px;'>\n"
-         "    <badge style='background: linear-gradient(120deg, oklch(0.60 0.22 256deg), oklch(0.62 0.22 308deg)); color: #fff;'>ZERO-GC DOM</badge>\n"
-         "    <strong style='font-size: 13.5px;'>MetalForge Web Engine</strong>\n"
+         "  <div style='display: grid; grid-template-columns: auto auto; align-items: center; gap: 7px;'>\n"
+         "    <badge style='background: linear-gradient(120deg, oklch(0.60 0.22 256deg), oklch(0.62 0.22 308deg)); color: #fff;'>ZERO-GC</badge>\n"
+         "    <strong style='font-size: 13px; white-space: nowrap;'>Web Engine</strong>\n"
          "  </div>\n"
          "  <nav class='nav-pills'>\n"
-         "    <button id='tab-bento' class='%@'>1. SaaS Bento Grid</button>\n"
-         "    <button id='tab-typo' class='%@'>2. Auto-Wrap Typography</button>\n"
-         "    <button id='tab-design' class='%@'>3. Pricing &amp; Shaders</button>\n"
+         "    <button id='tab-bento' class='%@'>1. Bento Grid</button>\n"
+         "    <button id='tab-typo' class='%@'>2. Auto-Wrap</button>\n"
+         "    <button id='tab-design' class='%@'>3. Shaders</button>\n"
+         "    <button id='tab-tools' class='%@'>4. Native &lt;mf-*&gt; Tools</button>\n"
          "  </nav>\n"
          "  <badge id='hud-stat' class='chip green'>0 B GC · Ready</badge>\n"
-         "</header>\n", c0, c1, c2];
+         "</header>\n", c0, c1, c2, c3];
 }
 
 - (void)_mountBentoView {
@@ -381,23 +399,205 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
     mf_dom_on(d, mf_dom_get_by_id(d, "plan-3"),     MF_EVT_CLICK,  studio_webui_on_any_input, (__bridge void *)self);
 }
 
+- (void)_mountToolsView {
+    NSString *html = [NSString stringWithFormat:
+        @"%@"
+         "<style>\n"
+         "  .tools-shell { background: var(--mf-bg, oklch(0.15 0.018 258deg)); color: var(--mf-text, #f8fafc); }\n"
+         "  .tools-card { background: var(--mf-surface, oklch(0.21 0.022 258deg)); border: 1px solid var(--mf-border, rgba(255,255,255,0.14)); border-radius: 14px; corner-squircle: 4.0; padding: 11px 13px; box-shadow: 0 8px 20px -8px rgba(0,0,0,0.42); overflow: hidden; }\n"
+         "  .tools-hdr { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 7px; }\n"
+         "  .tools-title { font-size: 12.5px; font-weight: 700; margin: 0; white-space: nowrap; color: var(--mf-text, #f8fafc); }\n"
+         "  .tools-accent-pill { background: var(--mf-accent, oklch(0.62 0.21 258deg)); color: #ffffff; padding: 3px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700; white-space: nowrap; }\n"
+         "  .svg-tile { display: grid; place-items: center; padding: 6px; border-radius: 9px; background: var(--mf-surface-alt, oklch(0.25 0.026 258deg)); border: 1px solid var(--mf-border, rgba(255,255,255,0.12)); }\n"
+         "  .swatch { height: 20px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.16); }\n"
+         "</style>\n"
+         "<div class='web-shell tools-shell'>\n"
+         "%@"
+         "  <div style='display: grid; grid-template-rows: auto 256px 1fr; gap: 10px;'>\n"
+         "    <section class='tools-card' style='display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: 10px; padding: 7px 14px;'>\n"
+         "      <div style='display: grid; grid-template-columns: repeat(4, auto); gap: 6px; align-items: center;'>\n"
+         "        <mf-svg icon='sparkles' style='width: 17px; height: 17px; color: var(--mf-accent, #38bdf8);' />\n"
+         "        <mf-svg icon='bolt' style='width: 17px; height: 17px; color: #34d399;' />\n"
+         "        <mf-svg icon='chart' stroke-width='1.8' style='width: 17px; height: 17px; color: #c084fc;' />\n"
+         "        <mf-svg icon='code' stroke-width='1.8' style='width: 17px; height: 17px; color: #60a5fa;' />\n"
+         "      </div>\n"
+         "      <div style='display: grid; gap: 1px;'>\n"
+         "        <strong style='font-size: 12.5px;'>Declarative &lt;mf-*&gt; Native GPU Elements</strong>\n"
+         "        <small style='font-size: 10.5px;'>100%% HTML + CSS Grid · Zero-Leak Attachments</small>\n"
+         "      </div>\n"
+         "      <mf-safety-badge id='tools-safety' style='width: 254px; height: 26px;' />\n"
+         "      <button id='btn-tools-burst' class='cta' style='padding: 6px 12px; font-size: 11.5px; background: var(--mf-accent, #38bdf8);'>Spawn Burst</button>\n"
+         "    </section>\n"
+         "    <div style='display: grid; grid-template-columns: 1.12fr 1fr 0.96fr; gap: 10px;'>\n"
+         "      <section class='tools-card' style='display: grid; grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px;'>\n"
+         "        <div class='tools-hdr'>\n"
+         "          <mf-svg icon='sparkles' style='width: 15px; height: 15px; color: var(--mf-accent, #38bdf8);' />\n"
+         "          <h4 class='tools-title'>OKLCH Wheel</h4>\n"
+         "          <badge id='tools-hue-badge' class='tools-accent-pill'>H %.0f° · C %.2f</badge>\n"
+         "        </div>\n"
+         "        <div style='display: grid; grid-template-columns: 124px 1fr; gap: 10px; align-items: center;'>\n"
+         "          <mf-color-wheel id='tools-wheel' lightness='0.72' chroma='%.2f' hue='%.0f' wheel-style='0' style='width: 120px; height: 120px; justify-self: center;' />\n"
+         "          <div style='display: grid; grid-template-columns: 1fr; gap: 7px; align-content: center;'>\n"
+         "            <p class='muted' style='margin: 0; font-size: 11px;'>Drag wheel to re-skin all CSS vars live:</p>\n"
+         "            <code style='font-size: 10px; justify-self: start;'>apply_oklch_seed()</code>\n"
+         "            <div style='display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px;'>\n"
+         "              <div class='swatch' style='background: var(--mf-tone-200, #bae6fd);'></div>\n"
+         "              <div class='swatch' style='background: var(--mf-tone-400, #38bdf8);'></div>\n"
+         "              <div class='swatch' style='background: var(--mf-tone-500, #0ea5e9);'></div>\n"
+         "              <div class='swatch' style='background: var(--mf-tone-600, #0284c7);'></div>\n"
+         "              <div class='swatch' style='background: var(--mf-tone-800, #075985);'></div>\n"
+         "            </div>\n"
+         "            <small style='font-size: 10px;'>--mf-tone-200..800</small>\n"
+         "          </div>\n"
+         "        </div>\n"
+         "      </section>\n"
+         "      <section class='tools-card' style='display: grid; grid-template-columns: 1fr; grid-template-rows: auto 74px 1fr; gap: 8px;'>\n"
+         "        <div class='tools-hdr'>\n"
+         "          <mf-svg icon='chart' stroke-width='1.8' style='width: 15px; height: 15px; color: var(--mf-accent, #38bdf8);' />\n"
+         "          <h4 class='tools-title'>&lt;mf-chart&gt; GPU</h4>\n"
+         "          <badge class='chip'>Sparkline + Donut</badge>\n"
+         "        </div>\n"
+         "        <mf-chart id='tools-spark' type='sparkline' data='22,38,31,56,48,82,69,95,88,116' color='#38bdf8' style='width: 100%%; height: 74px; min-height: 68px; padding: 6px; background: var(--mf-surface-alt, oklch(0.24 0.022 258deg));' />\n"
+         "        <mf-chart id='tools-donut' type='donut' data='42,28,18,12' labels='Metal,Zig,CoreText,DOM' inner-ratio='0.58' style='width: 100%%; height: 112px; min-height: 100px; padding: 6px; background: var(--mf-surface-alt, oklch(0.24 0.022 258deg));' />\n"
+         "      </section>\n"
+         "      <section class='tools-card' style='display: grid; grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px;'>\n"
+         "        <div class='tools-hdr'>\n"
+         "          <mf-svg icon='bolt' style='width: 15px; height: 15px; color: #34d399;' />\n"
+         "          <h4 class='tools-title'>XPBD + Particles</h4>\n"
+         "          <badge class='chip green'>12 Links</badge>\n"
+         "        </div>\n"
+         "        <div style='position: relative; width: 100%%; height: 194px; overflow: hidden;'>\n"
+         "          <mf-xpbd id='tools-xpbd' links='12' style='width: 100%%; height: 194px;' />\n"
+         "          <mf-particles id='tools-particles' seed='confetti' confetti style='position: absolute; top: 0px; left: 0px; width: 100%%; height: 194px;' />\n"
+         "        </div>\n"
+         "      </section>\n"
+         "    </div>\n"
+         "    <div style='display: grid; grid-template-columns: 1.38fr 1fr; gap: 10px;'>\n"
+         "      <section class='tools-card' style='display: grid; grid-template-columns: 1fr; grid-template-rows: auto 1fr; gap: 8px;'>\n"
+         "        <div class='tools-hdr'>\n"
+         "          <mf-svg icon='code' stroke-width='1.8' style='width: 15px; height: 15px; color: #c084fc;' />\n"
+         "          <h4 class='tools-title'>&lt;mf-code-editor lang=&quot;zig&quot;&gt;</h4>\n"
+         "          <badge class='chip pink'>Gap Buffer · Click &amp; Type</badge>\n"
+         "        </div>\n"
+         "        <mf-code-editor id='tools-editor' lang='zig' style='width: 100%%; height: 168px; min-height: 150px; padding: 0px;' />\n"
+         "      </section>\n"
+         "      <section class='tools-card' style='display: grid; grid-template-columns: 1fr; grid-template-rows: auto 1fr auto; gap: 8px;'>\n"
+         "        <div class='tools-hdr'>\n"
+         "          <mf-svg icon='layers' stroke-width='1.8' style='width: 15px; height: 15px; color: var(--mf-accent, #38bdf8);' />\n"
+         "          <h4 class='tools-title'>SVG Icons &amp; Perf HUD</h4>\n"
+         "          <badge class='chip amber'>32 Icons</badge>\n"
+         "        </div>\n"
+         "        <div style='display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; align-content: center;'>\n"
+         "          <div class='svg-tile'><mf-svg icon='play' style='width: 20px; height: 20px; color: var(--mf-accent, #38bdf8);' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='waveform' stroke-width='1.8' style='width: 20px; height: 20px; color: #34d399;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='terminal' stroke-width='1.8' style='width: 20px; height: 20px; color: #c084fc;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='graph' stroke-width='1.8' style='width: 20px; height: 20px; color: #fbbf24;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='sliders' stroke-width='1.8' style='width: 20px; height: 20px; color: #f472b6;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='lock' stroke-width='1.8' style='width: 20px; height: 20px; color: #60a5fa;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='star' style='width: 20px; height: 20px; color: #fbbf24;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='heart' style='width: 20px; height: 20px; color: #fb7185;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='sun' stroke-width='1.8' style='width: 20px; height: 20px; color: #fcd34d;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='moon' style='width: 20px; height: 20px; color: #a78bfa;' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='search' stroke-width='1.8' style='width: 20px; height: 20px; color: var(--mf-accent, #38bdf8);' /></div>\n"
+         "          <div class='svg-tile'><mf-svg icon='settings' stroke-width='1.8' style='width: 20px; height: 20px; color: #94a3b8;' /></div>\n"
+         "        </div>\n"
+         "        <mf-perf-hud id='tools-perf' style='width: 100%%; height: 44px;' />\n"
+         "      </section>\n"
+         "    </div>\n"
+         "  </div>\n"
+         "</div>\n",
+        [self _sharedCss], [self _navBarHtml], _toolsHue, _toolsChroma, _toolsChroma, _toolsHue];
+
+    [_host mountHTML:html];
+    [_host applyOklchSeedHue:_toolsHue chroma:_toolsChroma dark:_toolsDark basePreset:MF_STYLE_LIQUID_GLASS];
+
+    MfDom *d = _host.dom;
+    uint32_t edId = mf_dom_get_by_id(d, "tools-editor");
+    if (edId != MF_DOM_INVALID) {
+        const char *zigCode =
+            "// Declarative <mf-*> Native Tools + Zero-GC DOM\n"
+            "pub fn applyLiveTheme(dom: *MfDom, hue: f32) void {\n"
+            "    _ = mf_dom_apply_oklch_seed(dom, hue, 0.20, true, 0);\n"
+            "    const synced = mf_dom_sync_signals(dom);\n"
+            "    if (synced > 0) @prefetch(dom, .{ .rw = .read });\n"
+            "}\n"
+            "// Drag the OKLCH wheel or click the XPBD chain!";
+        mf_dom_set_text_cstr(d, edId, zigCode);
+    }
+
+    uint32_t wheelId = mf_dom_get_by_id(d, "tools-wheel");
+    mf_dom_on(d, wheelId, MF_EVT_MOUSE_DOWN, studio_webui_on_wheel_update, (__bridge void *)self);
+    mf_dom_on(d, wheelId, MF_EVT_HOVER,      studio_webui_on_wheel_update, (__bridge void *)self);
+    mf_dom_on(d, wheelId, MF_EVT_CLICK,      studio_webui_on_wheel_update, (__bridge void *)self);
+    mf_dom_on(d, wheelId, MF_EVT_INPUT,      studio_webui_on_wheel_update, (__bridge void *)self);
+    mf_dom_on(d, mf_dom_get_by_id(d, "btn-tools-burst"), MF_EVT_CLICK, studio_webui_on_tools_burst, (__bridge void *)self);
+}
+
 - (void)selectPreset:(int)presetIndex {
-    _preset = (presetIndex >= 0 && presetIndex <= 2) ? presetIndex : 0;
+    _preset = (presetIndex >= 0 && presetIndex <= 3) ? presetIndex : 0;
     _solveBadgeSynced = NO;
+    _toolsWheelDragging = NO;
     [_host resetDocument];
     if (_preset == 0)      [self _mountBentoView];
     else if (_preset == 1) [self _mountTypographyView];
-    else                   [self _mountDesignSystemView];
+    else if (_preset == 2) [self _mountDesignSystemView];
+    else                   [self _mountToolsView];
 
     MfDom *d = _host.dom;
     mf_dom_on(d, mf_dom_get_by_id(d, "tab-bento"),  MF_EVT_CLICK, studio_webui_on_tab0, (__bridge void *)self);
     mf_dom_on(d, mf_dom_get_by_id(d, "tab-typo"),   MF_EVT_CLICK, studio_webui_on_tab1, (__bridge void *)self);
     mf_dom_on(d, mf_dom_get_by_id(d, "tab-design"), MF_EVT_CLICK, studio_webui_on_tab2, (__bridge void *)self);
+    mf_dom_on(d, mf_dom_get_by_id(d, "tab-tools"),  MF_EVT_CLICK, studio_webui_on_tab3, (__bridge void *)self);
     [_gfx wake];
 }
 
 - (void)triggerDemoDeploy {
     if (_preset == 0) [self _handleDeploy];
+}
+
+- (void)triggerToolsBurst {
+    if (_preset != 3 || !_host) return;
+    MfDom *d = _host.dom;
+    uint32_t ptId = mf_dom_get_by_id(d, "tools-particles");
+    if (ptId != MF_DOM_INVALID) {
+        MfRect b = mf_dom_get_layout(d, ptId).border_box;
+        if (b.w > 10.0f && b.h > 10.0f) {
+            simd_float2 c = simd_make_float2(b.x + b.w * 0.52f, b.y + b.h * 0.48f);
+            [_host spawnParticlesAt:c forNodeId:ptId confetti:YES];
+            [_host spawnRippleAt:c forNodeId:ptId];
+        }
+    }
+    uint32_t xpId = mf_dom_get_by_id(d, "tools-xpbd");
+    if (xpId != MF_DOM_INVALID) {
+        MfXpbdWorld *w = (MfXpbdWorld *)mf_dom_get_node_data(d, xpId, MF_DOM_TOOL_KIND_XPBD);
+        if (w && w->particle_count > 2u) {
+            mf_dom_xpbd_impulse(w, w->particle_count - 1u, -260.0f, -65.0f);
+            mf_dom_xpbd_impulse(w, w->particle_count / 2u, -140.0f, 10.0f);
+        }
+    }
+}
+
+- (void)_handleWheelUpdateFromDom:(MfDom *)d isDown:(BOOL)isDown isHover:(BOOL)isHover {
+    if (_preset != 3 || !d) return;
+    if (isDown) _toolsWheelDragging = YES;
+    if (isHover && !_toolsWheelDragging) return;
+    uint32_t cw = mf_dom_get_by_id(d, "tools-wheel");
+    if (cw == MF_DOM_INVALID) return;
+    float hue = mf_dom_get_value_f32(d, cw);
+    if (!isfinite(hue)) hue = _toolsHue;
+    const char *cAttr = mf_dom_get_attr(d, cw, "chroma");
+    float chroma = (cAttr && *cAttr) ? strtof(cAttr, NULL) : _toolsChroma;
+    if (!isfinite(chroma) || chroma < 0.04f) chroma = _toolsChroma;
+    _toolsHue = hue;
+    _toolsChroma = chroma;
+    mf_dom_apply_oklch_seed(d, _toolsHue, _toolsChroma, _toolsDark ? true : false, MF_STYLE_LIQUID_GLASS);
+    uint32_t badge = mf_dom_get_by_id(d, "tools-hue-badge");
+    if (badge != MF_DOM_INVALID) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "H %.0f° · C %.2f", _toolsHue, _toolsChroma);
+        mf_dom_set_text_cstr(d, badge, buf);
+    }
+    [self _bumpEventHud:"OKLCH"];
 }
 
 - (void)_bumpEventHud:(const char *)label {
@@ -497,6 +697,10 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
 
 - (BOOL)drawInRect:(simd_float4)rect dark:(BOOL)dark dt:(float)dt time:(double)nowSec {
     if (!_host) return NO;
+    if (_preset == 3 && _toolsDark != dark) {
+        _toolsDark = dark;
+        [_host applyOklchSeedHue:_toolsHue chroma:_toolsChroma dark:dark basePreset:MF_STYLE_LIQUID_GLASS];
+    }
     BOOL anim = [_host updateAndRenderInRect:rect dark:dark dt:dt time:nowSec];
     _lastSolveUs = _host.lastLayoutUs;
     if (_preset == 0 && (!_solveBadgeSynced || _lastSolveEventCount != _eventCount)) {
@@ -522,7 +726,7 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
 - (BOOL)handleMouseMovedAt:(NSPoint)pt               { return [_host handleMouseMovedAt:pt]; }
 - (BOOL)handleMouseDownAt:(NSPoint)pt                { return [_host handleMouseDownAt:pt]; }
 - (BOOL)handleMouseDraggedAt:(NSPoint)pt             { return [_host handleMouseDraggedAt:pt]; }
-- (BOOL)handleMouseUpAt:(NSPoint)pt                  { return [_host handleMouseUpAt:pt]; }
+- (BOOL)handleMouseUpAt:(NSPoint)pt                  { _toolsWheelDragging = NO; return [_host handleMouseUpAt:pt]; }
 - (BOOL)handleScrollEvent:(NSEvent *)e at:(NSPoint)p { return [_host handleScrollEvent:e at:p]; }
 - (BOOL)handleKeyDownEvent:(NSEvent *)e              { return [_host handleKeyDownEvent:e]; }
 - (BOOL)hasFocusedTextInput                          { return [_host hasFocusedTextInput]; }
@@ -540,6 +744,21 @@ static void studio_webui_on_tab1(MfDom *dom, MfDomEvent *e, void *ud) {
 static void studio_webui_on_tab2(MfDom *dom, MfDomEvent *e, void *ud) {
     (void)dom; (void)e;
     [(__bridge StudioWebUIController *)ud selectPreset:2];
+}
+static void studio_webui_on_tab3(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)dom; (void)e;
+    [(__bridge StudioWebUIController *)ud selectPreset:3];
+}
+static void studio_webui_on_wheel_update(MfDom *dom, MfDomEvent *e, void *ud) {
+    BOOL isDown  = (e && e->kind == MF_EVT_MOUSE_DOWN);
+    BOOL isHover = (e && e->kind == MF_EVT_HOVER);
+    [(__bridge StudioWebUIController *)ud _handleWheelUpdateFromDom:dom isDown:isDown isHover:isHover];
+}
+static void studio_webui_on_tools_burst(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)dom; (void)e;
+    StudioWebUIController *ctl = (__bridge StudioWebUIController *)ud;
+    [ctl triggerToolsBurst];
+    [ctl _bumpEventHud:"Burst"];
 }
 static void studio_webui_on_deploy(MfDom *dom, MfDomEvent *e, void *ud) {
     (void)dom; (void)e;
