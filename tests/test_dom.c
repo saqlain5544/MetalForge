@@ -556,6 +556,594 @@ static void test_memory_and_dom_regressions(void) {
     mf_dom_destroy(dom);
 }
 
+/* =========================================================================
+ * 6. Native <mf-*> Tool Element Tags (43..60) & Zero-Bloat Size Budget
+ * ========================================================================= */
+static void test_native_mf_tags_and_budget(void) {
+    /* Verify exact enum values MF_TAG_MF_SVG..MF_TAG_MF_PALETTE = 43..60 */
+    CHECK(MF_TAG_MF_SVG          == 43);
+    CHECK(MF_TAG_MF_CANVAS       == 44);
+    CHECK(MF_TAG_MF_CHART        == 45);
+    CHECK(MF_TAG_MF_SPECTRUM     == 46);
+    CHECK(MF_TAG_MF_OSCILLOSCOPE == 47);
+    CHECK(MF_TAG_MF_NODE_GRAPH   == 48);
+    CHECK(MF_TAG_MF_CODE_EDITOR  == 49);
+    CHECK(MF_TAG_MF_COLOR_WHEEL  == 50);
+    CHECK(MF_TAG_MF_XPBD         == 51);
+    CHECK(MF_TAG_MF_PARTICLES    == 52);
+    CHECK(MF_TAG_MF_SPLIT_PANE   == 53);
+    CHECK(MF_TAG_MF_VIRTUAL_LIST == 54);
+    CHECK(MF_TAG_MF_PERF_HUD     == 55);
+    CHECK(MF_TAG_MF_SAFETY_BADGE == 56);
+    CHECK(MF_TAG_MF_MODAL        == 57);
+    CHECK(MF_TAG_MF_DRAWER       == 58);
+    CHECK(MF_TAG_MF_TOAST        == 59);
+    CHECK(MF_TAG_MF_PALETTE      == 60);
+
+    size_t base_dom_bytes = mf_dom_memory_bytes(NULL);
+    printf("  [mem] Base MfDom sizeof: %zu B (%.1f KB, budget <= 620 KB)\n",
+           base_dom_bytes, (double)base_dom_bytes / 1024.0);
+    CHECK(base_dom_bytes <= 620u * 1024u);
+
+    MfDom *dom = mf_dom_create();
+    CHECK(dom != NULL);
+
+    const char *html =
+        "<div id='app' style='display: grid; grid-template-columns: 1fr; gap: 8px; padding: 12px;'>\n"
+        "  <mf-svg id='t-svg'>\n"
+        "  <mf-canvas id='t-canvas'></mf-canvas>\n"
+        "  <mf-chart id='t-chart'>\n"
+        "  <mf-spectrum id='t-spec'>\n"
+        "  <mf-oscilloscope id='t-osc'>\n"
+        "  <mf-node-graph id='t-graph'></mf-node-graph>\n"
+        "  <mf-code-editor id='t-editor'>int main(void) { return 0; }</mf-code-editor>\n"
+        "  <mf-color-wheel id='t-wheel'>\n"
+        "  <mf-xpbd id='t-xpbd'></mf-xpbd>\n"
+        "  <mf-particles id='t-parts'></mf-particles>\n"
+        "  <mf-split-pane id='t-split'>\n"
+        "    <div id='pane-l' style='height: 80px;'>Left</div>\n"
+        "    <div id='pane-r' style='height: 80px;'>Right</div>\n"
+        "  </mf-split-pane>\n"
+        "  <mf-virtual-list id='t-vlist'></mf-virtual-list>\n"
+        "  <mf-perf-hud id='t-hud'>120 FPS</mf-perf-hud>\n"
+        "  <mf-safety-badge id='t-safe'>0 faults</mf-safety-badge>\n"
+        "  <mf-modal id='t-modal'><p>Confirm action</p></mf-modal>\n"
+        "  <mf-drawer id='t-drawer'><p>Inspector</p></mf-drawer>\n"
+        "  <mf-toast id='t-toast'>Saved!</mf-toast>\n"
+        "  <mf-palette id='t-palette'><input placeholder='Type command' /></mf-palette>\n"
+        "</div>\n";
+
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    CHECK(root != MF_DOM_INVALID);
+    mf_dom_update_and_layout(dom, 1024.0f, 768.0f, 1.0f / 60.0f);
+
+    static const struct { const char *id; const char *tag_sel; MfDomTag tag; } expected[18] = {
+        { "t-svg",     "mf-svg",          MF_TAG_MF_SVG },
+        { "t-canvas",  "mf-canvas",       MF_TAG_MF_CANVAS },
+        { "t-chart",   "mf-chart",        MF_TAG_MF_CHART },
+        { "t-spec",    "mf-spectrum",     MF_TAG_MF_SPECTRUM },
+        { "t-osc",     "mf-oscilloscope", MF_TAG_MF_OSCILLOSCOPE },
+        { "t-graph",   "mf-node-graph",   MF_TAG_MF_NODE_GRAPH },
+        { "t-editor",  "mf-code-editor",  MF_TAG_MF_CODE_EDITOR },
+        { "t-wheel",   "mf-color-wheel",  MF_TAG_MF_COLOR_WHEEL },
+        { "t-xpbd",    "mf-xpbd",         MF_TAG_MF_XPBD },
+        { "t-parts",   "mf-particles",    MF_TAG_MF_PARTICLES },
+        { "t-split",   "mf-split-pane",   MF_TAG_MF_SPLIT_PANE },
+        { "t-vlist",   "mf-virtual-list", MF_TAG_MF_VIRTUAL_LIST },
+        { "t-hud",     "mf-perf-hud",     MF_TAG_MF_PERF_HUD },
+        { "t-safe",    "mf-safety-badge", MF_TAG_MF_SAFETY_BADGE },
+        { "t-modal",   "mf-modal",        MF_TAG_MF_MODAL },
+        { "t-drawer",  "mf-drawer",       MF_TAG_MF_DRAWER },
+        { "t-toast",   "mf-toast",        MF_TAG_MF_TOAST },
+        { "t-palette", "mf-palette",      MF_TAG_MF_PALETTE },
+    };
+
+    for (int i = 0; i < 18; i++) {
+        uint32_t nid = mf_dom_get_by_id(dom, expected[i].id);
+        CHECK(nid != MF_DOM_INVALID);
+        CHECK(mf_dom_get_tag(dom, nid) == expected[i].tag);
+        CHECK(mf_dom_query_selector(dom, expected[i].tag_sel) == nid);
+        CHECK(mf_dom_parent(dom, nid) == root);
+    }
+
+    /* Check UA defaults: split-pane lays out 2 columns side-by-side */
+    MfRect pl = mf_dom_get_layout(dom, mf_dom_get_by_id(dom, "pane-l")).border_box;
+    MfRect pr = mf_dom_get_layout(dom, mf_dom_get_by_id(dom, "pane-r")).border_box;
+    CHECK_NEAR(pl.y, pr.y, 1.0f);
+    CHECK(pr.x >= pl.x + pl.w + 4.0f);
+
+    /* Check UA defaults: color-wheel dimensions, particles pointer-events, overlays fixed + z-index */
+    MfRect cw = mf_dom_get_layout(dom, mf_dom_get_by_id(dom, "t-wheel")).border_box;
+    CHECK_NEAR(cw.w, 160.0f, 1.0f);
+    CHECK_NEAR(cw.h, 160.0f, 1.0f);
+    const MfCssStyle *parts_s = mf_dom_get_computed_style(dom, mf_dom_get_by_id(dom, "t-parts"));
+    CHECK(parts_s != NULL && parts_s->pointer_events == MF_CSS_PE_NONE);
+    const MfCssStyle *modal_s = mf_dom_get_computed_style(dom, mf_dom_get_by_id(dom, "t-modal"));
+    CHECK(modal_s != NULL && modal_s->position == MF_CSS_POS_FIXED && modal_s->z_index >= 1000);
+
+    /* Check interactive native tags are keyboard-focusable */
+    uint32_t ed = mf_dom_get_by_id(dom, "t-editor");
+    uint32_t canvas = mf_dom_get_by_id(dom, "t-canvas");
+    uint32_t wheel = mf_dom_get_by_id(dom, "t-wheel");
+    uint32_t pal = mf_dom_get_by_id(dom, "t-palette");
+    mf_dom_focus(dom, ed);     CHECK(mf_dom_focused_node(dom) == ed);
+    mf_dom_focus(dom, canvas); CHECK(mf_dom_focused_node(dom) == canvas);
+    mf_dom_focus(dom, wheel);  CHECK(mf_dom_focused_node(dom) == wheel);
+    mf_dom_focus(dom, pal);    CHECK(mf_dom_focused_node(dom) == pal);
+
+    /* Check inner text preserved for non-void tags */
+    size_t ed_len = 0;
+    CHECK(strstr(mf_dom_get_text(dom, ed, &ed_len), "int main") != NULL);
+
+    mf_dom_destroy(dom);
+}
+
+/* =========================================================================
+ * 7. Zero-Bloat Node Attachment Registry (32-Slot Lifecycle & Zero Leaks)
+ * ========================================================================= */
+typedef struct {
+    int id;
+    int *dtor_counter;
+} TestAttachment;
+
+static void test_attach_dtor(void *ptr) {
+    TestAttachment *a = (TestAttachment *)ptr;
+    if (a && a->dtor_counter) {
+        (*(a->dtor_counter))++;
+    }
+    free(a);
+}
+
+static TestAttachment *make_attachment(int id, int *counter) {
+    TestAttachment *a = (TestAttachment *)malloc(sizeof(TestAttachment));
+    a->id = id;
+    a->dtor_counter = counter;
+    return a;
+}
+
+static void test_node_attachments(void) {
+    MfDom *dom = mf_dom_create();
+    int dtor_count = 0;
+
+    uint32_t root = mf_dom_create_element(dom, MF_TAG_DIV);
+    uint32_t c1 = mf_dom_create_element(dom, MF_TAG_MF_CANVAS);
+    uint32_t c2 = mf_dom_create_element(dom, MF_TAG_MF_CHART);
+    uint32_t c3 = mf_dom_create_element(dom, MF_TAG_MF_CODE_EDITOR);
+    mf_dom_append_child(dom, root, c1);
+    mf_dom_append_child(dom, c1, c2);
+    mf_dom_append_child(dom, root, c3);
+
+    /* NULL / invalid guards */
+    CHECK(!mf_dom_set_node_data(NULL, c1, 1, NULL, NULL));
+    CHECK(!mf_dom_set_node_data(dom, MF_DOM_INVALID, 1, NULL, NULL));
+    CHECK(mf_dom_get_node_data(dom, c1, 0) == NULL);
+    CHECK(mf_dom_get_node_data_kind(dom, c1) == 0);
+
+    /* Attach, query by matching kind, wrong kind, and wildcard kind=0 */
+    TestAttachment *a1 = make_attachment(1, &dtor_count);
+    CHECK(mf_dom_set_node_data(dom, c1, 101, a1, test_attach_dtor));
+    CHECK(mf_dom_get_node_data(dom, c1, 101) == a1);
+    CHECK(mf_dom_get_node_data(dom, c1, 999) == NULL);
+    CHECK(mf_dom_get_node_data(dom, c1, 0) == a1);
+    CHECK(mf_dom_get_node_data_kind(dom, c1) == 101);
+
+    /* Re-registering SAME pointer updates kind without invoking dtor */
+    CHECK(mf_dom_set_node_data(dom, c1, 102, a1, test_attach_dtor));
+    CHECK(dtor_count == 0);
+    CHECK(mf_dom_get_node_data_kind(dom, c1) == 102);
+
+    /* Overwriting with a NEW pointer invokes old dtor immediately */
+    TestAttachment *a1_new = make_attachment(2, &dtor_count);
+    CHECK(mf_dom_set_node_data(dom, c1, 103, a1_new, test_attach_dtor));
+    CHECK(dtor_count == 1);
+    CHECK(mf_dom_get_node_data(dom, c1, 103) == a1_new);
+
+    /* Removing parent node invokes dtors on BOTH parent and nested child */
+    TestAttachment *a2 = make_attachment(3, &dtor_count);
+    CHECK(mf_dom_set_node_data(dom, c2, 201, a2, test_attach_dtor));
+    CHECK(mf_dom_remove_node(dom, c1));
+    CHECK(dtor_count == 3);
+
+    /* Explicit detach with ptr == NULL invokes dtor and frees slot */
+    TestAttachment *a3 = make_attachment(4, &dtor_count);
+    CHECK(mf_dom_set_node_data(dom, c3, 301, a3, test_attach_dtor));
+    CHECK(mf_dom_set_node_data(dom, c3, 0, NULL, NULL));
+    CHECK(dtor_count == 4);
+    CHECK(mf_dom_get_node_data_kind(dom, c3) == 0);
+
+    /* Fill all 32 slots -> 33rd fails gracefully; mf_dom_clear frees all 32 */
+    int cleared_dtors = 0;
+    for (int i = 0; i < MF_DOM_MAX_ATTACHMENTS; i++) {
+        uint32_t n = mf_dom_create_element(dom, MF_TAG_MF_SVG);
+        mf_dom_append_child(dom, root, n);
+        CHECK(mf_dom_set_node_data(dom, n, (uint32_t)(i + 1), make_attachment(i, &cleared_dtors), test_attach_dtor));
+    }
+    uint32_t extra = mf_dom_create_element(dom, MF_TAG_MF_SVG);
+    int dummy = 99;
+    CHECK(!mf_dom_set_node_data(dom, extra, 777, &dummy, NULL));
+    mf_dom_clear(dom);
+    CHECK(cleared_dtors == MF_DOM_MAX_ATTACHMENTS);
+
+    /* mf_dom_destroy invokes dtors for remaining attachments */
+    int destroy_dtors = 0;
+    uint32_t r2 = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_node_data(dom, r2, 55, make_attachment(55, &destroy_dtors), test_attach_dtor));
+    mf_dom_destroy(dom);
+    CHECK(destroy_dtors == 1);
+}
+
+/* =========================================================================
+ * 8. Unified Programmatic Layout Builders
+ * ========================================================================= */
+static void test_layout_builders(void) {
+    MfDom *dom = mf_dom_create();
+    uint32_t root = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_grid_layout(dom, root, "200px 1fr", "60px 1fr", 12.0f));
+    CHECK(mf_dom_set_spacing(dom, root, 10.0f, 16.0f, 0.0f, 0.0f));
+
+    uint32_t header = mf_dom_create_element(dom, MF_TAG_HEADER);
+    CHECK(mf_dom_set_grid_item(dom, header, 1, 3, 1, 2)); /* Span cols 1..3, row 1 */
+    mf_dom_append_child(dom, root, header);
+
+    uint32_t vstack = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_grid_item(dom, vstack, 1, 2, 2, 3));
+    CHECK(mf_dom_set_stack_layout(dom, vstack, true, 10.0f));
+    uint32_t v0 = mf_dom_create_element(dom, MF_TAG_DIV);
+    uint32_t v1 = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_size(dom, v0, "100%", "30px"));
+    CHECK(mf_dom_set_size(dom, v1, "100%", "40px"));
+    mf_dom_append_child(dom, vstack, v0);
+    mf_dom_append_child(dom, vstack, v1);
+    mf_dom_append_child(dom, root, vstack);
+
+    uint32_t hstack = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_grid_item(dom, hstack, 2, 3, 2, 3));
+    CHECK(mf_dom_set_stack_layout(dom, hstack, false, 12.0f));
+    uint32_t h0 = mf_dom_create_element(dom, MF_TAG_DIV);
+    uint32_t h1 = mf_dom_create_element(dom, MF_TAG_DIV);
+    CHECK(mf_dom_set_size(dom, h0, NULL, "40px"));
+    CHECK(mf_dom_set_size(dom, h1, NULL, "40px"));
+    mf_dom_append_child(dom, hstack, h0);
+    mf_dom_append_child(dom, hstack, h1);
+    mf_dom_append_child(dom, root, hstack);
+
+    /* Positioned overlay badge with NAN auto sides */
+    uint32_t badge = mf_dom_create_element(dom, MF_TAG_BADGE);
+    CHECK(mf_dom_set_size(dom, badge, "80px", "24px"));
+    CHECK(mf_dom_set_position(dom, badge, MF_CSS_POS_ABSOLUTE, 12.0f, 20.0f, NAN, NAN, 42));
+    CHECK(mf_dom_set_visibility(dom, badge, false, 0.35f));
+    mf_dom_append_child(dom, root, badge);
+
+    /* Partial NAN spacing update preserves untouched axes */
+    CHECK(mf_dom_set_spacing(dom, v0, 6.0f, 12.0f, 2.0f, 4.0f));
+    CHECK(mf_dom_set_spacing(dom, v0, NAN, 18.0f, NAN, NAN));
+
+    mf_dom_update_and_layout(dom, 800.0f, 500.0f, 1.0f / 60.0f);
+
+    MfRect hr = mf_dom_get_layout(dom, header).border_box;
+    CHECK_NEAR(hr.h, 60.0f, 1.0f);
+    CHECK(hr.w >= 760.0f); /* Spanned both columns inside 800 - 32 pad */
+
+    MfRect vr0 = mf_dom_get_layout(dom, v0).border_box;
+    MfRect vr1 = mf_dom_get_layout(dom, v1).border_box;
+    CHECK(vr1.y >= vr0.y + vr0.h + 8.0f);
+
+    MfRect hsr0 = mf_dom_get_layout(dom, h0).border_box;
+    MfRect hsr1 = mf_dom_get_layout(dom, h1).border_box;
+    CHECK_NEAR(hsr0.y, hsr1.y, 1.0f);
+    CHECK(hsr1.x >= hsr0.x + hsr0.w + 10.0f);
+    CHECK(hsr0.w > 100.0f && hsr1.w > 100.0f);
+
+    const MfCssStyle *v0s = mf_dom_get_computed_style(dom, v0);
+    CHECK(v0s != NULL);
+    CHECK_NEAR(v0s->padding[0].value, 6.0f, 1e-3f);
+    CHECK_NEAR(v0s->padding[1].value, 18.0f, 1e-3f);
+    CHECK_NEAR(v0s->margin[0].value, 2.0f, 1e-3f);
+
+    MfCssLayoutResult blr = mf_dom_get_layout(dom, badge);
+    const MfCssStyle *bs = mf_dom_get_computed_style(dom, badge);
+    CHECK(!blr.visible);
+    CHECK(bs != NULL && bs->position == MF_CSS_POS_ABSOLUTE && bs->z_index == 42 && bs->has_z_index);
+    CHECK(bs->inset[0].unit == MF_CSS_UNIT_PX && bs->inset[2].unit == MF_CSS_UNIT_AUTO);
+    CHECK_NEAR(bs->opacity, 0.35f, 1e-3f);
+    CHECK_NEAR(blr.border_box.x, 800.0f - 20.0f - 80.0f, 1.5f);
+    CHECK_NEAR(blr.border_box.y, 12.0f, 1.5f);
+
+    /* Re-show while keeping opacity unchanged via NAN */
+    CHECK(mf_dom_set_visibility(dom, badge, true, NAN));
+    mf_dom_update_and_layout(dom, 800.0f, 500.0f, 1.0f / 60.0f);
+    CHECK(mf_dom_get_layout(dom, badge).visible);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, badge)->opacity, 0.35f, 1e-3f);
+
+    /* NaN/Inf/NULL safety */
+    CHECK(!mf_dom_set_grid_layout(NULL, root, "1fr", NULL, NAN));
+    CHECK(!mf_dom_set_stack_layout(dom, MF_DOM_INVALID, true, INFINITY));
+    CHECK(!mf_dom_set_position(NULL, root, MF_CSS_POS_FIXED, NAN, NAN, NAN, NAN, 0));
+
+    mf_dom_destroy(dom);
+}
+
+/* =========================================================================
+ * 9. Unified Animation, Spring, Keyframe, Transform & Reduced Motion APIs
+ * ========================================================================= */
+static void test_animations_springs_keyframes(void) {
+    MfDom *dom = mf_dom_create();
+    uint32_t root = mf_dom_create_element(dom, MF_TAG_DIV);
+    uint32_t box = mf_dom_create_element(dom, MF_TAG_DIV);
+    uint32_t card = mf_dom_create_element(dom, MF_TAG_DIV);
+    mf_dom_set_size(dom, box, "100px", "40px");
+    mf_dom_set_size(dom, card, "120px", "60px");
+    mf_dom_append_child(dom, root, box);
+    mf_dom_append_child(dom, root, card);
+
+    /* Timed opacity transition */
+    CHECK(mf_dom_set_transition(dom, box, "opacity", 0.4f, "ease-out"));
+    CHECK(mf_dom_set_visibility(dom, box, true, 1.0f));
+    mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f);
+
+    CHECK(mf_dom_set_visibility(dom, box, true, 0.2f));
+    bool animating = mf_dom_update_and_layout(dom, 640.0f, 480.0f, 0.1f);
+    CHECK(animating);
+    float mid_op = mf_dom_get_computed_style(dom, box)->opacity;
+    CHECK(mid_op > 0.2f && mid_op < 1.0f);
+
+    /* Analytical spring transition on transform */
+    CHECK(mf_dom_spring_transition(dom, card, "transform", 28.0f, 0.9f));
+    CHECK(mf_dom_set_transform(dom, card, "translateX(0px)"));
+    mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f);
+
+    CHECK(mf_dom_set_transform(dom, card, "translateX(80px) scale(1.1)"));
+    CHECK(mf_dom_get_inline_style(dom, card)->transform.op_count == 2);
+    CHECK(mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f));
+    const MfCssStyle *card_mid = mf_dom_get_computed_style(dom, card);
+    CHECK(card_mid != NULL && card_mid->transform.has_raw_matrix);
+    CHECK(card_mid->transform.raw_matrix[12] > 0.0f && card_mid->transform.raw_matrix[12] < 80.0f);
+
+    /* Step spring until settled (0% CPU idle!) */
+    int settle_steps = 0;
+    while (mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f) && settle_steps < 200) {
+        settle_steps++;
+    }
+    CHECK(settle_steps > 0 && settle_steps < 200);
+    CHECK(mf_dom_get_computed_style(dom, card)->transform.op_count == 2);
+
+    /* Register & play named @keyframes animation */
+    CHECK(mf_dom_register_keyframes(dom, "invalid", "not valid") == 0);
+    uint32_t kf_id = mf_dom_register_keyframes(dom, "pulse", "from { opacity: 0.25; } to { opacity: 1.0; }");
+    CHECK(kf_id != 0);
+    CHECK(!mf_dom_play_animation(dom, card, "does-not-exist", 0.5f, 1.0f, false));
+    CHECK(mf_dom_play_animation(dom, card, "pulse", 0.5f, 0.0f, true));
+    CHECK(mf_dom_update_and_layout(dom, 640.0f, 480.0f, 0.125f));
+    float kf_op = mf_dom_get_computed_style(dom, card)->opacity;
+    CHECK(kf_op >= 0.24f && kf_op <= 1.0f);
+
+    /* Stop animation */
+    CHECK(mf_dom_stop_animation(dom, card));
+    CHECK(mf_dom_get_inline_style(dom, card)->animation.keyframes_id == 0);
+
+    /* Reduced motion snaps transitions immediately */
+    mf_dom_set_reduced_motion(dom, true);
+    CHECK(mf_css_animator_is_reduced_motion(mf_dom_get_animator(dom)));
+    CHECK(mf_dom_set_visibility(dom, box, true, 0.9f));
+    CHECK(!mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f));
+    CHECK_NEAR(mf_dom_get_computed_style(dom, box)->opacity, 0.9f, 1e-3f);
+
+    mf_dom_destroy(dom);
+}
+
+/* =========================================================================
+ * 10. Unified CSS Vars, Theme Preset & OKLCH Seed Theme APIs
+ * ========================================================================= */
+static void test_vars_themes_and_oklch_seed(void) {
+    MfDom *dom = mf_dom_create();
+    MfCssStyleSheet *sheet = mf_dom_get_stylesheet(dom);
+
+    /* mf_dom_set_var supports both "--name", bare "name", and var() fallback */
+    CHECK(mf_dom_set_var(dom, "--custom-accent", "#22d3ee"));
+    CHECK(mf_dom_set_var(dom, "custom-gap", "18px"));
+    CHECK(mf_dom_set_var(dom, "--fallback-col", "var(--missing, #10b981)"));
+    CHECK(!mf_dom_set_var(dom, "--cycle", "var(--cycle, var(--cycle, var(--cycle, var(--cycle))))"));
+    CHECK(!mf_dom_set_var(dom, "", "#fff"));
+    CHECK(!mf_dom_set_var(NULL, "--x", "10px"));
+
+    MfCssColor col;
+    MfCssLength len;
+    CHECK(mf_css_sheet_get_var_color(sheet, "--custom-accent", &col));
+    CHECK_NEAR(col.srgb.r, 34.0f / 255.0f, 0.02f);
+    CHECK(mf_css_sheet_get_var_length(sheet, "--custom-gap", &len));
+    CHECK_NEAR(len.value, 18.0f, 1e-3f);
+
+    /* Apply Cyberpunk HUD dark preset -> verify all 14 --mf-* tokens & dark_mode */
+    CHECK(mf_dom_apply_theme_preset(dom, MF_STYLE_CYBERPUNK_HUD));
+    MfThemeSpec cyber = mf_style_preset(MF_STYLE_CYBERPUNK_HUD);
+    static const char *color_vars[10] = {
+        "--mf-bg", "--mf-surface", "--mf-surface-alt", "--mf-accent",
+        "--mf-text", "--mf-text-muted", "--mf-border",
+        "--mf-success", "--mf-warning", "--mf-danger"
+    };
+    for (int i = 0; i < 10; i++) {
+        CHECK(mf_css_sheet_get_var_color(sheet, color_vars[i], &col));
+    }
+    CHECK(mf_css_sheet_get_var_color(sheet, "--mf-accent", &col));
+    CHECK_NEAR(col.srgb.g, cyber.accent.g, 0.02f);
+    CHECK(mf_css_sheet_get_var_length(sheet, "--mf-radius-sm", &len) && fabsf(len.value - cyber.radius_sm) <= 1e-3f);
+    CHECK(mf_css_sheet_get_var_length(sheet, "--mf-radius-md", &len) && fabsf(len.value - cyber.radius_md) <= 1e-3f);
+    CHECK(mf_css_sheet_get_var_length(sheet, "--mf-radius-lg", &len) && fabsf(len.value - cyber.radius_lg) <= 1e-3f);
+    CHECK(mf_css_sheet_get_var_length(sheet, "--mf-border-width", &len) && fabsf(len.value - cyber.border_width) <= 1e-3f);
+
+    /* Load CSS referencing injected --mf-* tokens + dark/light @media */
+    const char *theme_css =
+        ".panel { background: var(--mf-surface); border-radius: var(--mf-radius-md); color: var(--mf-text); }\n"
+        "@media (prefers-color-scheme: dark)  { .mode { opacity: 0.9; } }\n"
+        "@media (prefers-color-scheme: light) { .mode { opacity: 0.4; } }\n";
+    mf_dom_load_css_cstr(dom, theme_css);
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, "<div id='p' class='panel mode'>Themed</div>");
+    CHECK(root != MF_DOM_INVALID);
+    mf_dom_update_and_layout(dom, 400.0f, 300.0f, 1.0f / 60.0f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, root)->opacity, 0.9f, 1e-3f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, root)->border_radius[0].value, cyber.radius_md, 1e-3f);
+
+    /* Switch to Swiss Minimal light preset -> dark_mode flips false! */
+    CHECK(mf_dom_apply_theme_preset(dom, MF_STYLE_SWISS_MINIMAL));
+    mf_dom_update_and_layout(dom, 400.0f, 300.0f, 1.0f / 60.0f);
+    CHECK_NEAR(mf_dom_get_computed_style(dom, root)->opacity, 0.4f, 1e-3f);
+
+    /* Apply custom theme spec */
+    MfThemeSpec custom = mf_style_preset(MF_STYLE_TACTILE_HARDWARE);
+    custom.radius_lg = 26.0f;
+    CHECK(mf_dom_apply_theme_spec(dom, &custom));
+    CHECK(mf_css_sheet_get_var_length(sheet, "--mf-radius-lg", &len));
+    CHECK_NEAR(len.value, 26.0f, 1e-3f);
+    CHECK(!mf_dom_apply_theme_spec(dom, NULL));
+
+    /* Apply OKLCH seed -> populates --mf-tone-50..--mf-tone-950 monotonically */
+    CHECK(mf_dom_apply_oklch_seed(dom, 215.0f, 0.22f, true, MF_STYLE_LIQUID_GLASS));
+    static const char *tone_vars[11] = {
+        "--mf-tone-50", "--mf-tone-100", "--mf-tone-200", "--mf-tone-300",
+        "--mf-tone-400", "--mf-tone-500", "--mf-tone-600", "--mf-tone-700",
+        "--mf-tone-800", "--mf-tone-900", "--mf-tone-950"
+    };
+    float prev_l = 2.0f;
+    for (int i = 0; i < 11; i++) {
+        CHECK(mf_css_sheet_get_var_color(sheet, tone_vars[i], &col));
+        CHECK(col.oklch.l < prev_l);
+        prev_l = col.oklch.l;
+    }
+
+    /* NaN/Inf resilience on OKLCH seed */
+    CHECK(mf_dom_apply_oklch_seed(dom, NAN, INFINITY, false, (MfStylePresetId)99));
+    CHECK(mf_css_sheet_get_var_color(sheet, "--mf-tone-500", &col));
+    CHECK(isfinite(col.srgb.r) && isfinite(col.srgb.g) && isfinite(col.srgb.b));
+
+    mf_dom_destroy(dom);
+}
+
+/* =========================================================================
+ * 11. Reactive Signal-to-DOM Bindings & VoiceOver Accessibility Sync
+ * ========================================================================= */
+static void test_signal_bindings_and_a11y_sync(void) {
+    MfDom *dom = mf_dom_create();
+    MfSignalStore store;
+    mf_signal_store_init(&store);
+
+    const char *html =
+        "<div id='root' style='display: grid; grid-template-columns: 1fr; gap: 8px; padding: 12px;'>\n"
+        "  <h2 id='title'>Mixer</h2>\n"
+        "  <p id='gain-lbl'>init</p>\n"
+        "  <badge id='step-lbl'>0</badge>\n"
+        "  <slider id='gain-sl' min='0' max='100' value='10' style='width: 240px;' />\n"
+        "  <switch id='mute-sw' />\n"
+        "  <input id='search' placeholder='Filter tracks' />\n"
+        "  <button id='go-btn' aria-label='Apply Mix'>Apply</button>\n"
+        "  <button id='hid-btn' style='display: none;'>Hidden</button>\n"
+        "  <mf-modal id='dlg'><p>Dialog Body</p></mf-modal>\n"
+        "</div>\n";
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    CHECK(root != MF_DOM_INVALID);
+
+    uint32_t gain_lbl = mf_dom_get_by_id(dom, "gain-lbl");
+    uint32_t step_lbl = mf_dom_get_by_id(dom, "step-lbl");
+    uint32_t gain_sl  = mf_dom_get_by_id(dom, "gain-sl");
+    uint32_t mute_sw  = mf_dom_get_by_id(dom, "mute-sw");
+    uint32_t search   = mf_dom_get_by_id(dom, "search");
+    uint32_t go_btn   = mf_dom_get_by_id(dom, "go-btn");
+    uint32_t hid_btn  = mf_dom_get_by_id(dom, "hid-btn");
+    uint32_t dlg      = mf_dom_get_by_id(dom, "dlg");
+
+    MfSignalId s_gain = mf_signal_create_f32(&store, 42.5f);
+    MfSignalId s_step = mf_signal_create_i64(&store, 7);
+    MfSignalId s_mute = mf_signal_create_bool(&store, true);
+
+    CHECK(mf_dom_bind_signal_text(dom, gain_lbl, &store, s_gain, "Gain: ", " dB"));
+    CHECK(mf_dom_bind_signal_text(dom, step_lbl, &store, s_step, "#", ""));
+    CHECK(mf_dom_bind_signal_value(dom, gain_sl, &store, s_gain));
+    CHECK(mf_dom_bind_signal_checked(dom, mute_sw, &store, s_mute));
+
+    /* First sync pushes initial signal values into all 4 bound nodes */
+    CHECK(mf_dom_sync_signals(dom) == 4);
+    size_t len = 0;
+    CHECK(strcmp(mf_dom_get_text(dom, gain_lbl, &len), "Gain: 42.5 dB") == 0);
+    CHECK(strcmp(mf_dom_get_text(dom, step_lbl, &len), "#7") == 0);
+    CHECK_NEAR(mf_dom_get_value_f32(dom, gain_sl), 42.5f, 1e-4f);
+    CHECK(mf_dom_is_checked(dom, mute_sw));
+
+    /* Second sync with NO mutations returns 0 and does not dirty DOM */
+    mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f);
+    CHECK(mf_dom_sync_signals(dom) == 0);
+    CHECK(!mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f));
+
+    /* Mutate f32 signal -> only gain_lbl and gain_sl update (count == 2) */
+    CHECK(mf_signal_set_f32(&store, s_gain, 100.0f));
+    CHECK(mf_dom_sync_signals(dom) == 2);
+    CHECK(strcmp(mf_dom_get_text(dom, gain_lbl, &len), "Gain: 100 dB") == 0);
+    CHECK_NEAR(mf_dom_get_value_f32(dom, gain_sl), 100.0f, 1e-4f);
+
+    /* Unbind gain_lbl -> further mutations only update gain_sl */
+    mf_dom_unbind_signals(dom, gain_lbl);
+    CHECK(mf_signal_set_f32(&store, s_gain, 55.25f));
+    CHECK(mf_dom_sync_signals(dom) == 1);
+    CHECK(strcmp(mf_dom_get_text(dom, gain_lbl, &len), "Gain: 100 dB") == 0);
+    CHECK_NEAR(mf_dom_get_value_f32(dom, gain_sl), 55.25f, 1e-4f);
+
+    /* VoiceOver A11y sync */
+    mf_dom_set_value_cstr(dom, search, "synth");
+    mf_dom_focus(dom, go_btn);
+    mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f);
+
+    MfA11yTree tree;
+    mf_a11y_init(&tree);
+    uint32_t synced = mf_dom_sync_a11y(dom, &tree);
+    CHECK(synced >= 8 && synced == tree.count);
+    CHECK(tree.focused_id == (uint64_t)go_btn + 1);
+
+    /* Hidden display:none button must NOT appear in a11y tree */
+    CHECK(mf_a11y_find_by_id(&tree, (uint64_t)hid_btn + 1) < 0);
+
+    /* Verify roles, boxes, labels, values, and states */
+    int idx_btn = mf_a11y_find_by_id(&tree, (uint64_t)go_btn + 1);
+    CHECK(idx_btn >= 0);
+    const MfA11yNode *n_btn = mf_a11y_get_node(&tree, idx_btn);
+    CHECK(n_btn->role == MF_A11Y_BUTTON && n_btn->focusable && !n_btn->disabled);
+    CHECK(strcmp(n_btn->label, "Apply Mix") == 0);
+    MfRect btn_box = mf_dom_get_layout(dom, go_btn).border_box;
+    CHECK_NEAR(n_btn->x, btn_box.x, 1e-3f);
+    CHECK_NEAR(n_btn->w, btn_box.w, 1e-3f);
+
+    int idx_sl = mf_a11y_find_by_id(&tree, (uint64_t)gain_sl + 1);
+    CHECK(idx_sl >= 0);
+    const MfA11yNode *n_sl = mf_a11y_get_node(&tree, idx_sl);
+    CHECK(n_sl->role == MF_A11Y_SLIDER && n_sl->focusable);
+    CHECK_NEAR(n_sl->numeric_value, 55.25f, 1e-3f);
+    CHECK_NEAR(n_sl->max_value, 100.0f, 1e-3f);
+    CHECK(strcmp(n_sl->value_text, "55.25") == 0);
+
+    int idx_sw = mf_a11y_find_by_id(&tree, (uint64_t)mute_sw + 1);
+    CHECK(idx_sw >= 0);
+    const MfA11yNode *n_sw = mf_a11y_get_node(&tree, idx_sw);
+    CHECK(n_sw->role == MF_A11Y_TOGGLE && n_sw->checked);
+    CHECK(strcmp(n_sw->value_text, "on") == 0);
+
+    int idx_inp = mf_a11y_find_by_id(&tree, (uint64_t)search + 1);
+    CHECK(idx_inp >= 0);
+    const MfA11yNode *n_inp = mf_a11y_get_node(&tree, idx_inp);
+    CHECK(n_inp->role == MF_A11Y_TEXT_FIELD);
+    CHECK(strcmp(n_inp->label, "Filter tracks") == 0);
+    CHECK(strcmp(n_inp->value_text, "synth") == 0);
+
+    int idx_dlg = mf_a11y_find_by_id(&tree, (uint64_t)dlg + 1);
+    CHECK(idx_dlg >= 0);
+    CHECK(mf_a11y_get_node(&tree, idx_dlg)->role == MF_A11Y_DIALOG);
+
+    /* NULL guards */
+    CHECK(mf_dom_sync_a11y(NULL, &tree) == 0);
+    CHECK(mf_dom_sync_a11y(dom, NULL) == 0);
+
+    mf_dom_destroy(dom);
+
+    MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
+    CHECK(ms.live_objects == 0 && ms.current_bytes == 0);
+}
+
 int main(void) {
     printf("[test_dom] Running Zero-GC HTML/CSS DOM, Auto-Wrapping & W3C Event Runtime suite...\n");
     test_css_parser();
@@ -563,6 +1151,12 @@ int main(void) {
     test_events_and_controls();
     test_benchmark_and_leaks();
     test_memory_and_dom_regressions();
+    test_native_mf_tags_and_budget();
+    test_node_attachments();
+    test_layout_builders();
+    test_animations_springs_keyframes();
+    test_vars_themes_and_oklch_seed();
+    test_signal_bindings_and_a11y_sync();
     printf("[test_dom] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -5,11 +5,19 @@ const grid = @import("css_grid.zig");
 const anim = @import("css_anim.zig");
 const parser = @import("css_parser.zig");
 const utf8 = @import("utf8.zig");
+const style_mod = @import("style.zig");
+const oklch_mod = @import("oklch.zig");
+const reactive = @import("reactive.zig");
+const a11y = @import("a11y.zig");
 
 const c_alloc = std.heap.c_allocator;
 
 pub const DOM_INVALID: u32 = 0xFFFFFFFF;
 pub const MAX_DOM_NODES: usize = 512;
+pub const MAX_NODE_ATTACHMENTS: usize = 32;
+pub const MAX_SIGNAL_BINDINGS: usize = 64;
+const BIND_PREFIX_CAP: usize = 24;
+const BIND_SUFFIX_CAP: usize = 16;
 const NO_NODE: u16 = 0xFFFF;
 const NO_POOL: u16 = 0xFFFF;
 const MAX_CLASSES_PER_NODE: usize = 8;
@@ -101,6 +109,25 @@ pub const DomTag = enum(u32) {
 
     img = 41,
     canvas = 42,
+
+    mf_svg = 43,
+    mf_canvas = 44,
+    mf_chart = 45,
+    mf_spectrum = 46,
+    mf_oscilloscope = 47,
+    mf_node_graph = 48,
+    mf_code_editor = 49,
+    mf_color_wheel = 50,
+    mf_xpbd = 51,
+    mf_particles = 52,
+    mf_split_pane = 53,
+    mf_virtual_list = 54,
+    mf_perf_hud = 55,
+    mf_safety_badge = 56,
+    mf_modal = 57,
+    mf_drawer = 58,
+    mf_toast = 59,
+    mf_palette = 60,
 };
 
 pub const EventKind = enum(u32) {
@@ -141,6 +168,35 @@ comptime {
 pub const DomEventFn = ?*const fn (?*Dom, ?*DomEvent, ?*anyopaque) callconv(.c) void;
 pub const DomImageResolverFn = ?*const fn ([*]const u8, usize, *f32, *f32, ?*anyopaque) callconv(.c) u32;
 pub const DomMeasureHookFn = ?*const fn (*grid.CssTree, u32, u32, ?*anyopaque) callconv(.c) void;
+pub const DomNodeDataDtorFn = ?*const fn (?*anyopaque) callconv(.c) void;
+
+const NodeAttachment = struct {
+    ptr: ?*anyopaque = null,
+    dtor: DomNodeDataDtorFn = null,
+    kind: u32 = 0,
+    node_id: u16 = NO_NODE,
+    used: bool = false,
+};
+
+const SignalBindMode = enum(u8) {
+    none = 0,
+    text = 1,
+    value_f32 = 2,
+    checked = 3,
+};
+
+const SignalBinding = struct {
+    store: ?*const reactive.SignalStore = null,
+    last_version: u64 = 0,
+    signal_id: reactive.SignalId = reactive.SignalId.INVALID,
+    node_id: u16 = NO_NODE,
+    mode: u8 = 0,
+    has_synced: bool = false,
+    prefix_len: u8 = 0,
+    suffix_len: u8 = 0,
+    prefix: [BIND_PREFIX_CAP]u8 = @splat(0),
+    suffix: [BIND_SUFFIX_CAP]u8 = @splat(0),
+};
 
 const InlineStyleSlot = struct {
     style: T.CssStyle = T.styleDefault(),
@@ -248,6 +304,10 @@ pub const Dom = struct {
     areas: [MAX_AREAS_PER_DOM]DomGridAreaRec = @splat(.{}),
     area_count: u32 = 0,
 
+    // Zero-bloat native tool attachment registry (32 slots) & reactive signal bindings (64 slots)
+    attachments: [MAX_NODE_ATTACHMENTS]NodeAttachment = @splat(.{}),
+    signal_bindings: [MAX_SIGNAL_BINDINGS]SignalBinding = @splat(.{}),
+
     css_to_dom: [T.MAX_NODES]u16 = @splat(NO_NODE),
 
     sheet: T.CssStyleSheet = undefined,
@@ -282,6 +342,8 @@ pub const Dom = struct {
         self.id_overflow = @splat(null);
         self.ph_overflow = @splat(null);
         self.attr_overflow = @splat(null);
+        self.attachments = @splat(.{});
+        self.signal_bindings = @splat(.{});
         self.animator = null;
         self.img_resolver = null;
         self.img_resolver_ctx = null;
@@ -293,6 +355,7 @@ pub const Dom = struct {
     }
 
     pub fn deinit(self: *Dom) void {
+        self.freeAllAttachments();
         if (self.animator) |an| {
             c_alloc.destroy(an);
             self.animator = null;
@@ -356,6 +419,7 @@ pub const Dom = struct {
             }
         }
         for (0..MAX_EVENTS_TOTAL) |i| self.listeners[i] = .{};
+        self.signal_bindings = @splat(.{});
         for (0..T.MAX_NODES) |i| self.css_to_dom[i] = NO_NODE;
 
         anim.sheetInit(&self.sheet);
@@ -365,6 +429,7 @@ pub const Dom = struct {
     }
 
     pub fn clear(self: *Dom) void {
+        self.freeAllAttachments();
         self.resetStateKeepSlabs();
     }
 
@@ -798,7 +863,9 @@ pub const Dom = struct {
         if (self.dragging_slider_id == node_id) self.dragging_slider_id = DOM_INVALID;
         if (self.root_id == node_id) self.root_id = DOM_INVALID;
 
-        // Release all pooled resources belonging to this node
+        // Release all pooled resources, attachments & signal bindings belonging to this node
+        self.freeNodeAttachment(node_id);
+        self.unbindSignals(node_id);
         self.freeInlineStyleSlot(self.nodes[node_id].inline_style_idx);
         self.freeTextSlot(self.nodes[node_id].text_slot);
         if (self.nodes[node_id].id_slot != NO_POOL and self.nodes[node_id].id_slot < MAX_DOM_NODES) {
@@ -860,6 +927,24 @@ pub const Dom = struct {
             .td => "td",
             .img => "img",
             .canvas => "canvas",
+            .mf_svg => "mf-svg",
+            .mf_canvas => "mf-canvas",
+            .mf_chart => "mf-chart",
+            .mf_spectrum => "mf-spectrum",
+            .mf_oscilloscope => "mf-oscilloscope",
+            .mf_node_graph => "mf-node-graph",
+            .mf_code_editor => "mf-code-editor",
+            .mf_color_wheel => "mf-color-wheel",
+            .mf_xpbd => "mf-xpbd",
+            .mf_particles => "mf-particles",
+            .mf_split_pane => "mf-split-pane",
+            .mf_virtual_list => "mf-virtual-list",
+            .mf_perf_hud => "mf-perf-hud",
+            .mf_safety_badge => "mf-safety-badge",
+            .mf_modal => "mf-modal",
+            .mf_drawer => "mf-drawer",
+            .mf_toast => "mf-toast",
+            .mf_palette => "mf-palette",
         };
     }
 
@@ -911,6 +996,24 @@ pub const Dom = struct {
             .{ .s = "td", .t = .td },
             .{ .s = "img", .t = .img },
             .{ .s = "canvas", .t = .canvas },
+            .{ .s = "mf-svg", .t = .mf_svg },
+            .{ .s = "mf-canvas", .t = .mf_canvas },
+            .{ .s = "mf-chart", .t = .mf_chart },
+            .{ .s = "mf-spectrum", .t = .mf_spectrum },
+            .{ .s = "mf-oscilloscope", .t = .mf_oscilloscope },
+            .{ .s = "mf-node-graph", .t = .mf_node_graph },
+            .{ .s = "mf-code-editor", .t = .mf_code_editor },
+            .{ .s = "mf-color-wheel", .t = .mf_color_wheel },
+            .{ .s = "mf-xpbd", .t = .mf_xpbd },
+            .{ .s = "mf-particles", .t = .mf_particles },
+            .{ .s = "mf-split-pane", .t = .mf_split_pane },
+            .{ .s = "mf-virtual-list", .t = .mf_virtual_list },
+            .{ .s = "mf-perf-hud", .t = .mf_perf_hud },
+            .{ .s = "mf-safety-badge", .t = .mf_safety_badge },
+            .{ .s = "mf-modal", .t = .mf_modal },
+            .{ .s = "mf-drawer", .t = .mf_drawer },
+            .{ .s = "mf-toast", .t = .mf_toast },
+            .{ .s = "mf-palette", .t = .mf_palette },
         };
         for (tbl) |m| {
             if (eqIgnoreCase(name, m.s)) return m.t;
@@ -921,7 +1024,20 @@ pub const Dom = struct {
     fn isFocusable(self: *const Dom, id: u32) bool {
         if (id >= MAX_DOM_NODES or !self.nodes[id].used or self.nodes[id].disabled) return false;
         return switch (self.nodes[id].tagEnum()) {
-            .button, .a, .input, .textarea, .checkbox, .switch_el, .slider => true,
+            .button,
+            .a,
+            .input,
+            .textarea,
+            .checkbox,
+            .switch_el,
+            .slider,
+            .mf_canvas,
+            .mf_node_graph,
+            .mf_code_editor,
+            .mf_color_wheel,
+            .mf_virtual_list,
+            .mf_palette,
+            => true,
             else => false,
         };
     }
@@ -1157,6 +1273,267 @@ pub const Dom = struct {
             },
             .img => {
                 s.object_fit = @intFromEnum(T.ObjectFit.cover);
+            },
+            .mf_svg => {
+                s.display = @intFromEnum(T.Display.inline_block);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 24.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 24.0 };
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+            },
+            .mf_canvas => {
+                s.display = @intFromEnum(T.Display.block);
+                s.cursor = @intFromEnum(T.Cursor.crosshair);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.bg_color = surface;
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_chart => {
+                s.display = @intFromEnum(T.Display.block);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.bg_color = surface;
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                for (0..4) |i| {
+                    s.padding[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 8.0 };
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_spectrum, .mf_oscilloscope => {
+                s.display = @intFromEnum(T.Display.block);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 80.0 };
+                s.bg_color = if (dark) T.colorOklch(0.16, 0.015, 255.0, 1.0) else T.colorHex(0x0F172A, 0.94);
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 8.0 };
+                }
+            },
+            .mf_node_graph => {
+                s.display = @intFromEnum(T.Display.block);
+                s.cursor = @intFromEnum(T.Cursor.grab);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 200.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.bg_color = if (dark) T.colorOklch(0.17, 0.015, 255.0, 1.0) else T.colorHex(0xF8FAFC, 1.0);
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_code_editor => {
+                s.display = @intFromEnum(T.Display.block);
+                s.cursor = @intFromEnum(T.Cursor.text);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 200.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 140.0 };
+                s.bg_color = if (dark) T.colorOklch(0.17, 0.015, 255.0, 1.0) else T.colorHex(0xF8FAFC, 1.0);
+                s.typo.color = fg;
+                s.typo.font_generic = 1; // mono
+                s.typo.font_size = .{ .unit = @intFromEnum(T.Unit.px), .value = 13.0 };
+                s.typo.white_space = 3; // pre-wrap
+                s.overflow_x = @intFromEnum(T.Overflow.auto);
+                s.overflow_y = @intFromEnum(T.Overflow.auto);
+                for (0..4) |i| {
+                    s.padding[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_color_wheel => {
+                s.display = @intFromEnum(T.Display.inline_block);
+                s.cursor = @intFromEnum(T.Cursor.crosshair);
+                s.width = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.height = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 96.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 96.0 };
+                for (0..4) |i| s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 999.0 };
+            },
+            .mf_xpbd => {
+                s.display = @intFromEnum(T.Display.block);
+                s.position = @intFromEnum(T.Position.relative);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 160.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.bg_color = surface;
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_particles => {
+                s.display = @intFromEnum(T.Display.block);
+                s.position = @intFromEnum(T.Position.relative);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 80.0 };
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+                s.pointer_events = @intFromEnum(T.PointerEvents.none);
+            },
+            .mf_split_pane => {
+                s.display = @intFromEnum(T.Display.grid);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 80.0 };
+                s.grid_cols.count = 2;
+                s.grid_cols.tracks[0] = .{
+                    .kind = @intFromEnum(T.TrackKind.fr),
+                    .min_len = .{ .unit = @intFromEnum(T.Unit.auto) },
+                    .max_len = .{ .unit = @intFromEnum(T.Unit.fr), .value = 1.0 },
+                };
+                s.grid_cols.tracks[1] = s.grid_cols.tracks[0];
+                s.col_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = 6.0 };
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.hidden);
+            },
+            .mf_virtual_list => {
+                s.display = @intFromEnum(T.Display.block);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.bg_color = surface;
+                s.overflow_x = @intFromEnum(T.Overflow.hidden);
+                s.overflow_y = @intFromEnum(T.Overflow.auto);
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_perf_hud => {
+                s.display = @intFromEnum(T.Display.inline_block);
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 140.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 40.0 };
+                s.bg_color = if (dark) T.colorRgba(0.05, 0.08, 0.14, 0.86) else T.colorRgba(0.08, 0.11, 0.18, 0.90);
+                s.typo.color = T.colorHex(0xF1F5F9, 1.0);
+                s.typo.font_generic = 1; // mono
+                s.typo.font_size = .{ .unit = @intFromEnum(T.Unit.px), .value = 11.5 };
+                s.typo.tabular_nums = true;
+                s.padding = .{
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 6.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 6.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                };
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 8.0 };
+                }
+            },
+            .mf_safety_badge => {
+                s.display = @intFromEnum(T.Display.inline_block);
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 24.0 };
+                s.bg_color = T.colorOklch(0.62, 0.16, 150.0, 0.22);
+                s.typo.color = if (dark) T.colorOklch(0.82, 0.14, 150.0, 1.0) else T.colorOklch(0.42, 0.15, 150.0, 1.0);
+                s.typo.font_size = .{ .unit = @intFromEnum(T.Unit.px), .value = 11.5 };
+                s.typo.font_weight = 600.0;
+                s.padding = .{
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 3.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 3.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                };
+                for (0..4) |i| s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 999.0 };
+            },
+            .mf_modal => {
+                s.display = @intFromEnum(T.Display.grid);
+                s.position = @intFromEnum(T.Position.fixed);
+                s.z_index = 1000;
+                s.has_z_index = true;
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 280.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 140.0 };
+                s.bg_color = surface;
+                s.corner_squircle = 4.0;
+                s.row_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = 12.0 };
+                for (0..4) |i| {
+                    s.padding[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 20.0 };
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 16.0 };
+                }
+            },
+            .mf_drawer => {
+                s.display = @intFromEnum(T.Display.grid);
+                s.position = @intFromEnum(T.Position.fixed);
+                s.z_index = 900;
+                s.has_z_index = true;
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 260.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 120.0 };
+                s.bg_color = surface;
+                s.row_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                for (0..4) |i| {
+                    s.padding[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 16.0 };
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 12.0 };
+                }
+            },
+            .mf_toast => {
+                s.display = @intFromEnum(T.Display.inline_block);
+                s.position = @intFromEnum(T.Position.fixed);
+                s.z_index = 1100;
+                s.has_z_index = true;
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 180.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 36.0 };
+                s.bg_color = if (dark) T.colorOklch(0.26, 0.02, 255.0, 0.96) else T.colorHex(0x0F172A, 0.94);
+                s.typo.color = T.colorHex(0xF8FAFC, 1.0);
+                s.typo.font_size = .{ .unit = @intFromEnum(T.Unit.px), .value = 13.0 };
+                s.padding = .{
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 16.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 },
+                    .{ .unit = @intFromEnum(T.Unit.px), .value = 16.0 },
+                };
+                for (0..4) |i| {
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 10.0 };
+                }
+            },
+            .mf_palette => {
+                s.display = @intFromEnum(T.Display.grid);
+                s.position = @intFromEnum(T.Position.fixed);
+                s.z_index = 1200;
+                s.has_z_index = true;
+                s.min_width = .{ .unit = @intFromEnum(T.Unit.px), .value = 360.0 };
+                s.min_height = .{ .unit = @intFromEnum(T.Unit.px), .value = 180.0 };
+                s.bg_color = surface;
+                s.corner_squircle = 4.0;
+                s.row_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = 8.0 };
+                for (0..4) |i| {
+                    s.padding[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 12.0 };
+                    s.border_width[i] = 1.0;
+                    s.border_style[i] = @intFromEnum(T.BorderStyle.solid);
+                    s.border_color[i] = border;
+                    s.border_radius[i] = .{ .unit = @intFromEnum(T.Unit.px), .value = 14.0 };
+                }
             },
             else => {},
         }
@@ -2391,7 +2768,9 @@ pub const Dom = struct {
                     eqIgnoreCase(tname, "hr") or eqIgnoreCase(tname, "img") or
                     eqIgnoreCase(tname, "input") or eqIgnoreCase(tname, "checkbox") or
                     eqIgnoreCase(tname, "switch") or eqIgnoreCase(tname, "slider") or
-                    eqIgnoreCase(tname, "br");
+                    eqIgnoreCase(tname, "br") or eqIgnoreCase(tname, "mf-svg") or
+                    eqIgnoreCase(tname, "mf-chart") or eqIgnoreCase(tname, "mf-spectrum") or
+                    eqIgnoreCase(tname, "mf-oscilloscope") or eqIgnoreCase(tname, "mf-color-wheel");
                 const attr_slice = if (gt > i and html[gt - 1] == '/') html[i .. gt - 1] else html[i..gt];
                 p = @min(html.len, gt + 1);
 
@@ -2533,7 +2912,1011 @@ pub const Dom = struct {
         self.dirty = true;
         return first_root;
     }
+
+    // =====================================================================
+    // 5. Zero-Bloat Node Attachment Registry (32-Slot Table on Dom)
+    // =====================================================================
+    fn freeNodeAttachment(self: *Dom, node_id: u32) void {
+        if (node_id >= MAX_DOM_NODES) return;
+        const n16: u16 = @intCast(node_id);
+        for (&self.attachments) |*a| {
+            if (a.used and a.node_id == n16) {
+                const old_ptr = a.ptr;
+                const old_dtor = a.dtor;
+                a.* = .{};
+                if (old_dtor) |d| {
+                    if (old_ptr != null) d(old_ptr);
+                }
+                return;
+            }
+        }
+    }
+
+    fn freeAllAttachments(self: *Dom) void {
+        for (&self.attachments) |*a| {
+            if (a.used) {
+                const old_ptr = a.ptr;
+                const old_dtor = a.dtor;
+                a.* = .{};
+                if (old_dtor) |d| {
+                    if (old_ptr != null) d(old_ptr);
+                }
+            }
+        }
+    }
+
+    pub fn setNodeData(self: *Dom, node_id: u32, kind: u32, ptr: ?*anyopaque, dtor: DomNodeDataDtorFn) bool {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return false;
+        const n16: u16 = @intCast(node_id);
+        var free_idx: ?usize = null;
+        for (0..MAX_NODE_ATTACHMENTS) |i| {
+            const a = &self.attachments[i];
+            if (a.used and a.node_id == n16) {
+                const old_ptr = a.ptr;
+                const old_dtor = a.dtor;
+                if (ptr == null) {
+                    a.* = .{};
+                    self.dirty = true;
+                    if (old_dtor) |d| {
+                        if (old_ptr != null) d(old_ptr);
+                    }
+                    return true;
+                }
+                a.kind = kind;
+                a.ptr = ptr;
+                a.dtor = dtor;
+                self.dirty = true;
+                if (old_dtor) |d| {
+                    if (old_ptr != null and old_ptr != ptr) d(old_ptr);
+                }
+                return true;
+            }
+            if (!a.used and free_idx == null) free_idx = i;
+        }
+        if (ptr == null) return true;
+        const idx = free_idx orelse return false;
+        self.attachments[idx] = .{
+            .ptr = ptr,
+            .dtor = dtor,
+            .kind = kind,
+            .node_id = n16,
+            .used = true,
+        };
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn getNodeData(self: *const Dom, node_id: u32, kind: u32) ?*anyopaque {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return null;
+        const n16: u16 = @intCast(node_id);
+        for (&self.attachments) |*a| {
+            if (a.used and a.node_id == n16) {
+                if (kind == 0 or a.kind == kind) return a.ptr;
+                return null;
+            }
+        }
+        return null;
+    }
+
+    pub fn getNodeDataKind(self: *const Dom, node_id: u32) u32 {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return 0;
+        const n16: u16 = @intCast(node_id);
+        for (&self.attachments) |*a| {
+            if (a.used and a.node_id == n16) return a.kind;
+        }
+        return 0;
+    }
+
+    // =====================================================================
+    // 6. Unified Declarative & Programmatic Layout Builder DOM APIs
+    // =====================================================================
+    fn ensureInlineStyleSlot(self: *Dom, id: u32) ?*InlineStyleSlot {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return null;
+        var slot_idx = self.nodes[id].inline_style_idx;
+        if (slot_idx == NO_POOL) {
+            slot_idx = self.allocInlineStyleSlot();
+            if (slot_idx == NO_POOL) return null;
+            self.nodes[id].inline_style_idx = slot_idx;
+        }
+        return self.inlineStyleSlotMut(slot_idx);
+    }
+
+    fn applyInlinePropDecl(self: *Dom, slot: *InlineStyleSlot, prop_prefix: []const u8, val_in: []const u8) void {
+        const semi = std.mem.indexOfScalar(u8, val_in, ';') orelse val_in.len;
+        const val = trimWs(val_in[0..semi]);
+        if (val.len == 0) return;
+        const total = prop_prefix.len + val.len;
+        var stack_buf: [512]u8 = undefined;
+        if (total <= stack_buf.len) {
+            @memcpy(stack_buf[0..prop_prefix.len], prop_prefix);
+            @memcpy(stack_buf[prop_prefix.len..total], val);
+            parser.parseDeclarationsWithSubMask(stack_buf[0..total], &slot.style, &self.sheet, &self.kf_map, &slot.sub_mask);
+        } else {
+            const heap_buf = c_alloc.alloc(u8, total) catch return;
+            defer c_alloc.free(heap_buf);
+            @memcpy(heap_buf[0..prop_prefix.len], prop_prefix);
+            @memcpy(heap_buf[prop_prefix.len..total], val);
+            parser.parseDeclarationsWithSubMask(heap_buf, &slot.style, &self.sheet, &self.kf_map, &slot.sub_mask);
+        }
+    }
+
+    pub fn setGridLayout(self: *Dom, id: u32, cols_css: []const u8, rows_css: []const u8, gap_px: f32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        slot.style.display = @intFromEnum(T.Display.grid);
+        slot.style.explicit_mask |= T.propBit(.display);
+        slot.sub_mask |= T.subBit(.display);
+
+        if (cols_css.len > 0) self.applyInlinePropDecl(slot, "grid-template-columns: ", cols_css);
+        if (rows_css.len > 0) self.applyInlinePropDecl(slot, "grid-template-rows: ", rows_css);
+
+        const g = @max(0.0, T.finiteOr(gap_px, 0.0));
+        slot.style.row_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = g };
+        slot.style.col_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = g };
+        slot.style.explicit_mask |= T.propBit(.gap);
+        slot.sub_mask |= T.subBit(.row_gap) | T.subBit(.col_gap);
+
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setStackLayout(self: *Dom, id: u32, vertical: bool, gap_px: f32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        const fr1 = T.CssTrackSize{
+            .kind = @intFromEnum(T.TrackKind.fr),
+            .min_len = .{ .unit = @intFromEnum(T.Unit.auto) },
+            .max_len = .{ .unit = @intFromEnum(T.Unit.fr), .value = 1.0 },
+        };
+        const auto_tr = T.CssTrackSize{ .kind = @intFromEnum(T.TrackKind.auto) };
+
+        slot.style.display = @intFromEnum(T.Display.grid);
+        if (vertical) {
+            slot.style.grid_cols = .{};
+            slot.style.grid_cols.count = 1;
+            slot.style.grid_cols.tracks[0] = fr1;
+            slot.style.grid_rows = .{};
+            slot.style.grid_auto_flow = @intFromEnum(T.AutoFlow.row);
+            slot.style.grid_auto_rows = auto_tr;
+            slot.style.grid_auto_cols = auto_tr;
+        } else {
+            slot.style.grid_cols = .{};
+            slot.style.grid_rows = .{};
+            slot.style.grid_rows.count = 1;
+            slot.style.grid_rows.tracks[0] = auto_tr;
+            slot.style.grid_auto_flow = @intFromEnum(T.AutoFlow.column);
+            slot.style.grid_auto_cols = fr1;
+            slot.style.grid_auto_rows = auto_tr;
+        }
+        const g = @max(0.0, T.finiteOr(gap_px, 0.0));
+        slot.style.row_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = g };
+        slot.style.col_gap = .{ .unit = @intFromEnum(T.Unit.px), .value = g };
+
+        slot.style.explicit_mask |= T.propBit(.display) | T.propBit(.grid_template_cols) |
+            T.propBit(.grid_template_rows) | T.propBit(.grid_auto_flow) |
+            T.propBit(.grid_auto_tracks) | T.propBit(.gap);
+        slot.sub_mask |= T.subBit(.display) | T.subBit(.grid_template_cols) |
+            T.subBit(.grid_template_rows) | T.subBit(.grid_auto_flow) |
+            T.subBit(.grid_auto_cols) | T.subBit(.grid_auto_rows) |
+            T.subBit(.row_gap) | T.subBit(.col_gap);
+
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setGridItem(self: *Dom, id: u32, col_start: i16, col_end: i16, row_start: i16, row_end: i16) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        slot.style.grid_place.col_start = @max(@as(i16, -1024), @min(@as(i16, 1024), col_start));
+        slot.style.grid_place.col_end = @max(@as(i16, -1024), @min(@as(i16, 1024), col_end));
+        slot.style.grid_place.col_span = 0;
+        slot.style.grid_place.row_start = @max(@as(i16, -1024), @min(@as(i16, 1024), row_start));
+        slot.style.grid_place.row_end = @max(@as(i16, -1024), @min(@as(i16, 1024), row_end));
+        slot.style.grid_place.row_span = 0;
+        slot.style.explicit_mask |= T.propBit(.grid_placement);
+        slot.sub_mask |= T.subBit(.grid_col_place) | T.subBit(.grid_row_place);
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setPosition(self: *Dom, id: u32, pos: T.Position, top: f32, right: f32, bottom: f32, left: f32, z_index: i32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        slot.style.position = @intFromEnum(pos);
+        const sides = [4]f32{ top, right, bottom, left };
+        for (0..4) |i| {
+            slot.style.inset[i] = if (math.isFinite(sides[i]))
+                .{ .unit = @intFromEnum(T.Unit.px), .value = sides[i] }
+            else
+                .{ .unit = @intFromEnum(T.Unit.auto), .value = 0.0 };
+        }
+        slot.style.z_index = @max(@as(i32, -10_000_000), @min(@as(i32, 10_000_000), z_index));
+        slot.style.has_z_index = (z_index != 0);
+        slot.style.explicit_mask |= T.propBit(.position) | T.propBit(.inset) | T.propBit(.z_index);
+        slot.sub_mask |= T.subBit(.position) | T.subBit(.inset_top) | T.subBit(.inset_right) |
+            T.subBit(.inset_bottom) | T.subBit(.inset_left) | T.subBit(.z_index);
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setSize(self: *Dom, id: u32, w_css: ?[]const u8, h_css: ?[]const u8) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        if (w_css) |ws| {
+            if (parser.parseLength(ws, &self.sheet)) |lw| {
+                slot.style.width = lw;
+                slot.style.explicit_mask |= T.propBit(.width);
+                slot.sub_mask |= T.subBit(.width);
+            }
+        }
+        if (h_css) |hs| {
+            if (parser.parseLength(hs, &self.sheet)) |lh| {
+                slot.style.height = lh;
+                slot.style.explicit_mask |= T.propBit(.height);
+                slot.sub_mask |= T.subBit(.height);
+            }
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setSpacing(self: *Dom, id: u32, pad_v: f32, pad_h: f32, mar_v: f32, mar_h: f32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        if (math.isFinite(pad_v)) {
+            const pv = T.CssLength{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, pad_v) };
+            slot.style.padding[0] = pv;
+            slot.style.padding[2] = pv;
+            slot.style.explicit_mask |= T.propBit(.padding);
+            slot.sub_mask |= T.subBit(.padding_top) | T.subBit(.padding_bottom);
+        }
+        if (math.isFinite(pad_h)) {
+            const ph = T.CssLength{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, pad_h) };
+            slot.style.padding[1] = ph;
+            slot.style.padding[3] = ph;
+            slot.style.explicit_mask |= T.propBit(.padding);
+            slot.sub_mask |= T.subBit(.padding_right) | T.subBit(.padding_left);
+        }
+        if (math.isFinite(mar_v)) {
+            const mv = T.CssLength{ .unit = @intFromEnum(T.Unit.px), .value = mar_v };
+            slot.style.margin[0] = mv;
+            slot.style.margin[2] = mv;
+            slot.style.explicit_mask |= T.propBit(.margin);
+            slot.sub_mask |= T.subBit(.margin_top) | T.subBit(.margin_bottom);
+        }
+        if (math.isFinite(mar_h)) {
+            const mh = T.CssLength{ .unit = @intFromEnum(T.Unit.px), .value = mar_h };
+            slot.style.margin[1] = mh;
+            slot.style.margin[3] = mh;
+            slot.style.explicit_mask |= T.propBit(.margin);
+            slot.sub_mask |= T.subBit(.margin_right) | T.subBit(.margin_left);
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setVisibility(self: *Dom, id: u32, visible: bool, opacity: f32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        slot.style.visibility = if (visible) @intFromEnum(T.Visibility.visible) else @intFromEnum(T.Visibility.hidden);
+        slot.style.explicit_mask |= T.propBit(.visibility);
+        slot.sub_mask |= T.subBit(.visibility);
+        if (math.isFinite(opacity)) {
+            slot.style.opacity = T.clamp01(opacity);
+            slot.style.explicit_mask |= T.propBit(.opacity);
+            slot.sub_mask |= T.subBit(.opacity);
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    // =====================================================================
+    // 7. Unified Animation, Spring & Keyframe DOM APIs
+    // =====================================================================
+    fn parseTransitionPropStr(tok_in: []const u8) u32 {
+        const tok = trimWs(tok_in);
+        if (tok.len == 0 or eqIgnoreCase(tok, "all")) return 0;
+        if (eqIgnoreCase(tok, "opacity")) return 1;
+        if (eqIgnoreCase(tok, "background") or eqIgnoreCase(tok, "background-color")) return 2;
+        if (eqIgnoreCase(tok, "color")) return 3;
+        if (eqIgnoreCase(tok, "border") or eqIgnoreCase(tok, "border-color") or eqIgnoreCase(tok, "border-width")) return 4;
+        if (eqIgnoreCase(tok, "border-radius")) return 5;
+        if (eqIgnoreCase(tok, "transform")) return 6;
+        if (eqIgnoreCase(tok, "box-shadow")) return 7;
+        if (eqIgnoreCase(tok, "filter") or eqIgnoreCase(tok, "backdrop-filter")) return 8;
+        if (eqIgnoreCase(tok, "width") or eqIgnoreCase(tok, "height") or eqIgnoreCase(tok, "padding") or
+            eqIgnoreCase(tok, "margin") or eqIgnoreCase(tok, "gap") or eqIgnoreCase(tok, "font-size")) return 9;
+        return 0;
+    }
+
+    fn parseTimingStr(tok_in: []const u8) T.CssTimingFn {
+        const tok = trimWs(tok_in);
+        const def = T.CssTimingFn{ .kind = @intFromEnum(T.TimingKind.ease_default), .p0 = 0.25, .p1 = 0.1, .p2 = 0.25, .p3 = 1.0 };
+        if (tok.len == 0 or eqIgnoreCase(tok, "ease")) return def;
+        if (eqIgnoreCase(tok, "linear")) return .{ .kind = @intFromEnum(T.TimingKind.linear), .p0 = 0, .p1 = 0, .p2 = 1, .p3 = 1 };
+        if (eqIgnoreCase(tok, "ease-in")) return .{ .kind = @intFromEnum(T.TimingKind.ease_in), .p0 = 0.42, .p1 = 0.0, .p2 = 1.0, .p3 = 1.0 };
+        if (eqIgnoreCase(tok, "ease-out")) return .{ .kind = @intFromEnum(T.TimingKind.ease_out), .p0 = 0.0, .p1 = 0.0, .p2 = 0.58, .p3 = 1.0 };
+        if (eqIgnoreCase(tok, "ease-in-out")) return .{ .kind = @intFromEnum(T.TimingKind.ease_in_out), .p0 = 0.42, .p1 = 0.0, .p2 = 0.58, .p3 = 1.0 };
+        if (tok.len > 8 and tok[tok.len - 1] == ')' and eqIgnoreCase(tok[0..7], "spring(")) {
+            const inner = tok[7 .. tok.len - 1];
+            const c = std.mem.indexOfScalar(u8, inner, ',') orelse inner.len;
+            const omega = parseFiniteF32(inner[0..c]) orelse 26.0;
+            const zeta = if (c < inner.len) (parseFiniteF32(inner[c + 1 ..]) orelse 0.9) else 0.9;
+            return .{ .kind = @intFromEnum(T.TimingKind.spring), .p0 = @max(1.0, omega), .p1 = @max(0.1, zeta), .p2 = 0, .p3 = 0 };
+        }
+        if (tok.len > 14 and tok[tok.len - 1] == ')' and eqIgnoreCase(tok[0..13], "cubic-bezier(")) {
+            const inner = tok[13 .. tok.len - 1];
+            var vals = [4]f32{ 0.25, 0.1, 0.25, 1.0 };
+            var p: usize = 0;
+            for (0..4) |k| {
+                const end = std.mem.indexOfScalarPos(u8, inner, p, ',') orelse inner.len;
+                vals[k] = parseFiniteF32(inner[p..end]) orelse vals[k];
+                p = if (end < inner.len) end + 1 else inner.len;
+            }
+            return .{ .kind = @intFromEnum(T.TimingKind.cubic_bezier), .p0 = vals[0], .p1 = vals[1], .p2 = vals[2], .p3 = vals[3] };
+        }
+        if (tok.len > 7 and tok[tok.len - 1] == ')' and eqIgnoreCase(tok[0..6], "steps(")) {
+            const inner = tok[6 .. tok.len - 1];
+            const c = std.mem.indexOfScalar(u8, inner, ',') orelse inner.len;
+            const n = @max(1.0, parseFiniteF32(inner[0..c]) orelse 4.0);
+            const start_f: f32 = if (c < inner.len and indexOfIgnoreCasePos(inner, c + 1, "start") != null) 1.0 else 0.0;
+            return .{ .kind = @intFromEnum(T.TimingKind.steps), .p0 = n, .p1 = start_f, .p2 = 0, .p3 = 0 };
+        }
+        return def;
+    }
+
+    fn upsertTransition(slot: *InlineStyleSlot, tr: T.CssTransition) void {
+        if (tr.property == 0) {
+            slot.style.transitions[0] = tr;
+            slot.style.transition_count = 1;
+        } else {
+            const tc: usize = @min(slot.style.transition_count, T.MAX_TRANSITIONS);
+            for (0..tc) |i| {
+                if (slot.style.transitions[i].property == tr.property) {
+                    slot.style.transitions[i] = tr;
+                    return;
+                }
+            }
+            if (tc < T.MAX_TRANSITIONS) {
+                slot.style.transitions[tc] = tr;
+                slot.style.transition_count = @intCast(tc + 1);
+            } else {
+                slot.style.transitions[0] = tr;
+            }
+        }
+    }
+
+    pub fn setTransition(self: *Dom, id: u32, prop_css: []const u8, duration_s: f32, timing_css: []const u8) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        const prop_trim = trimWs(prop_css);
+        if (eqIgnoreCase(prop_trim, "none")) {
+            slot.style.transition_count = 0;
+        } else {
+            const tr = T.CssTransition{
+                .property = parseTransitionPropStr(prop_trim),
+                .duration = @max(0.0, T.finiteOr(duration_s, 0.25)),
+                .delay = 0.0,
+                .timing = parseTimingStr(timing_css),
+            };
+            upsertTransition(slot, tr);
+        }
+        slot.style.explicit_mask |= T.propBit(.transitions);
+        slot.sub_mask |= T.subBit(.transitions);
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn springTransition(self: *Dom, id: u32, prop_css: []const u8, omega: f32, zeta: f32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        const prop_trim = trimWs(prop_css);
+        if (eqIgnoreCase(prop_trim, "none")) {
+            slot.style.transition_count = 0;
+        } else {
+            const tr = T.CssTransition{
+                .property = parseTransitionPropStr(prop_trim),
+                .duration = 0.5,
+                .delay = 0.0,
+                .timing = .{
+                    .kind = @intFromEnum(T.TimingKind.spring),
+                    .p0 = @max(1.0, T.finiteOr(omega, 26.0)),
+                    .p1 = @max(0.1, T.finiteOr(zeta, 0.9)),
+                    .p2 = 0.0,
+                    .p3 = 0.0,
+                },
+            };
+            upsertTransition(slot, tr);
+        }
+        slot.style.explicit_mask |= T.propBit(.transitions);
+        slot.sub_mask |= T.subBit(.transitions);
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn registerKeyframes(self: *Dom, name_in: []const u8, frames_in: []const u8) u32 {
+        const nm = trimWs(name_in);
+        var fr = trimWs(frames_in);
+        if (nm.len == 0 or fr.len == 0) return 0;
+        if (fr.len >= 2 and fr[0] == '{' and fr[fr.len - 1] == '}') {
+            fr = trimWs(fr[1 .. fr.len - 1]);
+            if (fr.len == 0) return 0;
+        }
+        const an = self.ensureAnimator() orelse return 0;
+        const before_next = an.next_kf_id;
+
+        const prefix = "@keyframes ";
+        const total = prefix.len + nm.len + 3 + fr.len + 2;
+        var stack_buf: [2048]u8 = undefined;
+        if (total <= stack_buf.len) {
+            var pos: usize = 0;
+            @memcpy(stack_buf[pos .. pos + prefix.len], prefix);
+            pos += prefix.len;
+            @memcpy(stack_buf[pos .. pos + nm.len], nm);
+            pos += nm.len;
+            stack_buf[pos] = ' ';
+            stack_buf[pos + 1] = '{';
+            stack_buf[pos + 2] = ' ';
+            pos += 3;
+            @memcpy(stack_buf[pos .. pos + fr.len], fr);
+            pos += fr.len;
+            stack_buf[pos] = ' ';
+            stack_buf[pos + 1] = '}';
+            pos += 2;
+            _ = parser.parseStylesheet(stack_buf[0..pos], &self.sheet, an, &self.kf_map);
+        } else {
+            const heap_buf = c_alloc.alloc(u8, total) catch return 0;
+            defer c_alloc.free(heap_buf);
+            var pos: usize = 0;
+            @memcpy(heap_buf[pos .. pos + prefix.len], prefix);
+            pos += prefix.len;
+            @memcpy(heap_buf[pos .. pos + nm.len], nm);
+            pos += nm.len;
+            heap_buf[pos] = ' ';
+            heap_buf[pos + 1] = '{';
+            heap_buf[pos + 2] = ' ';
+            pos += 3;
+            @memcpy(heap_buf[pos .. pos + fr.len], fr);
+            pos += fr.len;
+            heap_buf[pos] = ' ';
+            heap_buf[pos + 1] = '}';
+            pos += 2;
+            _ = parser.parseStylesheet(heap_buf[0..pos], &self.sheet, an, &self.kf_map);
+        }
+        if (an.next_kf_id == before_next) return 0;
+        self.dirty = true;
+        return self.kf_map.get(T.hashStr(nm));
+    }
+
+    pub fn playAnimation(self: *Dom, id: u32, name_in: []const u8, duration_s: f32, iterations: f32, alternate: bool) bool {
+        const nm = trimWs(name_in);
+        if (nm.len == 0) return false;
+        const kf_id = self.kf_map.get(T.hashStr(nm));
+        if (kf_id == 0) return false;
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        _ = self.ensureAnimator() orelse return false;
+
+        const dur = @max(0.001, T.finiteOr(duration_s, 0.3));
+        const iters: f32 = if (!math.isFinite(iterations) or iterations <= 0.0) 0.0 else iterations;
+        slot.style.animation = .{
+            .keyframes_id = kf_id,
+            .duration = dur,
+            .delay = 0.0,
+            .iteration_count = iters,
+            .direction = if (alternate) @intFromEnum(T.AnimDirection.alternate) else @intFromEnum(T.AnimDirection.normal),
+            .fill_mode = @intFromEnum(T.AnimFillMode.forwards),
+            .timing = .{ .kind = @intFromEnum(T.TimingKind.ease_in_out), .p0 = 0.42, .p1 = 0.0, .p2 = 0.58, .p3 = 1.0 },
+            .paused = false,
+        };
+        slot.style.explicit_mask |= T.propBit(.animation);
+        slot.sub_mask |= T.subBit(.animation);
+
+        if (self.animator) |an| {
+            const key = self.nodes[id].user_key;
+            for (&an.slots) |*asl| {
+                if (asl.used and asl.node_key == key) {
+                    asl.anim_elapsed = 0.0;
+                    asl.anim_kf_id = kf_id;
+                    break;
+                }
+            }
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn stopAnimation(self: *Dom, id: u32) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        slot.style.animation = .{};
+        slot.style.explicit_mask |= T.propBit(.animation);
+        slot.sub_mask |= T.subBit(.animation);
+        if (self.animator) |an| {
+            const key = self.nodes[id].user_key;
+            for (&an.slots) |*asl| {
+                if (asl.used and asl.node_key == key) {
+                    asl.anim_kf_id = 0;
+                    asl.anim_elapsed = 0.0;
+                    break;
+                }
+            }
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setTransform(self: *Dom, id: u32, transform_css: []const u8) bool {
+        const slot = self.ensureInlineStyleSlot(id) orelse return false;
+        const trimmed = trimWs(transform_css);
+        if (trimmed.len == 0 or eqIgnoreCase(trimmed, "none")) {
+            slot.style.transform.op_count = 0;
+            slot.style.transform.has_raw_matrix = false;
+            slot.style.explicit_mask |= T.propBit(.transform);
+            slot.sub_mask |= T.subBit(.transform);
+        } else {
+            self.applyInlinePropDecl(slot, "transform: ", trimmed);
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setReducedMotion(self: *Dom, reduced: bool) void {
+        if (self.env.reduced_motion != reduced) {
+            self.env.reduced_motion = reduced;
+            self.dirty = true;
+        }
+        if (self.animator) |an| {
+            an.reduced_motion = reduced;
+        }
+    }
+
+    // =====================================================================
+    // 8. Unified CSS Vars, Any-Style Preset & OKLCH Seed Theme DOM APIs
+    // =====================================================================
+    fn color4ToCss(c: oklch_mod.Color4) T.CssColor {
+        return T.colorRgba(c.r, c.g, c.b, c.a);
+    }
+
+    pub fn setVar(self: *Dom, name_in: []const u8, value_in: []const u8) bool {
+        return self.setVarDepth(name_in, value_in, 0);
+    }
+
+    fn setVarDepth(self: *Dom, name_in: []const u8, value_in: []const u8, depth: u8) bool {
+        if (depth >= 4) return false;
+        const nm = trimWs(name_in);
+        const val = trimWs(value_in);
+        if (nm.len == 0 or val.len == 0) return false;
+
+        var name_buf: [96]u8 = undefined;
+        var hash_val: u64 = 0;
+        if (std.mem.startsWith(u8, nm, "--")) {
+            hash_val = T.hashStr(nm);
+        } else {
+            const cn = @min(nm.len, name_buf.len - 2);
+            name_buf[0] = '-';
+            name_buf[1] = '-';
+            @memcpy(name_buf[2 .. 2 + cn], nm[0..cn]);
+            hash_val = T.hashStr(name_buf[0 .. 2 + cn]);
+        }
+
+        var ok = false;
+        if (val.len > 5 and val[val.len - 1] == ')' and eqIgnoreCase(val[0..4], "var(")) {
+            const inner = trimWs(val[4 .. val.len - 1]);
+            const comma = std.mem.indexOfScalar(u8, inner, ',') orelse inner.len;
+            const ref_name = trimWs(inner[0..comma]);
+            const ref_h = T.hashStr(ref_name);
+            if (anim.sheetGetVarColor(&self.sheet, ref_h)) |col| {
+                ok = anim.sheetSetVarColor(&self.sheet, hash_val, col);
+            } else if (anim.sheetGetVarLength(&self.sheet, ref_h)) |len| {
+                ok = anim.sheetSetVarLength(&self.sheet, hash_val, len);
+            } else if (anim.sheetGetVarScalar(&self.sheet, ref_h)) |sc| {
+                ok = anim.sheetSetVarScalar(&self.sheet, hash_val, sc);
+            } else if (comma < inner.len) {
+                return self.setVarDepth(nm, inner[comma + 1 ..], depth + 1);
+            }
+        } else if (T.colorParse(val)) |col| {
+            ok = anim.sheetSetVarColor(&self.sheet, hash_val, col);
+        } else if (parser.parseLength(val, &self.sheet)) |len| {
+            ok = anim.sheetSetVarLength(&self.sheet, hash_val, len);
+        } else if (parseFiniteF32(val)) |sc| {
+            ok = anim.sheetSetVarScalar(&self.sheet, hash_val, sc);
+        }
+        if (ok) self.dirty = true;
+        return ok;
+    }
+
+    pub fn applyThemeSpec(self: *Dom, spec: *const style_mod.ThemeSpec) bool {
+        var ok = true;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-bg"), color4ToCss(spec.bg)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-surface"), color4ToCss(spec.surface)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-surface-alt"), color4ToCss(spec.elevated)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-accent"), color4ToCss(spec.accent)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-text"), color4ToCss(spec.text_primary)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-text-muted"), color4ToCss(spec.text_muted)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-border"), color4ToCss(spec.border)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-success"), color4ToCss(spec.success)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-warning"), color4ToCss(spec.warning)) and ok;
+        ok = anim.sheetSetVarColor(&self.sheet, T.hashStr("--mf-danger"), color4ToCss(spec.danger)) and ok;
+
+        ok = anim.sheetSetVarLength(&self.sheet, T.hashStr("--mf-radius-sm"), .{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, T.finiteOr(spec.radius_sm, 6.0)) }) and ok;
+        ok = anim.sheetSetVarLength(&self.sheet, T.hashStr("--mf-radius-md"), .{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, T.finiteOr(spec.radius_md, 12.0)) }) and ok;
+        ok = anim.sheetSetVarLength(&self.sheet, T.hashStr("--mf-radius-lg"), .{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, T.finiteOr(spec.radius_lg, 18.0)) }) and ok;
+        ok = anim.sheetSetVarLength(&self.sheet, T.hashStr("--mf-border-width"), .{ .unit = @intFromEnum(T.Unit.px), .value = @max(0.0, T.finiteOr(spec.border_width, 1.0)) }) and ok;
+
+        self.env.dark_mode = oklch_mod.relativeLuminance(spec.bg) < 0.35;
+        self.dirty = true;
+        return ok;
+    }
+
+    pub fn applyThemePreset(self: *Dom, preset_id: u32) bool {
+        const spec = style_mod.stylePreset(preset_id);
+        return self.applyThemeSpec(&spec);
+    }
+
+    pub fn applyOklchSeed(self: *Dom, hue_deg: f32, chroma: f32, dark: bool, base_preset: u32) bool {
+        const spec = style_mod.styleFromOklchSeed(hue_deg, chroma, dark, base_preset);
+        var ok = self.applyThemeSpec(&spec);
+        self.env.dark_mode = dark;
+
+        var ramp: [11]oklch_mod.Color4 = undefined;
+        oklch_mod.tonalRamp(hue_deg, chroma, &ramp);
+        const tone_names = [11][]const u8{
+            "--mf-tone-50",
+            "--mf-tone-100",
+            "--mf-tone-200",
+            "--mf-tone-300",
+            "--mf-tone-400",
+            "--mf-tone-500",
+            "--mf-tone-600",
+            "--mf-tone-700",
+            "--mf-tone-800",
+            "--mf-tone-900",
+            "--mf-tone-950",
+        };
+        for (0..11) |i| {
+            ok = anim.sheetSetVarColor(&self.sheet, T.hashStr(tone_names[i]), color4ToCss(ramp[i])) and ok;
+        }
+        self.dirty = true;
+        return ok;
+    }
+
+    // =====================================================================
+    // 9. Reactive Signal-to-DOM Bindings & VoiceOver Accessibility Sync
+    // =====================================================================
+    fn bindSignalCommon(
+        self: *Dom,
+        node_id: u32,
+        store: *const reactive.SignalStore,
+        sig: reactive.SignalId,
+        mode: SignalBindMode,
+        prefix: []const u8,
+        suffix: []const u8,
+    ) bool {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return false;
+        if (!store.isValid(sig)) return false;
+        const n16: u16 = @intCast(node_id);
+        const m_u8: u8 = @intFromEnum(mode);
+
+        var slot_idx: ?usize = null;
+        var free_idx: ?usize = null;
+        for (0..MAX_SIGNAL_BINDINGS) |i| {
+            const b = &self.signal_bindings[i];
+            if (b.mode != 0 and b.node_id == n16 and b.mode == m_u8) {
+                slot_idx = i;
+                break;
+            }
+            if (b.mode == 0 and free_idx == null) free_idx = i;
+        }
+        const idx = slot_idx orelse free_idx orelse return false;
+        var b = SignalBinding{
+            .store = store,
+            .last_version = 0,
+            .signal_id = sig,
+            .node_id = n16,
+            .mode = m_u8,
+            .has_synced = false,
+        };
+        const pn = clampUtf8Len(prefix, BIND_PREFIX_CAP);
+        const sn = clampUtf8Len(suffix, BIND_SUFFIX_CAP);
+        if (pn > 0) @memcpy(b.prefix[0..pn], prefix[0..pn]);
+        if (sn > 0) @memcpy(b.suffix[0..sn], suffix[0..sn]);
+        b.prefix_len = @intCast(pn);
+        b.suffix_len = @intCast(sn);
+        self.signal_bindings[idx] = b;
+        return true;
+    }
+
+    pub fn unbindSignals(self: *Dom, node_id: u32) void {
+        if (node_id >= MAX_DOM_NODES) return;
+        const n16: u16 = @intCast(node_id);
+        for (&self.signal_bindings) |*b| {
+            if (b.mode != 0 and b.node_id == n16) {
+                b.* = .{};
+            }
+        }
+    }
+
+    pub fn syncSignals(self: *Dom) u32 {
+        var touched: [MAX_DOM_NODES / 64]u64 = @splat(0);
+        var updated_nodes: u32 = 0;
+
+        for (&self.signal_bindings) |*b| {
+            if (b.mode == 0) continue;
+            const st = b.store orelse {
+                b.* = .{};
+                continue;
+            };
+            const nid: u32 = b.node_id;
+            if (nid >= MAX_DOM_NODES or !self.nodes[nid].used) {
+                b.* = .{};
+                continue;
+            }
+            if (!st.isValid(b.signal_id)) continue;
+
+            const ver = st.version(b.signal_id);
+            if (b.has_synced and ver == b.last_version) continue;
+
+            const val = st.get(b.signal_id) orelse continue;
+            b.last_version = ver;
+            b.has_synced = true;
+
+            var changed = false;
+            const kind = reactive.SignalValue.sanitizeKind(val.kind);
+            switch (b.mode) {
+                @intFromEnum(SignalBindMode.text) => {
+                    var fmt_buf: [160]u8 = undefined;
+                    var pos: usize = 0;
+                    const plen: usize = @min(b.prefix_len, BIND_PREFIX_CAP);
+                    if (plen > 0) {
+                        @memcpy(fmt_buf[0..plen], b.prefix[0..plen]);
+                        pos = plen;
+                    }
+                    var num_buf: [64]u8 = undefined;
+                    const val_str: []const u8 = switch (kind) {
+                        .i64_val => std.fmt.bufPrint(&num_buf, "{d}", .{val.data.i64_val}) catch "",
+                        .u64_val => std.fmt.bufPrint(&num_buf, "{d}", .{val.data.u64_val}) catch "",
+                        .f32_val => formatCompactFloat(&num_buf, @as(f64, val.data.f32_val)),
+                        .f64_val => formatCompactFloat(&num_buf, val.data.f64_val),
+                        .bool_val => if (val.data.bool_val) "true" else "false",
+                        .bytes => val.data.bytes[0..@min(@as(usize, val.byte_len), reactive.SIGNAL_BYTES_CAP)],
+                        else => "",
+                    };
+                    const vn = clampUtf8Len(val_str, fmt_buf.len - pos);
+                    if (vn > 0) {
+                        @memcpy(fmt_buf[pos .. pos + vn], val_str[0..vn]);
+                        pos += vn;
+                    }
+                    const slen: usize = @min(b.suffix_len, BIND_SUFFIX_CAP);
+                    const sn = clampUtf8Len(b.suffix[0..slen], fmt_buf.len - pos);
+                    if (sn > 0) {
+                        @memcpy(fmt_buf[pos .. pos + sn], b.suffix[0..sn]);
+                        pos += sn;
+                    }
+                    const formatted = fmt_buf[0..pos];
+                    if (!std.mem.eql(u8, self.nodeTextSlice(nid), formatted)) {
+                        if (self.setText(nid, formatted)) changed = true;
+                    }
+                },
+                @intFromEnum(SignalBindMode.value_f32) => {
+                    const raw_f: f32 = switch (kind) {
+                        .f32_val => val.data.f32_val,
+                        .f64_val => @floatCast(val.data.f64_val),
+                        .i64_val => @floatFromInt(val.data.i64_val),
+                        .u64_val => @floatFromInt(val.data.u64_val),
+                        .bool_val => if (val.data.bool_val) 1.0 else 0.0,
+                        else => 0.0,
+                    };
+                    const fv = T.finiteOr(raw_f, 0.0);
+                    if (@abs(self.nodes[nid].value_f32 - fv) > 1e-6) {
+                        self.nodes[nid].value_f32 = fv;
+                        self.dirty = true;
+                        changed = true;
+                    }
+                },
+                @intFromEnum(SignalBindMode.checked) => {
+                    const bv: bool = switch (kind) {
+                        .bool_val => val.data.bool_val,
+                        .i64_val => val.data.i64_val != 0,
+                        .u64_val => val.data.u64_val != 0,
+                        .f32_val => math.isFinite(val.data.f32_val) and val.data.f32_val != 0.0,
+                        .f64_val => math.isFinite(val.data.f64_val) and val.data.f64_val != 0.0,
+                        else => false,
+                    };
+                    if (self.nodes[nid].checked != bv) {
+                        self.nodes[nid].checked = bv;
+                        self.dirty = true;
+                        changed = true;
+                    }
+                },
+                else => {},
+            }
+
+            if (changed) {
+                const word = nid >> 6;
+                const bit = @as(u64, 1) << @intCast(nid & 63);
+                if ((touched[word] & bit) == 0) {
+                    touched[word] |= bit;
+                    updated_nodes += 1;
+                }
+            }
+        }
+        return updated_nodes;
+    }
+
+    fn tagToA11yRole(self: *const Dom, id: u32, tag: DomTag) a11y.Role {
+        if (self.getAttr(id, "role")) |rptr| {
+            const rs = std.mem.span(rptr);
+            if (eqIgnoreCase(rs, "tab")) return .tab;
+            if (eqIgnoreCase(rs, "dialog")) return .dialog;
+            if (eqIgnoreCase(rs, "button")) return .button;
+            if (eqIgnoreCase(rs, "slider")) return .slider;
+            if (eqIgnoreCase(rs, "progressbar")) return .progress;
+        }
+        return switch (tag) {
+            .button, .a => .button,
+            .checkbox, .switch_el => .toggle,
+            .slider, .mf_color_wheel => .slider,
+            .input, .textarea, .mf_code_editor => .text_field,
+            .progress => .progress,
+            .h1,
+            .h2,
+            .h3,
+            .h4,
+            .h5,
+            .h6,
+            .p,
+            .label,
+            .strong,
+            .em,
+            .code,
+            .pre,
+            .blockquote,
+            .small,
+            .badge,
+            .mf_safety_badge,
+            .mf_perf_hud,
+            .mf_toast,
+            => .static_text,
+            .mf_modal, .mf_drawer, .mf_palette => .dialog,
+            .span => if (self.nodes[id].text_len > 0) .static_text else .group,
+            else => .group,
+        };
+    }
+
+    fn syncA11yWalk(self: *const Dom, cur: u32, tree: *a11y.Tree) void {
+        if (cur == DOM_INVALID or cur >= MAX_DOM_NODES or !self.nodes[cur].used) return;
+        if (tree.count >= a11y.MAX_NODES) return;
+        if (self.isNodeHiddenInLayout(cur)) return;
+
+        const node = &self.nodes[cur];
+        const tag = node.tagEnum();
+        var box = T.ZERO_RECT;
+        var is_vis = true;
+
+        if (self.has_layout) {
+            const cid = node.css_node_id;
+            if (cid == NO_NODE or cid >= self.css_tree.node_count) return;
+            const lay = self.css_tree.layoutAt(cid);
+            is_vis = lay.visible;
+            box = lay.border_box;
+        }
+
+        if (is_vis) {
+            var an = a11y.Node{
+                .id = @as(u64, cur) + 1,
+                .role = self.tagToA11yRole(cur, tag),
+                .x = box.x,
+                .y = box.y,
+                .w = box.w,
+                .h = box.h,
+                .numeric_value = node.value_f32,
+                .min_value = node.range_min,
+                .max_value = node.range_max,
+                .focusable = self.isFocusable(cur),
+                .disabled = node.disabled,
+                .checked = node.checked,
+                .selected = false,
+            };
+
+            if (self.getAttr(cur, "aria-selected")) |sel_p| {
+                an.selected = eqIgnoreCase(std.mem.span(sel_p), "true");
+            }
+
+            const txt = self.nodeTextSlice(cur);
+            const ph = self.nodePlaceholderSlice(cur);
+            const id_s: []const u8 = blk: {
+                const sl = node.id_slot;
+                if (sl == NO_POOL) break :blk "";
+                const b = self.idBufConst(sl) orelse break :blk "";
+                break :blk std.mem.sliceTo(b, 0);
+            };
+            const is_text_input = (tag == .input or tag == .textarea or tag == .mf_code_editor);
+
+            // Label priority: aria-label > (placeholder for inputs / text for others) > id > tag
+            var label_src: []const u8 = "";
+            if (self.getAttr(cur, "aria-label")) |al| {
+                label_src = std.mem.span(al);
+            }
+            if (label_src.len == 0) {
+                if (is_text_input) {
+                    label_src = if (ph.len > 0) ph else if (id_s.len > 0) id_s else tagName(tag);
+                } else {
+                    label_src = if (txt.len > 0) txt else if (id_s.len > 0) id_s else tagName(tag);
+                }
+            }
+            copyCStrBounded(&an.label, label_src);
+
+            // Value text for interactive controls
+            if (is_text_input) {
+                copyCStrBounded(&an.value_text, txt);
+            } else if (tag == .checkbox or tag == .switch_el) {
+                copyCStrBounded(&an.value_text, if (node.checked) "on" else "off");
+            } else if (tag == .slider or tag == .progress) {
+                var vbuf: [32]u8 = undefined;
+                copyCStrBounded(&an.value_text, formatCompactFloat(&vbuf, @as(f64, node.value_f32)));
+            }
+
+            // Help text: title / aria-description / placeholder
+            if (self.getAttr(cur, "title")) |tp| {
+                copyCStrBounded(&an.help_text, std.mem.span(tp));
+            } else if (self.getAttr(cur, "aria-description")) |dp| {
+                copyCStrBounded(&an.help_text, std.mem.span(dp));
+            } else if (ph.len > 0 and !std.mem.eql(u8, label_src, ph)) {
+                copyCStrBounded(&an.help_text, ph);
+            }
+
+            _ = tree.push(an);
+        }
+
+        var ch = node.first_child;
+        while (ch != NO_NODE and tree.count < a11y.MAX_NODES) : (ch = self.nodes[ch].next_sibling) {
+            self.syncA11yWalk(ch, tree);
+        }
+    }
+
+    pub fn syncA11y(self: *const Dom, tree: *a11y.Tree) u32 {
+        tree.beginFrame();
+        tree.prefs.reduced_motion = self.env.reduced_motion;
+        tree.prefs.high_contrast = self.env.high_contrast;
+        if (self.root_id == DOM_INVALID) {
+            tree.focused_id = 0;
+            return 0;
+        }
+        self.syncA11yWalk(self.root_id, tree);
+        if (self.focused_id != DOM_INVALID and self.focused_id < MAX_DOM_NODES and self.nodes[self.focused_id].used) {
+            const fid: u64 = @as(u64, self.focused_id) + 1;
+            tree.focused_id = if (tree.findById(fid) >= 0) fid else 0;
+        } else {
+            tree.focused_id = 0;
+        }
+        return tree.count;
+    }
 };
+
+comptime {
+    if (@sizeOf(DomNode) > 160) @compileError("DomNode exceeded 160 B zero-bloat budget");
+    if (@sizeOf(Dom) > 620 * 1024) @compileError("Dom exceeded 620 KB zero-bloat budget");
+}
+
+fn parseFiniteF32(s_in: []const u8) ?f32 {
+    const s = trimWs(s_in);
+    if (s.len == 0) return null;
+    const v = std.fmt.parseFloat(f32, s) catch return null;
+    return if (math.isFinite(v)) v else null;
+}
+
+fn formatCompactFloat(buf: []u8, v_in: f64) []const u8 {
+    if (math.isNan(v_in)) return "NaN";
+    if (math.isInf(v_in)) return if (v_in < 0.0) "-Inf" else "Inf";
+    const v = if (@abs(v_in) < 1e-7) @as(f64, 0.0) else v_in;
+    if (@abs(v) >= 1e12) {
+        return std.fmt.bufPrint(buf, "{e:.2}", .{v}) catch "0";
+    }
+    const raw = std.fmt.bufPrint(buf, "{d:.2}", .{v}) catch return "0";
+    var end = raw.len;
+    if (std.mem.indexOfScalar(u8, raw, '.') != null) {
+        while (end > 1 and raw[end - 1] == '0') end -= 1;
+        if (end > 1 and raw[end - 1] == '.') end -= 1;
+    }
+    return raw[0..end];
+}
+
+fn copyCStrBounded(dst: []u8, src: []const u8) void {
+    if (dst.len == 0) return;
+    const n = clampUtf8Len(src, dst.len - 1);
+    if (n > 0) @memcpy(dst[0..n], src[0..n]);
+    dst[n] = 0;
+}
 
 fn isWs(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\n' or c == '\r';
@@ -2926,6 +4309,7 @@ export fn mf_dom_set_env(d_opt: ?*Dom, env: T.CssEnv) void {
             (d.env.reduced_motion != env.reduced_motion) or
             (d.env.high_contrast != env.high_contrast);
         d.env = env;
+        if (d.animator) |an| an.reduced_motion = env.reduced_motion;
         if (changed) d.dirty = true;
     }
 }
@@ -2971,6 +4355,148 @@ export fn mf_dom_dom_node_for_css(d_opt: ?*const Dom, cid: u32) u32 {
     if (cid >= T.MAX_NODES) return DOM_INVALID;
     const did = d.css_to_dom[cid];
     return if (did == NO_NODE) DOM_INVALID else did;
+}
+
+// 5. Node Attachment Registry C-ABI
+export fn mf_dom_set_node_data(d_opt: ?*Dom, node_id: u32, kind: u32, ptr: ?*anyopaque, dtor: DomNodeDataDtorFn) bool {
+    const d = d_opt orelse return false;
+    return d.setNodeData(node_id, kind, ptr, dtor);
+}
+export fn mf_dom_get_node_data(d_opt: ?*const Dom, node_id: u32, kind: u32) ?*anyopaque {
+    const d = d_opt orelse return null;
+    return d.getNodeData(node_id, kind);
+}
+export fn mf_dom_get_node_data_kind(d_opt: ?*const Dom, node_id: u32) u32 {
+    const d = d_opt orelse return 0;
+    return d.getNodeDataKind(node_id);
+}
+
+// 6. Declarative & Programmatic Layout Builders C-ABI
+export fn mf_dom_set_grid_layout(d_opt: ?*Dom, id: u32, cols_css: ?[*:0]const u8, rows_css: ?[*:0]const u8, gap_px: f32) bool {
+    const d = d_opt orelse return false;
+    return d.setGridLayout(id, cstrSlice(cols_css), cstrSlice(rows_css), gap_px);
+}
+export fn mf_dom_set_stack_layout(d_opt: ?*Dom, id: u32, vertical: bool, gap_px: f32) bool {
+    const d = d_opt orelse return false;
+    return d.setStackLayout(id, vertical, gap_px);
+}
+export fn mf_dom_set_grid_item(d_opt: ?*Dom, id: u32, col_start: i16, col_end: i16, row_start: i16, row_end: i16) bool {
+    const d = d_opt orelse return false;
+    return d.setGridItem(id, col_start, col_end, row_start, row_end);
+}
+export fn mf_dom_set_position(d_opt: ?*Dom, id: u32, pos_raw: u32, top: f32, right: f32, bottom: f32, left: f32, z_index: i32) bool {
+    const d = d_opt orelse return false;
+    return d.setPosition(id, T.enumFromU32(T.Position, pos_raw, .static), top, right, bottom, left, z_index);
+}
+export fn mf_dom_set_size(d_opt: ?*Dom, id: u32, w_css: ?[*:0]const u8, h_css: ?[*:0]const u8) bool {
+    const d = d_opt orelse return false;
+    const w_opt: ?[]const u8 = if (w_css) |p| std.mem.span(p) else null;
+    const h_opt: ?[]const u8 = if (h_css) |p| std.mem.span(p) else null;
+    return d.setSize(id, w_opt, h_opt);
+}
+export fn mf_dom_set_spacing(d_opt: ?*Dom, id: u32, pad_v: f32, pad_h: f32, mar_v: f32, mar_h: f32) bool {
+    const d = d_opt orelse return false;
+    return d.setSpacing(id, pad_v, pad_h, mar_v, mar_h);
+}
+export fn mf_dom_set_visibility(d_opt: ?*Dom, id: u32, visible: bool, opacity: f32) bool {
+    const d = d_opt orelse return false;
+    return d.setVisibility(id, visible, opacity);
+}
+
+// 7. Animation, Spring & Keyframe C-ABI
+export fn mf_dom_set_transition(d_opt: ?*Dom, id: u32, prop_css: ?[*:0]const u8, duration_s: f32, timing_css: ?[*:0]const u8) bool {
+    const d = d_opt orelse return false;
+    return d.setTransition(id, cstrSlice(prop_css), duration_s, cstrSlice(timing_css));
+}
+export fn mf_dom_spring_transition(d_opt: ?*Dom, id: u32, prop_css: ?[*:0]const u8, omega: f32, zeta: f32) bool {
+    const d = d_opt orelse return false;
+    return d.springTransition(id, cstrSlice(prop_css), omega, zeta);
+}
+export fn mf_dom_register_keyframes(d_opt: ?*Dom, name: ?[*:0]const u8, frames_css: ?[*:0]const u8) u32 {
+    const d = d_opt orelse return 0;
+    return d.registerKeyframes(cstrSlice(name), cstrSlice(frames_css));
+}
+export fn mf_dom_play_animation(d_opt: ?*Dom, id: u32, name: ?[*:0]const u8, duration_s: f32, iterations: f32, alternate: bool) bool {
+    const d = d_opt orelse return false;
+    return d.playAnimation(id, cstrSlice(name), duration_s, iterations, alternate);
+}
+export fn mf_dom_stop_animation(d_opt: ?*Dom, id: u32) bool {
+    const d = d_opt orelse return false;
+    return d.stopAnimation(id);
+}
+export fn mf_dom_set_transform(d_opt: ?*Dom, id: u32, transform_css: ?[*:0]const u8) bool {
+    const d = d_opt orelse return false;
+    return d.setTransform(id, cstrSlice(transform_css));
+}
+export fn mf_dom_set_reduced_motion(d_opt: ?*Dom, reduced: bool) void {
+    const d = d_opt orelse return;
+    d.setReducedMotion(reduced);
+}
+
+// 8. CSS Vars, Theme Preset & OKLCH Seed Theme C-ABI
+export fn mf_dom_set_var(d_opt: ?*Dom, name: ?[*:0]const u8, value: ?[*:0]const u8) bool {
+    const d = d_opt orelse return false;
+    return d.setVar(cstrSlice(name), cstrSlice(value));
+}
+export fn mf_dom_apply_theme_spec(d_opt: ?*Dom, spec_opt: ?*const style_mod.ThemeSpec) bool {
+    const d = d_opt orelse return false;
+    const spec = spec_opt orelse return false;
+    return d.applyThemeSpec(spec);
+}
+export fn mf_dom_apply_theme_preset(d_opt: ?*Dom, preset_id: u32) bool {
+    const d = d_opt orelse return false;
+    return d.applyThemePreset(preset_id);
+}
+export fn mf_dom_apply_oklch_seed(d_opt: ?*Dom, hue_deg: f32, chroma: f32, dark: bool, base_preset: u32) bool {
+    const d = d_opt orelse return false;
+    return d.applyOklchSeed(hue_deg, chroma, dark, base_preset);
+}
+
+// 9. Reactive Signal Bindings & VoiceOver A11y Sync C-ABI
+export fn mf_dom_bind_signal_text(
+    d_opt: ?*Dom,
+    node_id: u32,
+    store_opt: ?*const reactive.SignalStore,
+    sig: reactive.SignalId,
+    fmt_prefix: ?[*:0]const u8,
+    fmt_suffix: ?[*:0]const u8,
+) bool {
+    const d = d_opt orelse return false;
+    const store = store_opt orelse return false;
+    return d.bindSignalCommon(node_id, store, sig, .text, cstrSlice(fmt_prefix), cstrSlice(fmt_suffix));
+}
+export fn mf_dom_bind_signal_value(
+    d_opt: ?*Dom,
+    node_id: u32,
+    store_opt: ?*const reactive.SignalStore,
+    sig: reactive.SignalId,
+) bool {
+    const d = d_opt orelse return false;
+    const store = store_opt orelse return false;
+    return d.bindSignalCommon(node_id, store, sig, .value_f32, "", "");
+}
+export fn mf_dom_bind_signal_checked(
+    d_opt: ?*Dom,
+    node_id: u32,
+    store_opt: ?*const reactive.SignalStore,
+    sig: reactive.SignalId,
+) bool {
+    const d = d_opt orelse return false;
+    const store = store_opt orelse return false;
+    return d.bindSignalCommon(node_id, store, sig, .checked, "", "");
+}
+export fn mf_dom_unbind_signals(d_opt: ?*Dom, node_id: u32) void {
+    const d = d_opt orelse return;
+    d.unbindSignals(node_id);
+}
+export fn mf_dom_sync_signals(d_opt: ?*Dom) u32 {
+    const d = d_opt orelse return 0;
+    return d.syncSignals();
+}
+export fn mf_dom_sync_a11y(d_opt: ?*const Dom, tree_opt: ?*a11y.Tree) u32 {
+    const d = d_opt orelse return 0;
+    const tree = tree_opt orelse return 0;
+    return d.syncA11y(tree);
 }
 
 // =========================================================================
@@ -3063,4 +4589,60 @@ test "Retained HTML DOM mounts markup + <style>, auto-wraps overflowing text, an
     // 4. Ancestor cycle protection
     try std.testing.expect(!dom.appendChild(btn_id, main_id));
     try std.testing.expect(!dom.appendChild(main_id, root));
+}
+
+var g_test_dtor_hits: u32 = 0;
+fn testAttachmentDtor(_: ?*anyopaque) callconv(.c) void {
+    g_test_dtor_hits += 1;
+}
+
+test "Unified DOM APIs: <mf-*> tags, attachments, layouts, springs/keyframes, OKLCH themes, signals & a11y" {
+    try std.testing.expect(@sizeOf(DomNode) <= 160);
+    try std.testing.expect(@sizeOf(Dom) <= 620 * 1024);
+
+    const dom = mf_dom_create() orelse return error.OutOfMemory;
+    defer mf_dom_destroy(dom);
+
+    // 1. Custom <mf-*> tags & attachments lifecycle
+    g_test_dtor_hits = 0;
+    const r = dom.mountHtml(DOM_INVALID, "<div id='r'><mf-canvas id='cv'></mf-canvas><mf-color-wheel id='cw'><mf-modal id='m'>Hi</mf-modal></div>");
+    try std.testing.expect(r != DOM_INVALID);
+    const cv = mf_dom_get_by_id(dom, "cv");
+    const cw = mf_dom_get_by_id(dom, "cw");
+    const m = mf_dom_get_by_id(dom, "m");
+    try std.testing.expectEqual(@as(u32, @intFromEnum(DomTag.mf_canvas)), mf_dom_get_tag(dom, cv));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(DomTag.mf_color_wheel)), mf_dom_get_tag(dom, cw));
+    try std.testing.expectEqual(@as(u32, @intFromEnum(DomTag.mf_modal)), mf_dom_get_tag(dom, m));
+
+    var dummy1: u32 = 1;
+    var dummy2: u32 = 2;
+    try std.testing.expect(dom.setNodeData(cv, 7, @ptrCast(&dummy1), &testAttachmentDtor));
+    try std.testing.expectEqual(@as(u32, 7), dom.getNodeDataKind(cv));
+    try std.testing.expect(dom.getNodeData(cv, 7) != null);
+    try std.testing.expect(dom.getNodeData(cv, 8) == null);
+    try std.testing.expect(dom.setNodeData(cv, 9, @ptrCast(&dummy2), &testAttachmentDtor));
+    try std.testing.expectEqual(@as(u32, 1), g_test_dtor_hits);
+    try std.testing.expect(dom.removeNode(cv));
+    try std.testing.expectEqual(@as(u32, 2), g_test_dtor_hits);
+
+    // 2. OKLCH seed theme + tones + reactive signal binding + a11y sync
+    try std.testing.expect(dom.applyOklchSeed(210.0, 0.2, true, @intFromEnum(style_mod.StylePresetId.liquid_glass)));
+    try std.testing.expect(anim.sheetGetVarColor(&dom.sheet, T.hashStr("--mf-tone-500")) != null);
+    try std.testing.expect(anim.sheetGetVarColor(&dom.sheet, T.hashStr("--mf-accent")) != null);
+
+    var store = reactive.SignalStore{};
+    store.init();
+    const sig = store.create(reactive.SignalValue.fromF32(75.0));
+    try std.testing.expect(dom.bindSignalCommon(m, &store, sig, .text, "Val=", "%"));
+    try std.testing.expectEqual(@as(u32, 1), dom.syncSignals());
+    try std.testing.expectEqualStrings("Val=75%", dom.nodeTextSlice(m));
+    try std.testing.expectEqual(@as(u32, 0), dom.syncSignals());
+
+    _ = dom.updateAndLayout(640.0, 480.0, 1.0 / 60.0);
+    var a11y_tree = a11y.Tree{};
+    const n_a11y = dom.syncA11y(&a11y_tree);
+    try std.testing.expect(n_a11y >= 3);
+    const m_idx = a11y_tree.findById(@as(u64, m) + 1);
+    try std.testing.expect(m_idx >= 0);
+    try std.testing.expectEqual(a11y.Role.dialog, a11y_tree.nodes[@intCast(m_idx)].role);
 }

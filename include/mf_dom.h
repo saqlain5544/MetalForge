@@ -2,6 +2,9 @@
 #define MF_DOM_H
 
 #include "mf_css.h"
+#include "mf_style.h"
+#include "mf_a11y.h"
+#include "mf_reactive.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,8 +28,10 @@ extern "C" {
  *     range sliders, and inertial container scrolling
  * ========================================================================= */
 
-#define MF_DOM_INVALID    0xFFFFFFFFu
-#define MF_DOM_MAX_NODES  512
+#define MF_DOM_INVALID              0xFFFFFFFFu
+#define MF_DOM_MAX_NODES            512
+#define MF_DOM_MAX_ATTACHMENTS      32
+#define MF_DOM_MAX_SIGNAL_BINDINGS  64
 
 typedef enum {
     /* Structure & Layout */
@@ -79,8 +84,28 @@ typedef enum {
     MF_TAG_TD         = 40,
 
     /* Media */
-    MF_TAG_IMG        = 41,
-    MF_TAG_CANVAS     = 42
+    MF_TAG_IMG            = 41,
+    MF_TAG_CANVAS         = 42,
+
+    /* MetalForge Native Tool & Overlay Elements (<mf-*>) */
+    MF_TAG_MF_SVG          = 43,
+    MF_TAG_MF_CANVAS       = 44,
+    MF_TAG_MF_CHART        = 45,
+    MF_TAG_MF_SPECTRUM     = 46,
+    MF_TAG_MF_OSCILLOSCOPE = 47,
+    MF_TAG_MF_NODE_GRAPH   = 48,
+    MF_TAG_MF_CODE_EDITOR  = 49,
+    MF_TAG_MF_COLOR_WHEEL  = 50,
+    MF_TAG_MF_XPBD         = 51,
+    MF_TAG_MF_PARTICLES    = 52,
+    MF_TAG_MF_SPLIT_PANE   = 53,
+    MF_TAG_MF_VIRTUAL_LIST = 54,
+    MF_TAG_MF_PERF_HUD     = 55,
+    MF_TAG_MF_SAFETY_BADGE = 56,
+    MF_TAG_MF_MODAL        = 57,
+    MF_TAG_MF_DRAWER       = 58,
+    MF_TAG_MF_TOAST        = 59,
+    MF_TAG_MF_PALETTE      = 60
 } MfDomTag;
 
 typedef enum {
@@ -276,6 +301,85 @@ MfCssAnimator     *mf_dom_get_animator(MfDom *dom);
 MfCssStyleSheet   *mf_dom_get_stylesheet(MfDom *dom);
 uint32_t           mf_dom_css_node_for_dom(const MfDom *dom, uint32_t dom_node_id);
 uint32_t           mf_dom_dom_node_for_css(const MfDom *dom, uint32_t css_node_id);
+
+/* =========================================================================
+ * 5. Zero-Bloat Node Attachment Registry (32-Slot Compact Table on MfDom)
+ *    Automatically invokes dtor(ptr) on overwrite, remove_node, clear, and
+ *    destroy for strictly zero-leak native tool attachments.
+ * ========================================================================= */
+typedef void (*MfDomNodeDataDtorFn)(void *ptr);
+
+bool     mf_dom_set_node_data(MfDom *dom, uint32_t node_id, uint32_t kind,
+                              void *ptr, MfDomNodeDataDtorFn dtor);
+/* Pass kind == 0 to match any attached kind; otherwise returns NULL on kind mismatch. */
+void    *mf_dom_get_node_data(const MfDom *dom, uint32_t node_id, uint32_t kind);
+uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
+
+/* =========================================================================
+ * 6. Unified Declarative & Programmatic Layout Builder DOM APIs
+ * ========================================================================= */
+bool mf_dom_set_grid_layout(MfDom *dom, uint32_t id, const char *cols_css,
+                            const char *rows_css, float gap_px);
+bool mf_dom_set_stack_layout(MfDom *dom, uint32_t id, bool vertical, float gap_px);
+bool mf_dom_set_grid_item(MfDom *dom, uint32_t id, int16_t col_start, int16_t col_end,
+                          int16_t row_start, int16_t row_end);
+/* Use NAN for auto inset sides (top/right/bottom/left). */
+bool mf_dom_set_position(MfDom *dom, uint32_t id, MfCssPosition pos,
+                         float top, float right, float bottom, float left, int32_t z_index);
+bool mf_dom_set_size(MfDom *dom, uint32_t id, const char *w_css, const char *h_css);
+/* Use NAN to leave any spacing axis untouched. */
+bool mf_dom_set_spacing(MfDom *dom, uint32_t id, float pad_v, float pad_h,
+                        float mar_v, float mar_h);
+bool mf_dom_set_visibility(MfDom *dom, uint32_t id, bool visible, float opacity);
+
+/* =========================================================================
+ * 7. Unified Animation, Spring & Keyframe DOM APIs
+ * ========================================================================= */
+bool     mf_dom_set_transition(MfDom *dom, uint32_t id, const char *prop_css,
+                               float duration_s, const char *timing_css);
+bool     mf_dom_spring_transition(MfDom *dom, uint32_t id, const char *prop_css,
+                                  float omega, float zeta);
+/* Register named @keyframes block (e.g. "from { opacity: 0; } to { opacity: 1; }").
+ * Returns non-zero keyframe ID on success, or 0 on failure. */
+uint32_t mf_dom_register_keyframes(MfDom *dom, const char *name, const char *frames_css);
+/* Play registered @keyframes on node (iterations <= 0 or INFINITY => infinite loop). */
+bool     mf_dom_play_animation(MfDom *dom, uint32_t id, const char *name,
+                               float duration_s, float iterations, bool alternate);
+bool     mf_dom_stop_animation(MfDom *dom, uint32_t id);
+bool     mf_dom_set_transform(MfDom *dom, uint32_t id, const char *transform_css);
+void     mf_dom_set_reduced_motion(MfDom *dom, bool reduced);
+
+/* =========================================================================
+ * 8. Unified CSS Vars, Any-Style Preset & OKLCH Seed Theme DOM APIs
+ * ========================================================================= */
+/* Set :root CSS custom property (`--name` or `name`) and mark DOM dirty. */
+bool mf_dom_set_var(MfDom *dom, const char *name, const char *value);
+/* Inject --mf-{bg,surface,surface-alt,accent,text,text-muted,border,success,
+ * warning,danger,radius-sm,radius-md,radius-lg,border-width} and update dark_mode. */
+bool mf_dom_apply_theme_spec(MfDom *dom, const MfThemeSpec *spec);
+bool mf_dom_apply_theme_preset(MfDom *dom, MfStylePresetId preset_id);
+/* Apply OKLCH seed theme + 11-step --mf-tone-50..--mf-tone-950 tonal ramp. */
+bool mf_dom_apply_oklch_seed(MfDom *dom, float hue_deg, float chroma, bool dark,
+                             MfStylePresetId base_preset);
+
+/* =========================================================================
+ * 9. Reactive Signal-to-DOM Bindings & VoiceOver Accessibility Sync
+ * ========================================================================= */
+bool     mf_dom_bind_signal_text(MfDom *dom, uint32_t node_id, const MfSignalStore *store,
+                                 MfSignalId sig, const char *fmt_prefix, const char *fmt_suffix);
+bool     mf_dom_bind_signal_value(MfDom *dom, uint32_t node_id, const MfSignalStore *store,
+                                  MfSignalId sig);
+bool     mf_dom_bind_signal_checked(MfDom *dom, uint32_t node_id, const MfSignalStore *store,
+                                    MfSignalId sig);
+void     mf_dom_unbind_signals(MfDom *dom, uint32_t node_id);
+/* Syncs changed signals into bound DOM nodes (marks dirty ONLY on change).
+ * Returns count of updated DOM nodes. */
+uint32_t mf_dom_sync_signals(MfDom *dom);
+
+/* Walks live visible DOM nodes into MfA11yTree for macOS VoiceOver.
+ * Each pushed MfA11yNode receives id = (uint64_t)dom_node_id + 1.
+ * Returns count of synced accessibility nodes. */
+uint32_t mf_dom_sync_a11y(const MfDom *dom, MfA11yTree *tree);
 
 #ifdef __cplusplus
 }
