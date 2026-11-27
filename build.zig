@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 18 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 19 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
@@ -200,6 +200,38 @@ pub fn build(b: *std.Build) void {
     dom_render_run_cmd.step.dependOn(&dom_render_cc_cmd.step);
     test_c_step.dependOn(&dom_render_run_cmd.step);
 
+    // test_dom_app verifies the pure-C11 mf_dom_app runtime (headless snapshot, theme, a11y, images, keymap, zero leaks)
+    const dom_app_test_cc_cmd = b.addSystemCommand(&.{
+        "clang", "-O2", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-fobjc-arc",
+        "-Iinclude",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
+        "src/mf_dom_app.m",
+        "src/mf_ui.m",
+        "tests/test_dom_app.m",
+    });
+    dom_app_test_cc_cmd.addArtifactArg(zig_lib);
+    dom_app_test_cc_cmd.addArgs(&.{
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-lm",
+        "-o", "zig-out/bin/test_dom_app",
+    });
+    dom_app_test_cc_cmd.step.dependOn(&mkdir_bin.step);
+
+    const dom_app_test_run_cmd = b.addSystemCommand(&.{"zig-out/bin/test_dom_app"});
+    dom_app_test_run_cmd.step.dependOn(&dom_app_test_cc_cmd.step);
+    test_c_step.dependOn(&dom_app_test_run_cmd.step);
+
     // 3c. Core Microbenchmarks (`zig build bench`, always ReleaseFast + -O3)
     const bench_zig_lib = if (optimize == .fast)
         zig_lib
@@ -309,10 +341,57 @@ pub fn build(b: *std.Build) void {
     const verify_companion_step = b.step("verify-companion", "Build and capture Retina GPU snapshots of MetalForge Studio");
     verify_companion_step.dependOn(&verify_companion_cmd.step);
 
-    // 7. Full end-to-end verification: Zig tests + C-ABI tests + Showcase + Companion GPU snapshots
-    const verify_all_step = b.step("verify-all", "Run Zig tests, C-ABI tests, and Showcase + Companion GPU verification");
+    // 6b. 100% Pure-C11 Native macOS DOM Desktop App (`examples/dom_app/main.c` + `mf_dom_app`)
+    const dom_app_main_obj_cmd = b.addSystemCommand(&.{
+        "clang", "-std=c11", "-O3", "-arch", "arm64", "-Wall", "-Wextra", "-Werror",
+        "-Iinclude",
+        "-c", "examples/dom_app/main.c",
+        "-o", "zig-out/bin/dom_app_main.o",
+    });
+    dom_app_main_obj_cmd.step.dependOn(&mkdir_bin.step);
+
+    const dom_app_cmd = b.addSystemCommand(&.{
+        "clang", "-O3", "-arch", "arm64", "-Wall", "-Wextra", "-fobjc-arc",
+        "-Iinclude",
+        "src/mf_shaders_inc.S",
+        "src/mf_audio_mac.c",
+        "src/mf_platform.m",
+        "src/mf_metal.m",
+        "src/mf_css_metal.m",
+        "src/mf_dom_metal.m",
+        "src/mf_dom_app.m",
+        "src/mf_ui.m",
+        "zig-out/bin/dom_app_main.o",
+        "zig-out/lib/libmetalforge_zig.a",
+        "-framework", "Cocoa",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "QuartzCore",
+        "-framework", "CoreText",
+        "-framework", "CoreGraphics",
+        "-framework", "AudioToolbox",
+        "-lm",
+        "-o", "zig-out/bin/MetalForgeDomApp",
+    });
+    dom_app_cmd.step.dependOn(b.getInstallStep());
+    dom_app_cmd.step.dependOn(&dom_app_main_obj_cmd.step);
+
+    const dom_app_step = b.step("dom-app", "Build the 100% pure-C11 MetalForge Pulse DOM desktop app");
+    dom_app_step.dependOn(&dom_app_cmd.step);
+
+    const verify_dom_app_cmd = b.addSystemCommand(&.{
+        "zig-out/bin/MetalForgeDomApp", "--verify-shots", "zig-out/dom_app_shots",
+    });
+    verify_dom_app_cmd.step.dependOn(&dom_app_cmd.step);
+
+    const verify_dom_app_step = b.step("verify-dom-app", "Build and capture Retina GPU snapshots of the Pure-C11 MetalForgeDomApp");
+    verify_dom_app_step.dependOn(&verify_dom_app_cmd.step);
+
+    // 7. Full end-to-end verification: Zig tests + 19 C/ObjC tests + Showcase + Companion + Pure-C11 DomApp GPU snapshots
+    const verify_all_step = b.step("verify-all", "Run Zig tests, 19 C/ObjC tests, and Showcase + Companion + DomApp GPU verification");
     verify_all_step.dependOn(test_step);
     verify_all_step.dependOn(test_c_step);
     verify_all_step.dependOn(verify_step);
     verify_all_step.dependOn(verify_companion_step);
+    verify_all_step.dependOn(verify_dom_app_step);
 }

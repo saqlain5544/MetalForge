@@ -8,12 +8,13 @@ Build almost any desktop application — web-grade SaaS dashboards, DAWs, vector
 
 ## MetalForge v6.0.0 Production Highlights
 
-- **Unified Zero-GC DOM API (`395` `mf_dom_*` APIs + `18` `<mf-*>` Native Elements — `src/dom.zig` + `src/dom_tools.zig` + `include/mf_dom.h` + `include/mf_dom_tools.h` + `src/mf_dom_metal.m`)** — Author entire native Metal applications — layouts, springs/keyframes, OKLCH themes, reactive signals, spatial BVH, XPBD physics, particles/ripples, GPU canvas, SVG, charts/FFT, DAG node-graphs, code editor, 48kHz audio DSP, and VoiceOver — purely through one cohesive `mf_dom_*` & `<mf-*>` surface with zero GC, zero JavaScript, and **6.8×–36.3× smaller memory footprint**:
-  - **Compact Pooled Memory Architecture**: Tiered 64 B / 512 B slab `MfDom` (**`15.44 MB → 589 KB` (`575.7 KiB`)**, `26.8×` smaller; `DomNode` `5,520 B → 152 B`, `36.3×` smaller; lazy `CssAnimator`; 32-slot zero-leak tool attachment registry; 64-slot dirty-only reactive signal bindings), refcounted COW style-interned `MfCssTree` (**`8.26 MB → 347 KB`**, `25.0×` smaller), sparse 103-op `SubProp` bytecode `MfCssStyleSheet` (**`527 KB → 77 KB`**, `6.8×` smaller), and pooled `MfCssAnimator` (**`3.97 MB → 232 KB`**, `18.0×` smaller) with compile-time `MF_CSS_STATIC_ASSERT` C/Zig ABI locks.
-  - **18 Declarative `<mf-*>` Native GPU/DSP Elements (`43..60`)**: Drop `<mf-svg>`, `<mf-canvas>`, `<mf-chart>`, `<mf-spectrum>`, `<mf-oscilloscope>`, `<mf-node-graph>`, `<mf-code-editor>`, `<mf-color-wheel>`, `<mf-xpbd>`, `<mf-particles>`, `<mf-split-pane>`, `<mf-virtual-list>`, `<mf-perf-hud>`, `<mf-safety-badge>`, `<mf-modal>`, `<mf-drawer>`, `<mf-toast>`, and `<mf-palette>` straight into HTML + CSS Grid with lazy DOM-owned zero-leak auto-creation or external C tool attachment (`mf_dom_set_node_data` + `mf_dom_*_dtor`).
-  - **Single-Pass HTML & CSS Parsers + Programmatic Builders**: Parse `<style>` sheets (`var(--token)`, `calc()`/`min()`/`max()`/`clamp()`, nested `@media`, `@keyframes`, `:hover`/`:active`/`:focus`) and declarative HTML, OR construct layouts, C1 spring transitions, `@keyframes`, OKLCH seed themes (`--mf-*` + `--mf-tone-50..950`), signal bindings, and VoiceOver trees directly in C/Zig via `mf_dom_set_grid_layout`, `mf_dom_spring_transition`, `mf_dom_apply_oklch_seed`, `mf_dom_bind_signal_*`, and `mf_dom_sync_a11y`.
+- **Unified Zero-GC DOM API & Pure-C11 App Runner (`423` `mf_dom_*` APIs + `18` `<mf-*>` Native Elements — `src/dom.zig` + `src/dom_tools.zig` + `include/mf_dom.h` + `include/mf_dom_tools.h` + `include/mf_dom_app.h` + `src/mf_dom_metal.m` + `src/mf_dom_app.m`)** — Author entire native macOS Metal desktop applications in **100% pure C11 / C++17 / Zig / Objective-C** — layouts, springs/keyframes, OKLCH themes, reactive signals, spatial BVH, XPBD physics, particles/ripples, GPU canvas, SVG, charts/FFT, DAG node-graphs, code editor, 48kHz audio DSP, and VoiceOver — purely through one cohesive `mf_dom_*` & `<mf-*>` surface with zero Objective-C boilerplate, zero GC, zero JavaScript, and **6.6×–36.3× smaller memory footprint**:
+  - **Pure-C11 Native App Runtime (`mf_dom_app_run` & `mf_dom_app_render_snapshot`)**: Ship a 120Hz native macOS Metal desktop window with 0% idle sleep, live KVO Dark/Light tracking, CoreAudio DSP, VoiceOver accessibility, reactive signals, chord keymaps, and offscreen Retina PNG regression testing from a single pure-C11 file (see flagship [`examples/dom_app/main.c`](examples/dom_app/main.c)).
+  - **Compact Pooled Memory Architecture**: Tiered 64 B / 512 B slab `MfDom` (**`15.44 MB → 591 KB` (`577.7 KiB`)**, `26.7×` smaller; `DomNode` `5,520 B → 152 B`, `36.3×` smaller; lazy `CssAnimator`; 32-slot zero-leak tool attachment registry; 64-slot dirty-only reactive signal bindings), refcounted COW style-interned `MfCssTree` (**`8.26 MB → 347 KB`**, `25.0×` smaller), sparse 103-op `SubProp` bytecode + combinator `MfCssStyleSheet` (**`527 KB → 79 KB`**, `6.6×` smaller), and pooled `MfCssAnimator` (**`3.97 MB → 232 KB`**, `18.0×` smaller) with compile-time `MF_CSS_STATIC_ASSERT` C/Zig ABI locks.
+  - **18 Declarative `<mf-*>` Native GPU/DSP Elements (`43..60`)**: Drop `<mf-svg>`, `<mf-canvas>` (live attr sync + pinch-to-zoom + undo/redo), `<mf-chart>`, `<mf-spectrum>`, `<mf-oscilloscope>`, `<mf-node-graph>` (node drag + bidirectional Bezier port wiring), `<mf-code-editor>` (caret/selection, clipboard, undo/redo, momentum scroll), `<mf-color-wheel>`, `<mf-xpbd>`, `<mf-particles>`, `<mf-split-pane>`, `<mf-virtual-list>`, `<mf-perf-hud>`, `<mf-safety-badge>`, `<mf-modal>` & `<mf-drawer>` (Escape/scrim dismiss), `<mf-toast>`, and `<mf-palette>` (Spotlight fuzzy search) straight into HTML + CSS Grid with lazy DOM-owned zero-leak auto-creation or external C tool attachment.
+  - **Web-Parity CSS Selectors, Ergonomic DOM Mutation & Programmatic Builders**: Parse `<style>` sheets with multi-level combinators (`A B`, `A > B`), structural pseudo-classes (`:first-child`, `:last-child`, `:nth-child(...)`, `:empty`), `:not(...)`, `[attr]`/`[attr="val"]`, `var(--token)`, `calc()`/`min()`/`max()`/`clamp()`, nested `@media`, `@keyframes`, and `:hover`/`:active`/`:focus` (with ancestor-hover invalidation); manipulate trees cleanly with `mf_dom_clear_children`, `mf_dom_set_inner_html(_cstr)`, `mf_dom_clone_node`, `mf_dom_matches`, `mf_dom_closest`, and `mf_dom_scroll_into_view`; or build layouts, springs, OKLCH themes, signal bindings, and VoiceOver trees directly in C/Zig.
   - **Automatic Overflow Wrapping & Container Reflow**: Knuth-Plass dynamic-programming optimal line breaking (`pre`/`pre-wrap`/`pre-line` + automatic word and UTF-8 grapheme-cluster mid-word breaking), inline-block flow wrapping, justified spacing, `-webkit-line-clamp` + ellipsis, and analytical wavy/dashed/dotted/double `text-decoration` via CoreText + VRAM-capped 16 MB LRU Retina texture cache with tight-fit LTR textures.
-  - **W3C Event Runtime & Embedded `MFDomHost`**: Capture/target/bubble pointer, Force Touch pressure, scroll-chaining, focus, and keyboard dispatch directly into pure Zig/C callbacks (`mf_dom_on`), plus compound/comma `querySelectorAll`. `MFDomHost` works standalone or embedded inside any sub-rectangle (`updateAndRenderInRect:dark:dt:time:` with hardware scissor clipping, live Dark/Light `@media` sync, `purgeCaches`, `unregisterImageForName:`, and phase/momentum-aware trackpad scroll latching). See the **[Unified DOM Developer Guide & Cookbook](docs/DOM_API_GUIDE.md)**.
+  - **W3C Event Runtime, Momentum Scroll, Auto-Cursor & Embedded `MFDomHost`**: Capture/target/bubble pointer, Force Touch pressure, pinch-to-zoom (`handleMagnify:at:`), 16-slot `MfScrollPhysics` momentum scroll (1:1 trackpad + rubber-band elasticity settling to 0% idle), automatic `mf_cursor_set` cursor adaptation (`activeCursor`), focus, and keyboard dispatch directly into pure Zig/C callbacks (`mf_dom_on`). `MFDomHost` works standalone, via `mf_dom_app_run`, or embedded inside any sub-rectangle (`updateAndRenderInRect:dark:dt:time:`). See the **[Unified DOM Developer Guide & Cookbook](docs/DOM_API_GUIDE.md)**.
 - **General CSS Styling, Grid Level 2 & Lazy Instanced Metal GPU Pipeline (`src/css*.zig` + `include/mf_css.h` + `src/mf_css_metal.m` + `src/mf_shaders.metal`)**:
   - **CSS Grid Level 2 & Positioning**: `minmax()`, `repeat()`, W3C §7.2.3.2 `auto-fit`/`auto-fill`, iterative `fr` water-filling (§11.7.1), `span`, explicit/dense placement, `aspect-ratio`, Retina pixel snapping (**512-node Grid solve in ~146 µs/frame**), plus `static`/`relative`/`absolute`/`fixed`/`sticky` stacking contexts.
   - **Lazy Grow-on-Demand Metal Pools & Instanced CSS Batching (`src/mf_metal.m`, `src/mf_css_metal.m`, `src/mf_shaders.metal`)**: Triple-buffered MTLBuffers start at **0 B** (`12.2 MB → 0 B` at init; `64.0 KB` in full CSS showcase, `-99.5%`), lazy Glyph Atlas (`-6.33 MB`), lazy 2D vector queues (`-6.27 MB`), grow-on-demand CSS queues (`-3.4 MB`), lazy Dual-Kawase blur targets (`~21.5 MB` @ 2560×1600 auto-released after 120 idle frames / `releaseUnusedTargets`), lazy `MFUICtx` scratch buffers (`~1.52 MB → 0 B` upfront), and shared `_cssBuf[slot]` instanced CSS batching (**25 CSS boxes in 2 draw calls**, `test_css_render` `31 → 23` draw calls, `0.38 ms` CPU encode).
@@ -56,7 +57,7 @@ Build almost any desktop application — web-grade SaaS dashboards, DAWs, vector
 | Capability | MetalForge v6.0.0 | GPUI (Zed) | Tauri v2 (WebView) |
 |---|---|---|---|
 | **Core Stack** | Zig 0.17 + ARM64 NEON ASM + ObjC + Metal (zero deps) | Rust + Metal / Vulkan / DX12 | Rust backend + WKWebView (HTML/CSS/JS) |
-| **Declarative Web UI & Layout** | **Unified Zero-GC DOM (`395` `mf_dom_*` APIs + `18` `<mf-*>` native elements)** (`589 KB` arena, `152 B` node), **CSS Grid L2** (**~146 µs / 512 nodes**), **Knuth-Plass auto-wrapping**, **3D projective transforms**, **instanced CSS batching**, **pure Zig/C events (0 B GC)** | Imperative Rust `div()` builder (Flexbox/Taffy) | Full browser engine (high RAM + JS GC pauses) |
+| **Declarative Web UI & Layout** | **Unified Zero-GC DOM (`423` `mf_dom_*` APIs + `18` `<mf-*>` native elements + pure-C11 `mf_dom_app_run`)** (`591 KB` arena, `152 B` node), **CSS Grid L2 + combinators/structural/attr selectors** (**~146 µs / 512 nodes**), **Knuth-Plass auto-wrapping**, **3D projective transforms**, **instanced CSS batching**, **pure Zig/C events (0 B GC)** | Imperative Rust `div()` builder (Flexbox/Taffy) | Full browser engine (high RAM + JS GC pauses) |
 | **Perceptual Color & Shaders** | **Björn Ottosson OKLCH + Halley gamut clip** (**11.98 M ops/s**), **APCA-W3 & WCAG 2.1**, **GPU Oklab gradients + Mode 15 OKLCH Wheel** | sRGB/HSLA tokens | CSS `oklch()` (browser layout/repaint cost) |
 | **ARM64 Hardware Acceleration** | **5 hand-tuned Mach-O ARM64 NEON ASM kernels** (**up to 132.4 GB/s**), **coalesced single-mmap 128B L2 allocators/deques**, **O(N) LSD Radix Sort** (**314.1 M pairs/s**) | Rust LLVM auto-vectorization | JS/WASM VM overhead |
 | **Geometry, Spatial & Physics** | Built-in **2D BVH** (**22.2 µs build / 72 ns query / 115 ns raycast**), **Shewchuk `orient2d`**, **Convex Hull**, **RDP**, **One-Euro Filter**, **XPBD** (**1.41 µs/step**) | External crates | JS physics/geometry libs (GC pauses) |
@@ -97,7 +98,7 @@ Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all
 | `[21]` | **Flat 2D BVH (1,000 items)** | 1,000 builds, 50,000 rect queries, 50,000 slab raycasts | **22.17 µs build** · **72 ns query** · **115 ns raycast** | 0.072 µs / 0.115 µs |
 | `[22]` | **XPBD 2D Elastic Physics** | 16-link pinned chain × 8 substeps × 20,000 steps | **710,604 steps/s** | **1.41 µs / step** |
 | `[CSS]` | **CSS Grid Level 2 + 3D Mat4 SLERP** | 512-node COW-interned Grid (`347 KB` tree) + Thomas 3D SLERP | **6,863 solves/s** · **9.0 M SLERP/s** | **145.7 µs / solve** · **0.11 µs / op** |
-| `[DOM]` | **Retained HTML/CSS DOM + CoreText Wrap** | `MFDomHost` app (`589 KB` base, ~598 KB @ 201 nodes, 54 draws, `0.39 ms` encode) | **7,369 dirty solves/s** · **250 M clean/s** | **135.7 µs dirty** · **0.004 µs clean** |
+| `[DOM]` | **Retained HTML/CSS DOM + CoreText Wrap** | `MFDomHost` app (`591 KB` base, ~600 KB @ 201 nodes, 54 draws, `0.39 ms` encode) | **7,369 dirty solves/s** · **250 M clean/s** | **135.7 µs dirty** · **0.004 µs clean** |
 
 ---
 
@@ -107,10 +108,16 @@ Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all
 - macOS on Apple Silicon (`arm64`)
 - [Zig 0.17.0+](https://ziglang.org/) and macOS Command Line Tools (`clang`, `libtool`)
 
-### Build, Verify, Benchmark & Launch Studio
+### Build, Verify, Benchmark & Launch Studio / Pure-C11 Pulse App
 ```bash
-# Run everything: Zig unit tests + all 18 C/ObjC suites (-Werror) + Showcase & 16 Studio Retina GPU snapshots
+# Run everything: Zig unit tests + all 19 C/ObjC suites (-Werror) + Showcase, 16 Studio & 2 Pure-C11 DomApp Retina GPU snapshots
 zig build verify-all -Doptimize=ReleaseFast
+
+# Build and launch the 100% pure-C11 MetalForge Pulse DOM desktop app (ZERO Objective-C!)
+zig build dom-app -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeDomApp
+
+# Headless offscreen Retina GPU snapshot verification for Pure-C11 MetalForgeDomApp (2 Retina PNGs)
+zig build verify-dom-app -Doptimize=ReleaseFast
 
 # Build and launch MetalForge Studio (9-tab interactive native macOS companion app, incl. Tab 9 HTML+CSS & <mf-*> Tools)
 zig build companion -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeStudio
@@ -121,7 +128,7 @@ zig build verify-companion -Doptimize=ReleaseFast
 # Build and launch the interactive Showcase app
 zig build showcase -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeShowcase
 
-# Run all 18 C/ObjC integration test suites (clang -O2 -Wall -Wextra -Werror)
+# Run all 19 C/ObjC integration test suites (clang -O2 -Wall -Wextra -Werror)
 zig build test-c
 
 # Run all ReleaseFast core microbenchmarks
@@ -133,7 +140,7 @@ make lib
 
 ### Installing & Consuming via `make install` + `pkg-config`
 
-MetalForge v6.0.0 installs its unified static archive (`libmetalforge.a`), all 29 headers (`include/metalforge/*.h`, including `mf_dom_tools.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
+MetalForge v6.0.0 installs its unified static archive (`libmetalforge.a`), all 30 headers (`include/metalforge/*.h`, including `mf_dom_tools.h` and `mf_dom_app.h`), and a `pkg-config` descriptor (`metalforge.pc` generated from `metalforge.pc.in`):
 
 ```bash
 # Install to /usr/local (override PREFIX or DESTDIR as needed)
@@ -204,8 +211,41 @@ mf.audio.setReverb(0.75, 0.35, 0.28);
 mf.audio.playPluck(60.0, 0.25, 0.72, -0.2, 0.55);
 ```
 
+### Pure-C11 Native macOS Metal Desktop App (`mf_dom_app_run` — Zero Objective-C)
+Launch a full 120Hz Apple Silicon Metal window with declarative HTML + CSS Grid, OKLCH themes, live Dark/Light tracking, VoiceOver accessibility, and 0% idle sleep in pure C11:
+```c
+#include <metalforge.h>
+
+static void on_click(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)e;
+    mf_dom_set_text_cstr(dom, mf_dom_get_by_id(dom, "msg"), "Zero ObjC. Zero JS. 120Hz Metal!");
+    mf_dom_app_toast((MfDomApp *)ud, "Hello from pure C11", 0x38BDF8u, 2.0f);
+}
+
+static void on_mount(MfDomApp *app, MfDom *dom, void *ud) {
+    (void)ud;
+    mf_dom_apply_oklch_seed(dom, 250.0f, 0.22f, mf_dom_app_is_dark_mode(app), MF_STYLE_LIQUID_GLASS);
+    mf_dom_mount_html_cstr(dom, MF_DOM_INVALID,
+        "<main style='display:grid; gap:12px; padding:24px; background:var(--mf-bg); height:100%;'>"
+        "  <h1>MetalForge Pure-C11</h1>"
+        "  <p id='msg'>Click below to trigger a native C11 event + toast.</p>"
+        "  <button id='go'>Launch</button>"
+        "</main>");
+    mf_dom_on(dom, mf_dom_get_by_id(dom, "go"), MF_EVT_CLICK, on_click, app);
+}
+
+int main(void) {
+    MfDomAppConfig cfg = mf_dom_app_config_default("MetalForge App", 720.0f, 420.0f);
+    cfg.on_mount = on_mount;
+    return mf_dom_app_run(&cfg);
+}
+```
+```bash
+clang -std=c11 -O3 -arch arm64 -Wall -Wextra -Werror app.c $(pkg-config --cflags --libs metalforge) -lm -o app && ./app
+```
+
 ### Using in an Objective-C / Metal Project (Unified DOM & `<mf-*>` Native Elements)
-Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 24 C headers — including `mf_version.h`, `mf_css.h`, `mf_dom.h`, `mf_dom_tools.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h` under `__OBJC__`):
+Link `libmetalforge.a` (or `$(pkg-config --cflags --libs metalforge)`) and `#import <metalforge.h>` (which includes all 25 C headers — including `mf_version.h`, `mf_css.h`, `mf_dom.h`, `mf_dom_tools.h`, `mf_dom_app.h`, `mf_oklch.h`, `mf_geom.h`, `mf_simd.h`, `mf_memory.h`, `mf_concurrent.h`, `mf_canvas.h`, `mf_svg.h`, `mf_charts.h`, `mf_style.h`, `mf_audio.h`, `mf_flexbox.h`, `mf_reactive.h`, and `mf_text_buffer.h` — plus `mf_metal.h`, `mf_ui.h`, `mf_css_metal.h`, and `mf_dom_metal.h` under `__OBJC__`):
 ```objc
 // Runtime ABI check + optional lock-free safety fault hook
 NSCAssert(mf_dom_abi_is_compatible(), @"MetalForge ABI mismatch");

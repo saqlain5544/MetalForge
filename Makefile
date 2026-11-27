@@ -14,7 +14,7 @@ FRAMEWORKS  = -framework Cocoa -framework Metal -framework MetalKit -framework Q
 BUILD_DIR   = build
 OBJC_OBJS   = $(BUILD_DIR)/mf_shaders_inc.o $(BUILD_DIR)/mf_audio_mac.o \
               $(BUILD_DIR)/mf_platform.o $(BUILD_DIR)/mf_metal.o $(BUILD_DIR)/mf_css_metal.o \
-              $(BUILD_DIR)/mf_dom_metal.o $(BUILD_DIR)/mf_ui.o
+              $(BUILD_DIR)/mf_dom_metal.o $(BUILD_DIR)/mf_dom_app.o $(BUILD_DIR)/mf_ui.o
 ZIG_SRCS    = src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig \
               src/concurrent.zig src/comptime_kit.zig src/a11y.zig src/layout.zig \
               src/audio.zig src/audio_codec.zig src/simd.zig src/telemetry.zig \
@@ -28,6 +28,7 @@ ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
 SHOWCASE    = zig-out/bin/MetalForgeShowcase
 COMPANION   = zig-out/bin/MetalForgeStudio
+DOM_APP     = zig-out/bin/MetalForgeDomApp
 
 TEST_C_BINS = $(BUILD_DIR)/test_math $(BUILD_DIR)/test_anim $(BUILD_DIR)/test_audio \
               $(BUILD_DIR)/test_memory_concurrent $(BUILD_DIR)/test_a11y_layout \
@@ -36,10 +37,11 @@ TEST_C_BINS = $(BUILD_DIR)/test_math $(BUILD_DIR)/test_anim $(BUILD_DIR)/test_au
               $(BUILD_DIR)/test_canvas $(BUILD_DIR)/test_oklch \
               $(BUILD_DIR)/test_geom_physics $(BUILD_DIR)/test_css $(BUILD_DIR)/test_dom \
               $(BUILD_DIR)/test_dom_tools \
-              $(BUILD_DIR)/test_ui_input $(BUILD_DIR)/test_css_render $(BUILD_DIR)/test_dom_render
+              $(BUILD_DIR)/test_ui_input $(BUILD_DIR)/test_css_render $(BUILD_DIR)/test_dom_render \
+              $(BUILD_DIR)/test_dom_app
 BENCH_BIN   = $(BUILD_DIR)/bench_core
 
-.PHONY: all lib showcase companion test test-c bench install uninstall clean
+.PHONY: all lib showcase companion dom-app test test-c bench install uninstall clean
 
 all: lib showcase companion
 
@@ -67,6 +69,9 @@ $(BUILD_DIR)/mf_css_metal.o: src/mf_css_metal.m include/mf_css_metal.h include/m
 $(BUILD_DIR)/mf_dom_metal.o: src/mf_dom_metal.m include/mf_dom_metal.h include/mf_dom.h include/mf_css_metal.h include/mf_metal.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
+$(BUILD_DIR)/mf_dom_app.o: src/mf_dom_app.m include/mf_dom_app.h include/mf_dom_metal.h include/mf_dom.h include/mf_metal.h include/mf_platform.h include/mf_audio.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
+
 $(BUILD_DIR)/mf_ui.o: src/mf_ui.m include/mf_ui.h include/mf_metal.h include/mf_utf8.h include/mf_audio.h include/mf_canvas.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) $(OBJC) -c $< -o $@
 
@@ -80,6 +85,9 @@ showcase: $(ZIG_LIB)
 
 companion: $(ZIG_LIB)
 	$(ZIG) build companion -Doptimize=ReleaseFast
+
+dom-app: $(ZIG_LIB)
+	$(ZIG) build dom-app -Doptimize=ReleaseFast
 
 test:
 	$(ZIG) build verify -Doptimize=ReleaseFast
@@ -136,6 +144,9 @@ $(BUILD_DIR)/test_css_render: tests/test_css_render.m include/mf_css_metal.h inc
 	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
 
 $(BUILD_DIR)/test_dom_render: tests/test_dom_render.m include/mf_dom_metal.h include/mf_dom.h include/mf_css_metal.h include/mf_metal.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
+
+$(BUILD_DIR)/test_dom_app: tests/test_dom_app.m include/mf_dom_app.h include/mf_dom_metal.h include/mf_dom.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)
 	$(CC) $(TEST_CFLAGS) $(OBJC) $< $(OBJC_OBJS) $(ZIG_LIB) $(FRAMEWORKS) -lm -o $@
 
 test-c: $(TEST_C_BINS)

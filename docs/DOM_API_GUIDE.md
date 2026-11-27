@@ -7,11 +7,11 @@ Build complete, production-grade native macOS Apple Silicon applications — Saa
 ## Table of Contents
 
 1. [Overview, Architecture & Headers](#1-overview-architecture--headers)
-2. [Quickstart: Standalone, Embedded Sub-Rect & Pure C/Zig](#2-quickstart-standalone-embedded-sub-rect--pure-czig)
-3. [Building Layouts: CSS Grid L2, Typography & Programmatic Builders](#3-building-layouts-css-grid-l2-typography--programmatic-builders)
+2. [Quickstart: Pure-C11 App Runner (`mf_dom_app_run`), Standalone, Embedded & Headless](#2-quickstart-pure-c11-app-runner-mf_dom_app_run-standalone-embedded--headless)
+3. [Building Layouts: CSS Grid L2, Selectors, Typography & Programmatic Builders](#3-building-layouts-css-grid-l2-selectors-typography--programmatic-builders)
 4. [Building Animations, 3D Transforms & Native Physics/Motion](#4-building-animations-3d-transforms--native-physicsmotion)
 5. [OKLCH Color, Any-Style Themes & Custom Properties](#5-oklch-color-any-style-themes--custom-properties)
-6. [Events, Reactive Signals, Chord Keymaps & VoiceOver Accessibility](#6-events-reactive-signals-chord-keymaps--voiceover-accessibility)
+6. [Events, DOM Queries/Mutation, Reactive Signals, Chord Keymaps & VoiceOver](#6-events-dom-queriesmutation-reactive-signals-chord-keymaps--voiceover)
 7. [Complete `<mf-*>` Native Element Catalog (All 18 Tags: `43..60`)](#7-complete-mf--native-element-catalog-all-18-tags-4360)
 8. [Unified `mf_dom_*` Native Tool Reference (All 287 Tool APIs)](#8-unified-mf_dom_-native-tool-reference-all-287-tool-apis)
 9. [Memory, Performance & Zero-Leak Checklist](#9-memory-performance--zero-leak-checklist)
@@ -22,22 +22,24 @@ Build complete, production-grade native macOS Apple Silicon applications — Saa
 
 MetalForge v6.0.0 unifies every subsystem in the framework under a single cohesive DOM surface:
 
-- **395 unique `mf_dom_*` functions** with **zero symbol collisions**:
-  - **108 core DOM APIs** in [`include/mf_dom.h`](../include/mf_dom.h) (`src/dom.zig`): lifecycle, CSS/HTML parsing, tree manipulation, interactive controls, W3C event bubbling & synthetic `mf_dom_emit`, CSS Grid L2 layout, 32-slot zero-leak node attachments, programmatic layout builders, spring/keyframe animations, OKLCH/Any-Style themes, 64-slot reactive signal bindings, and VoiceOver accessibility sync.
+- **423 unique `mf_dom_*` functions** with **zero symbol collisions**:
+  - **115 core DOM APIs** in [`include/mf_dom.h`](../include/mf_dom.h) (`src/dom.zig`): lifecycle, CSS/HTML parsing (with CSS combinators, structural/attribute/`:not(...)` selectors), tree mutation & cloning (`clear_children`, `set_inner_html`, `clone_node`), selector matching & scrolling (`matches`, `closest`, `scroll_into_view`), interactive controls, W3C event bubbling & synthetic `mf_dom_emit`, CSS Grid L2 layout, 32-slot zero-leak node attachments, programmatic layout builders, spring/keyframe animations, OKLCH/Any-Style themes, 64-slot reactive signal bindings, and VoiceOver accessibility sync.
   - **287 unified tool & subsystem APIs** in [`include/mf_dom_tools.h`](../include/mf_dom_tools.h) (`src/dom_tools.zig`, 76 Zig C-ABI exports + 211 zero-overhead C `static inline` facades): 2D BVH spatial index, XPBD physics, GPU particles/ripples/shake, GPU drawing canvas, DAG node-graph, gap-buffer code editor, SVG parser/tessellator, charts/LTTB/FFT, reactive signal store, 48kHz multi-bus audio DSP + live spectrum, OKLCH/Any-Style math, chord keymaps, virtual list/split-pane math, profiler/safety auditor, 128B memory pools, lock-free concurrency/radix/scans, ARM64 NEON SIMD, computational geometry/One-Euro filter, statistical math, UTF-8 BiDi/clusters, and macOS platform helpers.
+  - **21 pure-C11 native macOS application runtime APIs** in [`include/mf_dom_app.h`](../include/mf_dom_app.h) (`src/mf_dom_app.m`): launch a complete 120Hz Apple Silicon Metal window (`mf_dom_app_run`) or headless Retina PNG snapshot (`mf_dom_app_render_snapshot`) from pure C11/C++17 with **zero Objective-C boilerplate**, automatic KVO Dark/Light tracking, CoreAudio DSP, VoiceOver sync, signal sync, owned GPU image lifecycle, chord keymaps, toasts, and `<mf-chart>`/`<mf-particles>` helpers.
 - **61 semantic & native element tags (`MfDomTag` `0..60`)**, including **18 `<mf-*>` native tool & overlay elements (`43..60`)** rendered directly by Metal GPU pipelines inside `MFDomHost`.
-- **Zero-bloat compact memory footprint**: `sizeof(DomNode) == 152 B` and base `sizeof(MfDom) == 589,488 B` (`575.7 KiB`) for up to `MF_DOM_MAX_NODES = 512` nodes, backed by reusable 64 B / 512 B NUL-terminated slabs, a lazy `MfCssAnimator` (allocated only when transitions or `@keyframes` are used), a 32-slot attachment table (`MF_DOM_MAX_ATTACHMENTS = 32`), and a 64-slot signal-binding table (`MF_DOM_MAX_SIGNAL_BINDINGS = 64`).
+- **Zero-bloat compact memory footprint**: `sizeof(DomNode) == 152 B` and base `sizeof(MfDom) == 591,536 B` (`577.7 KiB`) for up to `MF_DOM_MAX_NODES = 512` nodes, backed by reusable 64 B / 512 B NUL-terminated slabs, a `79,376 B` (`77.5 KiB`) sparse-bytecode `MfCssStyleSheet`, a lazy `MfCssAnimator` (allocated only when transitions or `@keyframes` are used), a 32-slot attachment table (`MF_DOM_MAX_ATTACHMENTS = 32`), and a 64-slot signal-binding table (`MF_DOM_MAX_SIGNAL_BINDINGS = 64`).
 
 ### Header Includes & Zero-Link Platform Guarantees
 
 ```c
-/* Umbrella header (recommended): brings in all 24 C headers including mf_dom.h & mf_dom_tools.h,
- * plus mf_metal.h, mf_ui.h, mf_css_metal.h, and mf_dom_metal.h automatically under __OBJC__. */
+/* Umbrella header (recommended): brings in all 25 C headers including mf_dom.h, mf_dom_tools.h,
+ * and mf_dom_app.h, plus mf_metal.h, mf_ui.h, mf_css_metal.h, and mf_dom_metal.h under __OBJC__. */
 #include <metalforge.h>
 
 /* Or include only the DOM headers in pure C / C++17 projects: */
 #include <mf_dom.h>
 #include <mf_dom_tools.h>
+#include <mf_dom_app.h>
 ```
 
 > **Zero-link guarantee for pure-C / headless binaries:** macOS AppKit (`mf_dom_platform_*`) and CoreAudio (`mf_dom_audio_init` / `mf_dom_audio_shutdown`) wrappers in `include/mf_dom_tools.h` are `static inline`, so pure-C binaries link cleanly against `libmetalforge_zig.a -lm` without Cocoa or AudioToolbox unless those platform calls are invoked.
@@ -59,9 +61,45 @@ if (!mf_dom_abi_is_compatible()) {
 
 ---
 
-## 2. Quickstart: Standalone, Embedded Sub-Rect & Pure C/Zig
+## 2. Quickstart: Pure-C11 App Runner (`mf_dom_app_run`), Standalone, Embedded & Headless
 
-MetalForge's DOM runtime supports three integration patterns using the exact same HTML, CSS, and C/Zig callback code.
+MetalForge's DOM runtime supports four integration patterns using the exact same HTML, CSS, and C/Zig callback code.
+
+### 2.0 10-Line Pure-C11 Native macOS Metal App (`mf_dom_app_run`)
+
+Write a complete, 120Hz native macOS Metal desktop app in **100% pure C11 or C++17** with **zero Objective-C**:
+
+```c
+#include <metalforge.h>
+
+static void on_click(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)e;
+    mf_dom_set_text_cstr(dom, mf_dom_get_by_id(dom, "msg"), "Zero ObjC. Zero JS. 120Hz Metal!");
+    mf_dom_app_toast((MfDomApp *)ud, "Triggered from pure C11", 0x38BDF8u, 2.2f);
+}
+
+static void on_mount(MfDomApp *app, MfDom *dom, void *ud) {
+    (void)ud;
+    mf_dom_apply_oklch_seed(dom, 245.0f, 0.22f, mf_dom_app_is_dark_mode(app), MF_STYLE_LIQUID_GLASS);
+    mf_dom_mount_html_cstr(dom, MF_DOM_INVALID,
+        "<main style='display:grid; gap:12px; padding:24px; background:var(--mf-bg); height:100%;'>"
+        "  <h1>MetalForge Pure-C11 App</h1>"
+        "  <p id='msg'>Ready — automatic Dark/Light tracking, VoiceOver, and 0% idle sleep.</p>"
+        "  <button id='go'>Say Hello</button>"
+        "</main>");
+    mf_dom_on(dom, mf_dom_get_by_id(dom, "go"), MF_EVT_CLICK, on_click, app);
+}
+
+int main(void) {
+    MfDomAppConfig cfg = mf_dom_app_config_default("Hello MetalForge", 720.0f, 420.0f);
+    cfg.on_mount = on_mount;
+    return mf_dom_app_run(&cfg);
+}
+```
+
+- **Compile & link against installed `libmetalforge.a`**: `clang -std=c11 -O3 -arch arm64 -Wall -Wextra -Werror app.c $(pkg-config --cflags --libs metalforge) -lm -o app && ./app`
+- **Headless Retina PNG visual regression**: Call `mf_dom_app_render_snapshot(&cfg, "shot.png", 8, 1.0f / 60.0f)` to render any pure-C11 app offscreen at 2× Retina with zero leaks.
+- **Full flagship pure-C11 reference app**: See [`examples/dom_app/main.c`](../examples/dom_app/main.c) (**MetalForge Pulse** — zero Objective-C; OKLCH live theme + `<mf-color-wheel>`, `<mf-svg>`, `<mf-chart>` sparkline & donut, `<mf-xpbd>` + `<mf-particles>`, `<mf-code-editor lang="zig">`, `<mf-safety-badge>`, `<mf-perf-hud>`, `MfSignalStore`, Karplus-Strong audio pluck, `MfKeymap`, toasts, and `--verify-shots`). Build and run it with `zig build dom-app -Doptimize=ReleaseFast && ./zig-out/bin/MetalForgeDomApp` or verify its Retina snapshots via `zig build verify-dom-app -Doptimize=ReleaseFast`.
 
 ### 2.1 Standalone `MFDomHost` (Full-Window Metal App)
 
@@ -201,15 +239,21 @@ int main(void) {
 
 ---
 
-## 3. Building Layouts: CSS Grid L2, Typography & Programmatic Builders
+## 3. Building Layouts: CSS Grid L2, Selectors, Typography & Programmatic Builders
 
-### 3.1 Declarative HTML + CSS Grid Level 2
+### 3.1 Declarative HTML + CSS Grid Level 2 & Web-Parity Selectors
 
-MetalForge ships a full W3C CSS Grid Level 2 solver (`src/css_grid.zig`) solving a 512-node grid in **~146 µs/frame**:
+MetalForge ships a full W3C CSS Grid Level 2 solver (`src/css_grid.zig`) solving a 512-node grid in **~146 µs/frame**, backed by a compact `79,376 B` (`77.5 KiB`) zero-GC stylesheet (`src/css_parser.zig`, `src/css_anim.zig`):
 
 - **Track templates**: `px`, `%`, `em`, `rem`, `vw`, `vh`, `auto`, `min-content`, `max-content`, `fr` (W3C §11.7.1 iterative water-filling including `sum(fr) < 1`), `minmax(min, max)`, `repeat(N, ...)`, `repeat(auto-fit, minmax(220px, 1fr))` (W3C §7.2.3.2 collapsed-track gutter suppression), `repeat(auto-fill, ...)`, and `calc()` / `min()` / `max()` / `clamp()`.
 - **Placement & sizing**: Explicit `grid-column` / `grid-row` line indices (positive or negative), `span N`, named grid areas (`mf_dom_add_grid_area`), `grid-auto-flow: row | column | dense`, `gap` / `row-gap` / `column-gap`, `align-items`, `justify-items`, `aspect-ratio`, and Retina physical-pixel snapping.
 - **Positioning & stacking contexts**: `position: static | relative | absolute | fixed | sticky` (sticky headers inside `<scroll>` containers work out of the box), `top`/`right`/`bottom`/`left`, and `z-index` stacking contexts.
+- **Web-Parity CSS Selectors (Zero Heap)**:
+  - **Multi-level combinators**: Descendant (`A B`) and direct-child (`A > B`) chains with full backtracking (e.g. `.sidebar > nav button.active`).
+  - **Structural pseudo-classes**: `:first-child`, `:last-child`, `:nth-child(odd | even | N | An+B)`, and `:empty`.
+  - **Negation pseudo-class**: `:not(.cls)`, `:not(tag)`, `:not(#id)`, `:not([attr])`, `:not([attr="val"])`, and `:not(:hover|:active|:focus|:disabled|:checked)`.
+  - **Attribute selectors**: `[disabled]`, `[open]`, `[checked]`, `[attr]`, and `[attr="val"]` (matches both live node attributes and boolean control states; `mf_dom_set_attr` / `mf_dom_remove_attr` automatically dirty layout/cascade).
+  - **Accurate hover invalidation**: Both subject-hover (`nav > button:hover`) and ancestor-hover (`.hover-card:hover > .title`) rules automatically trigger targeted re-cascade on hover enter/leave without dirtying unrelated frames.
 
 ```html
 <style>
@@ -233,6 +277,10 @@ MetalForge ships a full W3C CSS Grid Level 2 solver (`src/css_grid.zig`) solving
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     gap: 14px;
   }
+  .cards > .card:nth-child(odd) { background: var(--mf-surface); }
+  .cards > .card:not([disabled]):hover > .title { color: var(--mf-accent); }
+  .list > li:first-child { border-top-left-radius: 10px; border-top-right-radius: 10px; }
+  .list > li:last-child  { border-bottom-left-radius: 10px; border-bottom-right-radius: 10px; }
   .featured { grid-column: span 2; }
   .badge-pin { position: absolute; top: 10px; right: 10px; z-index: 5; }
 </style>
@@ -476,9 +524,9 @@ static void on_wheel_change(MfDom *dom, MfDomEvent *evt, void *ud) {
 
 ---
 
-## 6. Events, Reactive Signals, Chord Keymaps & VoiceOver Accessibility
+## 6. Events, DOM Queries/Mutation, Reactive Signals, Chord Keymaps & VoiceOver
 
-### 6.1 W3C Bubbling Events & CSS Selector Queries
+### 6.1 W3C Bubbling Events, CSS Selector Queries & Ergonomic DOM Mutation
 
 `mf_dom_on` attaches pure C/Zig callbacks (`MfDomEventFn`) to any DOM node for any of the 12 `MfDomEventKind` events:
 
@@ -488,7 +536,7 @@ static void on_wheel_change(MfDom *dom, MfDomEvent *evt, void *ud) {
 
 Events bubble from `evt->target_id` up through ancestors (`evt->current_target_id`). Set `evt->stop_propagation = true` to halt bubbling or `evt->prevent_default = true` to cancel default control behavior.
 
-You can also dispatch synthetic bubbling events directly from C/Zig or custom hosts using `mf_dom_emit` (used internally by `MFDomHost` to emit `MF_EVT_INPUT` when dragging `<mf-color-wheel>` hue or `<mf-split-pane>` ratios):
+You can also dispatch synthetic bubbling events directly from C/Zig or custom hosts using `mf_dom_emit` (used internally by `MFDomHost` to emit `MF_EVT_INPUT` when dragging `<mf-color-wheel>` hue or `<mf-split-pane>` ratios, and `MF_EVT_CHANGE` on `<mf-node-graph>` wiring or `<mf-modal>`/`<mf-drawer>` dismissal):
 
 ```c
 /* Bubbles a synthetic MfDomEvent from target_id up through its ancestors.
@@ -496,13 +544,35 @@ You can also dispatch synthetic bubbling events directly from C/Zig or custom ho
 bool ok = mf_dom_emit(dom, target_id, MF_EVT_INPUT, ptr_x, ptr_y, value_f32, false);
 ```
 
-Query nodes using `#id`, `.class`, `tag`, compound selectors (`button.cta.primary`), or comma-separated lists:
+Query, match, clone, replace subtrees, and scroll nodes using the full zero-GC selector & DOM mutation API:
+
+| Function | Purpose |
+|---|---|
+| `mf_dom_query_selector(dom, selector)` / `mf_dom_query_selector_all(...)` | Full web-parity CSS selectors: `#id`, `.class`, `tag`, compound, descendant (`A B`) & direct-child (`A > B`) combinators, `[attr]` / `[attr="val"]`, `:first-child`, `:last-child`, `:nth-child(...)`, `:empty`, `:not(...)`, and comma lists |
+| `mf_dom_matches(dom, node_id, selector)` | Returns `true` if `node_id` matches the full complex CSS selector |
+| `mf_dom_closest(dom, node_id, selector)` | Walks from `node_id` up through ancestors and returns the nearest matching node (ideal for delegated click handlers!) |
+| `mf_dom_clear_children(dom, node_id)` | Removes all children cleanly, firing nested attachment destructors and unbinding signals |
+| `mf_dom_set_inner_html(dom, node_id, html, len)` / `mf_dom_set_inner_html_cstr` | Clears existing children/text of `node_id` and mounts fresh declarative HTML inside it |
+| `mf_dom_clone_node(dom, node_id, deep)` | Zero-GC shallow/deep template clone (copies tag, classes, attrs, text, inline style, placeholder, control values; omits `id`, listeners, attachments, and signal bindings) |
+| `mf_dom_scroll_into_view(dom, node_id)` | Adjusts the nearest scrollable ancestor's `scroll_x`/`scroll_y` so `node_id`'s `border_box` is cleanly visible inside the container's `content_box` |
 
 ```c
-uint32_t tabs[16];
-uint32_t n = mf_dom_query_selector_all(dom, ".nav-tab, button.primary", tabs, 16);
-for (uint32_t i = 0; i < n; i++) {
-    mf_dom_on(dom, tabs[i], MF_EVT_CLICK, on_tab_click, ctx);
+/* Event delegation with mf_dom_closest + dynamic subtree updates & template cloning */
+static void on_list_click(MfDom *dom, MfDomEvent *evt, void *ud) {
+    (void)ud;
+    uint32_t row = mf_dom_closest(dom, evt->target_id, ".row-list > .row:not([disabled])");
+    if (row != MF_DOM_INVALID) {
+        mf_dom_scroll_into_view(dom, row);
+    }
+}
+
+uint32_t list = mf_dom_get_by_id(dom, "items");
+mf_dom_set_inner_html_cstr(dom, list,
+    "<div class='row' data-role='tpl'><span>Template Item</span></div>");
+uint32_t tpl = mf_dom_query_selector(dom, "#items > .row[data-role=\"tpl\"]");
+for (int i = 0; i < 4; i++) {
+    uint32_t copy = mf_dom_clone_node(dom, tpl, true);
+    mf_dom_append_child(dom, list, copy);
 }
 ```
 
@@ -651,7 +721,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
   ```html
   <mf-canvas id="draw" grid="true" style="height: 360px;"></mf-canvas>
   ```
-- **Attributes & Behavior**: `grid="true|false"`, `tool="pen|marker|glow|line|rect|ellipse|arrow|eraser|pan"`. Supports Force Touch pressure & velocity-pressure ink strokes, single-click dot stamping, infinite scroll-wheel zoom (`0.05×..64×`), pan, 8 layers, and O(1) undo/redo, tessellated into a single Metal draw call.
+- **Attributes & Behavior**: `grid="true|false"`, live synced `tool="pen|marker|glow|line|rect|ellipse|arrow|eraser|pan"`, `color`, and `brush-size`. Supports Force Touch pressure & velocity-pressure ink strokes, single-click dot stamping, infinite scroll-wheel & trackpad pinch-to-zoom (`handleMagnify:at:`, `0.05×..64×`), pan, 8 layers, and click-focused `Cmd+Z` / `Shift+Cmd+Z` O(1) undo/redo, tessellated into a single Metal draw call.
 - **C Attachment (DOM-owned)** & **`MFDomHost` Borrow**:
   ```c
   /* Option A (DOM-owned, zero-leak): DOM destroys `cv` automatically */
@@ -713,7 +783,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
   ```html
   <mf-node-graph id="dag" style="height: 300px;"></mf-node-graph>
   ```
-- **Behavior**: Renders bounded DAG nodes (up to 128), typed input/output ports (up to 256), and smooth cubic Bezier wires (`mf_dom_graph_sample_wire`) with interactive node dragging and cycle-free wiring (`mf_dom_graph_add_edge`).
+- **Behavior**: Renders bounded DAG nodes (up to 128), typed input/output ports (up to 256), and smooth cubic Bezier wires (`mf_dom_graph_sample_wire`). Supports interactive node dragging AND bidirectional port-to-port wire dragging with a smooth curved Bezier preview wire, compatible port snap highlight, cycle-free edge commit (`mf_dom_graph_add_edge`), and `MF_EVT_CHANGE` emission.
 - **C Attachment (DOM-owned)** or **`MFDomHost` Borrow (`attachNodeGraph:forNodeId:`)**:
   ```c
   MfNodeGraph *g = mf_dom_graph_create();
@@ -734,7 +804,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
   pub fn main() void {}
   </mf-code-editor>
   ```
-- **Attributes & Behavior**: `lang="zig|c|objc|metal|json|md|plain"`. Automatically seeds a lazy `MfTextBuffer` from the element's text content, draws line-number gutter, syntax-highlighted tokens (`mf_dom_editor_tokenize_line`), blinking caret, and accepts full keyboard editing/undo/redo when focused.
+- **Attributes & Behavior**: `lang="zig|c|objc|metal|json|md|plain"`. Automatically seeds a lazy `MfTextBuffer` from the element's text content, draws line-number gutter, syntax-highlighted tokens (`mf_dom_editor_tokenize_line`), click/drag caret & selection rendering, Left/Right/Up/Down + Home/End + `Cmd+Arrow` navigation, `Cmd+Z`/`Shift+Cmd+Z` undo/redo, `Cmd+A`/`C`/`X`/`V` clipboard, caret auto-scroll, and smooth momentum vertical scrolling with overlay scrollbar.
 - **C Attachment (DOM-owned)** or **`MFDomHost` Borrow (`attachCodeEditor:lang:forNodeId:`)**:
   ```c
   MfTextBuffer *tb = mf_dom_editor_create(65536);
@@ -814,7 +884,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
     <button id="close-modal">Done</button>
   </mf-modal>
   ```
-- **Attributes & Behavior**: Fixed `z-index: 1000`, `role="dialog"`, squircle corners. Toggle visibility cleanly via `mf_dom_set_attr(dom, id, "open", "true"|"false")` or `mf_dom_remove_attr(dom, id, "open")` (draws backdrop scrim when open).
+- **Attributes & Behavior**: Fixed `z-index: 1000`, `role="dialog"`, squircle corners. Toggle visibility cleanly via `mf_dom_set_attr(dom, id, "open", "true"|"false")` or `mf_dom_remove_attr(dom, id, "open")` (draws backdrop scrim when open). Pressing `Escape` or clicking the dimmed backdrop scrim automatically closes the modal (`open="false"`, `visibility: hidden`) and emits `MF_EVT_CHANGE`.
 
 #### 16. `<mf-drawer>` (`MF_TAG_MF_DRAWER = 58`) — Fixed Z-900 Slide-Over Inspector Drawer
 - **HTML**:
@@ -823,7 +893,7 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
     <h3>Inspector</h3>
   </mf-drawer>
   ```
-- **Attributes & Behavior**: Fixed `z-index: 900`, `role="dialog"`, `side="left|right|bottom"`, `open="true|false"`. Combine with `mf_dom_spring_transition(dom, id, "transform", 28.0f, 0.88f)` for spring slide-in motion.
+- **Attributes & Behavior**: Fixed `z-index: 900`, `role="dialog"`, `side="left|right|bottom"`, `open="true|false"`. Combine with `mf_dom_spring_transition(dom, id, "transform", 28.0f, 0.88f)` for spring slide-in motion. Pressing `Escape` or clicking the dimmed backdrop scrim closes the drawer cleanly and emits `MF_EVT_CHANGE`.
 
 #### 17. `<mf-toast>` (`MF_TAG_MF_TOAST = 59`) — Fixed Z-1100 Non-Blocking Toast Banner
 - **HTML**:
@@ -832,28 +902,30 @@ uint32_t mf_dom_get_node_data_kind(const MfDom *dom, uint32_t node_id);
   ```
 - **Behavior**: Fixed `z-index: 1100`. Displays either its own declarative text or timed toast notifications pushed via `[host pushToast:@"Exported SVG" accentHex:0x22C55E duration:2.5f]`.
 
-#### 18. `<mf-palette>` (`MF_TAG_MF_PALETTE = 60`) — Fixed Z-1200 Command Palette (`⌘K`)
+#### 18. `<mf-palette>` (`MF_TAG_MF_PALETTE = 60`) — Fixed Z-1200 Spotlight Command Palette (`⌘K`)
 - **HTML**:
   ```html
   <mf-palette id="cmdk" open="false" placeholder="Jump to command…" style="top: 80px; left: 280px; width: 480px;">
   </mf-palette>
   ```
-- **Attributes & Behavior**: Fixed `z-index: 1200`, focusable, `role="dialog"`, `open="true|false"`, `placeholder`. Pair with `mf_dom_keymap_*` (`⌘K` or `⌘P`) to toggle instantaneously.
+- **Attributes & Behavior**: Fixed `z-index: 1200`, focusable, `role="dialog"`, `open="true|false"`, `placeholder`. Bind commands with `[host setPaletteItems:items count:n onExecute:^(int idx){ ... } forNodeId:cmdkId]` (ARC-safe & DOM-owned; freed automatically) for instant Spotlight fuzzy-search typing, `Up`/`Down`/`Enter`/`Escape` keyboard control, and row-click execution.
 
-### 7.4 `MFDomHost` Objective-C Unified Helper Summary (`include/mf_dom_metal.h`)
+### 7.4 `MFDomHost` Native Scroll Physics, Auto-Cursor & Objective-C Helper Summary (`include/mf_dom_metal.h`)
 
-`include/mf_dom_metal.h` includes `mf_dom_tools.h` and exposes high-level Objective-C helpers for themes, signals, VoiceOver, toasts, charts, virtual lists, particles/ripples, Force Touch pressure, and external tool attachment:
+`include/mf_dom_metal.h` includes `mf_dom_tools.h` and brings full native macOS ergonomics and high-level Objective-C helpers to every DOM app:
 
-- **Ownership contract**: All `attach*` methods (`attachCanvas:forNodeId:`, `attachCodeEditor:lang:forNodeId:`, `attachNodeGraph:forNodeId:`, `attachXpbd:forNodeId:`, `attachParticles:ripples:forNodeId:`) are **non-owning borrows** (pass `NULL` to detach; the caller owns and frees the underlying C tool, or attaches it directly via `mf_dom_set_node_data(..., dtor)` for DOM-owned teardown). Lazy auto-created `<mf-*>` tools, all `setChart*` datasets, and `setVirtualListRenderer:` are **DOM-owned** via `mf_dom_set_node_data` + dtors for strict zero-leak cleanup.
+- **Native macOS Momentum Scroll Physics (16-slot `MfScrollPhysics` pool)**: Smoothly tracks `<scroll>`, `overflow: scroll|auto`, `<mf-virtual-list>`, and `<mf-code-editor>` containers. Trackpad gestures (`NSEventPhase` + `momentumPhase`) track 1:1 with zero scroll-fighting plus rubber-band edge elasticity and scrollbar thumb squish; discrete mouse wheels apply immediate delta + smooth exponential momentum via `mf_scroll_impulse`/`mf_scroll_step`, settling cleanly back to **0% idle CPU/GPU**.
+- **Automatic macOS Cursor Adaptation (`host.activeCursor` / `mf_cursor_set`)**: Reads computed CSS `cursor` on hovered nodes (automatically inferring `pointer` for buttons/links/switches/sliders/color-wheel, `text` for inputs/textareas/code-editor, `ew-resize`/`ns-resize` for `<mf-split-pane>` dividers, `crosshair`/`grab`/`grabbing` for `<mf-canvas>` and `<mf-node-graph>`, and `not-allowed` for disabled controls). Updates only on change and restores `MF_CURSOR_ARROW` on pointer leave, `resetDocument`, and `dealloc`.
+- **Ownership contract**: All `attach*` methods (`attachCanvas:forNodeId:`, `attachCodeEditor:lang:forNodeId:`, `attachNodeGraph:forNodeId:`, `attachXpbd:forNodeId:`, `attachParticles:ripples:forNodeId:`) are **non-owning borrows** (pass `NULL` to detach; the caller owns and frees the underlying C tool, or attaches it directly via `mf_dom_set_node_data(..., dtor)` for DOM-owned teardown). Lazy auto-created `<mf-*>` tools, all `setChart*` datasets, `setVirtualListRenderer:`, and `setPaletteItems:count:onExecute:forNodeId:` are **DOM-owned** via `mf_dom_set_node_data` + dtors for strict zero-leak cleanup.
 
 | Category | Exact Objective-C Signatures on `MFDomHost` |
 |---|---|
 | **Themes & Toasts** | `- (BOOL)applyThemePreset:(MfStylePresetId)preset;`<br>`- (BOOL)applyOklchSeedHue:(float)hueDeg chroma:(float)chroma dark:(BOOL)dark basePreset:(MfStylePresetId)basePreset;`<br>`- (void)pushToast:(NSString *)message accentHex:(uint32_t)accentHex duration:(float)durationSec;` |
-| **Signals & A11y** | `- (uint32_t)syncSignals;`<br>`- (uint32_t)syncAccessibilityToTree:(MfA11yTree *)tree;` |
+| **Signals, A11y & Cursor** | `@property (nonatomic, readonly) MfCssCursor activeCursor;`<br>`- (uint32_t)syncSignals;`<br>`- (uint32_t)syncAccessibilityToTree:(MfA11yTree *)tree;` |
 | **Tool Borrows (Non-Owning)** | `- (BOOL)attachCanvas:(MfCanvas *)canvas forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)attachCodeEditor:(MfTextBuffer *)buffer lang:(MfSyntaxLang)lang forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)attachNodeGraph:(MfNodeGraph *)graph forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)attachXpbd:(MfXpbdWorld *)world forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)attachParticles:(MfParticlePool *)particles ripples:(MfRipplePool *)ripples forNodeId:(uint32_t)nodeId;` |
 | **Charts (DOM-Owned)** | `- (BOOL)setChartLineSeries:(const MfDomChartSeries *)series count:(uint32_t)count forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)setChartDonut:(const MfDomDonutItem *)items count:(uint32_t)count innerRatio:(float)innerRatio forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)setChartSparkline:(const float *)values count:(uint32_t)count color:(simd_float4)color fillArea:(BOOL)fillArea forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)setChartCandles:(const MfOhlcBar *)candles count:(uint32_t)count forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)setChartBars:(const float *)values labels:(const char *const *)labels count:(uint32_t)count color:(simd_float4)color forNodeId:(uint32_t)nodeId;` |
-| **Virtual List & FX** | `- (BOOL)setVirtualListRenderer:(MFDomVirtualListRowBlock)renderer forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)spawnParticlesAt:(simd_float2)pos forNodeId:(uint32_t)nodeId confetti:(BOOL)confetti;`<br>`- (BOOL)spawnRippleAt:(simd_float2)pos forNodeId:(uint32_t)nodeId;` |
-| **Force Touch Input** | `- (BOOL)handleMouseDownAt:(NSPoint)pt pressure:(float)pressure;`<br>`- (BOOL)handleMouseDraggedAt:(NSPoint)pt pressure:(float)pressure;` |
+| **Virtual List, Palette & FX** | `- (BOOL)setVirtualListRenderer:(MFDomVirtualListRowBlock)renderer forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)setPaletteItems:(const MfCommandItem *)items count:(uint32_t)count onExecute:(void (^)(int index))block forNodeId:(uint32_t)nodeId;`<br>`- (BOOL)spawnParticlesAt:(simd_float2)pos forNodeId:(uint32_t)nodeId confetti:(BOOL)confetti;`<br>`- (BOOL)spawnRippleAt:(simd_float2)pos forNodeId:(uint32_t)nodeId;` |
+| **Force Touch & Pinch Input** | `- (BOOL)handleMouseDownAt:(NSPoint)pt pressure:(float)pressure;`<br>`- (BOOL)handleMouseDraggedAt:(NSPoint)pt pressure:(float)pressure;`<br>`- (BOOL)handleMagnify:(CGFloat)magnification at:(NSPoint)pt;` |
 
 ---
 

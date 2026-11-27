@@ -39,7 +39,7 @@ jobs:
       - name: Zig Unit Tests (ReleaseFast)
         run: zig build test -Doptimize=ReleaseFast
 
-      - name: Full Verification (Zig + 18 C/ObjC -Werror Suites + Showcase & Studio GPU Snapshots)
+      - name: Full Verification (Zig + 19 C/ObjC -Werror Suites + Showcase, Studio & Pure-C11 DomApp GPU Snapshots)
         run: zig build verify-all -Doptimize=ReleaseFast
 
       - name: Core Microbenchmarks (ReleaseFast)
@@ -65,26 +65,29 @@ jobs:
           #include <string.h>
           int main(void) {
               if (!mf_abi_is_compatible()) return 1;
+              MfDomAppConfig cfg = mf_dom_app_config_default("CI Smoke", 800.0f, 600.0f);
+              if (cfg.width != 800.0f || cfg.height != 600.0f) return 2;
               MfColor4 c = mf_oklch_to_srgb((MfOklch){ 0.65f, 0.22f, 250.0f, 1.0f });
               MfDom *dom = mf_dom_create();
-              if (!dom) return 2;
-              const char *html = "<div id='root'><div>Hello v6</div><div>Unified DOM</div></div>";
-              uint32_t root = mf_dom_mount_html(dom, MF_DOM_INVALID, html, strlen(html));
-              if (root == MF_DOM_INVALID) return 3;
-              if (!mf_dom_set_grid_layout(dom, root, "1fr 1fr", "auto", 8.0f)) return 4;
+              if (!dom) return 3;
+              uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, "<div id='root'></div>");
+              if (root == MF_DOM_INVALID) return 4;
+              if (mf_dom_set_inner_html_cstr(dom, root, "<div class='a'>Hello v6</div><div class='b'>Unified DOM</div>") == MF_DOM_INVALID) return 5;
+              if (mf_dom_query_selector(dom, "#root > .b:last-child") == MF_DOM_INVALID) return 6;
+              if (!mf_dom_set_grid_layout(dom, root, "1fr 1fr", "auto", 8.0f)) return 7;
               mf_dom_update_and_layout(dom, 320.0f, 200.0f, 1.0f / 60.0f);
               MfBvh2D *bvh = mf_dom_bvh_create();
-              if (!bvh) return 5;
+              if (!bvh) return 8;
               uint32_t indexed = mf_dom_bvh_build_from_dom(dom, bvh);
               mf_dom_bvh_destroy(bvh);
               mf_dom_destroy(dom);
-              if (indexed < 3u) return 6;
-              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f) dom=ok bvh=%u\n",
+              if (indexed < 3u) return 9;
+              printf("MetalForge %s (ABI %u) rgb=(%.3f,%.3f,%.3f) dom=ok app_cfg=ok bvh=%u\n",
                      mf_version_string(), mf_abi_version(), c.r, c.g, c.b, indexed);
               return 0;
           }
           EOF
-          clang -O2 -arch arm64 -Wall -Wextra -Werror /tmp/mf_ci_consumer.c $CFLAGS $LIBS -lm -o /tmp/mf_ci_consumer
+          clang -std=c11 -O2 -arch arm64 -Wall -Wextra -Werror /tmp/mf_ci_consumer.c $CFLAGS $LIBS -lm -o /tmp/mf_ci_consumer
           /tmp/mf_ci_consumer
           make uninstall PREFIX=/tmp/mf_ci_prefix
           rm -rf /tmp/mf_ci_prefix /tmp/mf_ci_consumer /tmp/mf_ci_consumer.c

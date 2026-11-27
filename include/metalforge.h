@@ -25,6 +25,7 @@
 #include "mf_css.h"
 #include "mf_dom.h"
 #include "mf_dom_tools.h"
+#include "mf_dom_app.h"
 
 #ifdef __OBJC__
 #include "mf_metal.h"
