@@ -5,11 +5,12 @@
 //  NEVER touches x16-x18 [including Darwin x18], x19-x28, x29, x30, sp,
 //  or v8-v15 / d8-d15.)
 //
-// Kernels (19 total):
+// Kernels (28 total: 19 v1 + ld4 AoS rect cull + 8 v2):
 //  1.  _mf_asm_minmax_f32            (16-float/iter finite-only NaN/Inf-skipping min/max)
 //  2.  _mf_asm_dot_f32               (32-float/iter 8-accum NEON FMA dot product)
 //  3.  _mf_asm_is_ascii              (128-byte/iter ldp x4 OR-tree ASCII check)
 //  4.  _mf_asm_cull_rects_aabb       (8-wide 2x4-pipe NEON SoA AABB frustum cull)
+//  4b. _mf_asm_cull_rects_aos        (8-rect/4-rect ld4 NEON AoS MfRect frustum cull)
 //  5.  _mf_asm_spring_step4_crit     (4-wide branchless critically-damped spring)
 //  6.  _mf_asm_lerp_f32              (16-float/iter in-place-safe FMA lerp)
 //  7.  _mf_asm_premultiply_rgba_f32  (4-color/iter clamped RGBA premultiply)
@@ -25,6 +26,14 @@
 //  17. _mf_asm_find_newlines         (64-byte/iter NEON cmeq + fast-skip + 64-bit mask)
 //  18. _mf_asm_ascii_advance_f32     (4x unrolled printable ASCII + LUT advance sum)
 //  19. _mf_asm_mem_zero_128          (128-byte/iter stp q0,q0 cache-line zero)
+//  20. _mf_asm_utf8_count_cp         (64-byte/iter ASCII fast-skip + NEON cmge codepoint count)
+//  21. _mf_asm_bvh_aabb_test4_f32    (4-wide NEON BVH AABB-vs-rect overlap 4-bit mask)
+//  22. _mf_asm_bvh_ray_slab4_f32     (4-wide NEON BVH ray-slab 4-bit mask + t_near4)
+//  23. _mf_asm_lttb_bucket_f32       (4-wide NEON LTTB bucket max-triangle-area index)
+//  24. _mf_asm_mul_f32               (16-float/iter 4x unrolled elementwise multiply)
+//  25. _mf_asm_stereo_gain_pan_f32   (16-float/iter 4x unrolled mono->stereo FMA pan mix)
+//  26. _mf_asm_tanh_approx_f32       (8/4-wide NEON Pade [3/2] clamped tanh approx)
+//  27. _mf_asm_srgb_to_linear_f32    (8/4-wide NEON sRGB->linear toe + deg-5 minimax poly)
 // =========================================================================
 
 .section __TEXT,__text,regular,pure_instructions
@@ -2062,4 +2071,911 @@ _mf_asm_mem_zero_128:
     b.ne    .Lmz_loop1
 
 .Lmz_ret:
+    ret
+
+
+// =========================================================================
+// 4b. size_t mf_asm_cull_rects_aos(const float *rects_xywh, size_t count,
+//                                  float cx, float cy, float cw, float ch,
+//                                  uint8_t *out_vis)
+//     8-rect (2x ld4) + 4-rect (ld4) NEON AoS MfRect {x,y,w,h} frustum cull
+//     + scalar tail. Exact bit-for-bit parity with mf_asm_cull_rects_aabb.
+//     Args: x0=rects_xywh, x1=count, s0=cx, s1=cy, s2=cw, s3=ch, x2=out_vis
+// =========================================================================
+.globl _mf_asm_cull_rects_aos
+.align 4
+_mf_asm_cull_rects_aos:
+    cbz     x1, .Lcaos_ret_zero
+    cbz     x0, .Lcaos_empty
+
+    // Validate clip rect is finite and cw > 0, ch > 0
+    movz    w9, #0xffff
+    movk    w9, #0x7f7f, lsl #16
+    fmov    s16, w9                 // s16 = FLT_MAX
+    fabs    s17, s0
+    fcmp    s17, s16
+    b.hi    .Lcaos_empty
+    fabs    s17, s1
+    fcmp    s17, s16
+    b.hi    .Lcaos_empty
+    fabs    s17, s2
+    fcmp    s17, s16
+    b.hi    .Lcaos_empty
+    fabs    s17, s3
+    fcmp    s17, s16
+    b.hi    .Lcaos_empty
+    fcmp    s2, #0.0
+    b.le    .Lcaos_empty
+    fcmp    s3, #0.0
+    b.le    .Lcaos_empty
+
+    // Broadcast clip bounds: v16=cx0, v17=cy0, v18=cx1, v19=cy1
+    fadd    s4, s0, s2              // cx1 = cx + cw
+    fadd    s5, s1, s3              // cy1 = cy + ch
+    dup     v16.4s, v0.s[0]
+    dup     v17.4s, v1.s[0]
+    dup     v18.4s, v4.s[0]
+    dup     v19.4s, v5.s[0]
+    movi    v20.2d, #0              // u64x2 visible count accumulator
+    movi    v21.4s, #1              // mask to 0/1 per lane
+
+    cmp     x1, #8
+    b.lo    .Lcaos_vec4
+
+.Lcaos_loop8:
+    ld4     {v0.4s, v1.4s, v2.4s, v3.4s}, [x0], #64 // 4 rects: x0,y0,w0,h0
+    ld4     {v4.4s, v5.4s, v6.4s, v7.4s}, [x0], #64 // 4 rects: x1,y1,w1,h1
+    fadd    v22.4s, v0.4s, v2.4s    // vx2_0 = x0 + w0
+    fadd    v23.4s, v4.4s, v6.4s    // vx2_1 = x1 + w1
+    fadd    v24.4s, v1.4s, v3.4s    // vy2_0 = y0 + h0
+    fadd    v25.4s, v5.4s, v7.4s    // vy2_1 = y1 + h1
+    fcmgt   v26.4s, v2.4s, #0.0     // w0 > 0
+    fcmgt   v27.4s, v6.4s, #0.0     // w1 > 0
+    fcmgt   v28.4s, v3.4s, #0.0     // h0 > 0
+    fcmgt   v29.4s, v7.4s, #0.0     // h1 > 0
+    and     v26.16b, v26.16b, v28.16b
+    and     v27.16b, v27.16b, v29.16b
+    fcmgt   v28.4s, v22.4s, v16.4s  // vx2_0 > cx0
+    fcmgt   v29.4s, v23.4s, v16.4s  // vx2_1 > cx0
+    fcmgt   v30.4s, v18.4s, v0.4s   // cx1 > x0
+    fcmgt   v31.4s, v18.4s, v4.4s   // cx1 > x1
+    and     v26.16b, v26.16b, v28.16b
+    and     v27.16b, v27.16b, v29.16b
+    and     v26.16b, v26.16b, v30.16b
+    and     v27.16b, v27.16b, v31.16b
+    fcmgt   v28.4s, v24.4s, v17.4s  // vy2_0 > cy0
+    fcmgt   v29.4s, v25.4s, v17.4s  // vy2_1 > cy0
+    fcmgt   v30.4s, v19.4s, v1.4s   // cy1 > y0
+    fcmgt   v31.4s, v19.4s, v5.4s   // cy1 > y1
+    and     v26.16b, v26.16b, v28.16b
+    and     v27.16b, v27.16b, v29.16b
+    and     v26.16b, v26.16b, v30.16b
+    and     v27.16b, v27.16b, v31.16b
+    and     v26.16b, v26.16b, v21.16b
+    and     v27.16b, v27.16b, v21.16b
+    add     v28.4s, v26.4s, v27.4s
+    uadalp  v20.2d, v28.4s
+    cbz     x2, 1f
+    uzp1    v26.8h, v26.8h, v27.8h
+    xtn     v26.8b, v26.8h
+    str     d26, [x2], #8
+1:
+    sub     x1, x1, #8
+    cmp     x1, #8
+    b.hs    .Lcaos_loop8
+
+.Lcaos_vec4:
+    cmp     x1, #4
+    b.lo    .Lcaos_reduce_vec
+
+    ld4     {v0.4s, v1.4s, v2.4s, v3.4s}, [x0], #64
+    fadd    v4.4s, v0.4s, v2.4s     // vx2
+    fadd    v5.4s, v1.4s, v3.4s     // vy2
+    fcmgt   v6.4s, v2.4s, #0.0      // vw > 0
+    fcmgt   v7.4s, v3.4s, #0.0      // vh > 0
+    and     v6.16b, v6.16b, v7.16b
+    fcmgt   v7.4s, v4.4s, v16.4s    // vx2 > cx0
+    and     v6.16b, v6.16b, v7.16b
+    fcmgt   v7.4s, v18.4s, v0.4s    // cx1 > vx
+    and     v6.16b, v6.16b, v7.16b
+    fcmgt   v7.4s, v5.4s, v17.4s    // vy2 > cy0
+    and     v6.16b, v6.16b, v7.16b
+    fcmgt   v7.4s, v19.4s, v1.4s    // cy1 > vy
+    and     v6.16b, v6.16b, v7.16b
+    and     v6.16b, v6.16b, v21.16b
+    uadalp  v20.2d, v6.4s
+    cbz     x2, 2f
+    xtn     v6.4h, v6.4s
+    xtn     v6.8b, v6.8h
+    str     s6, [x2], #4
+2:
+    sub     x1, x1, #4
+
+.Lcaos_reduce_vec:
+    addp    d20, v20.2d
+    fmov    x6, d20
+
+    cbz     x1, .Lcaos_done
+
+.Lcaos_scalar_loop:
+    ldp     s0, s1, [x0]
+    ldp     s2, s3, [x0, #8]
+    add     x0, x0, #16
+    mov     w10, #0
+    fcmp    s2, #0.0
+    b.le    .Lcaos_scalar_store
+    fcmp    s3, #0.0
+    b.le    .Lcaos_scalar_store
+    fadd    s4, s0, s2
+    fcmp    s4, s16
+    b.le    .Lcaos_scalar_store
+    fcmp    s18, s0
+    b.le    .Lcaos_scalar_store
+    fadd    s5, s1, s3
+    fcmp    s5, s17
+    b.le    .Lcaos_scalar_store
+    fcmp    s19, s1
+    b.le    .Lcaos_scalar_store
+    mov     w10, #1
+    add     x6, x6, #1
+
+.Lcaos_scalar_store:
+    cbz     x2, 3f
+    strb    w10, [x2], #1
+3:
+    subs    x1, x1, #1
+    b.ne    .Lcaos_scalar_loop
+
+.Lcaos_done:
+    mov     x0, x6
+    ret
+
+.Lcaos_empty:
+    cbz     x2, .Lcaos_ret_zero
+    movi    v0.16b, #0
+    cmp     x1, #16
+    b.lo    .Lcaos_zero_byte
+.Lcaos_zero16:
+    str     q0, [x2], #16
+    sub     x1, x1, #16
+    cmp     x1, #16
+    b.hs    .Lcaos_zero16
+    cbz     x1, .Lcaos_ret_zero
+.Lcaos_zero_byte:
+    strb    wzr, [x2], #1
+    subs    x1, x1, #1
+    b.ne    .Lcaos_zero_byte
+
+.Lcaos_ret_zero:
+    mov     x0, #0
+    ret
+
+
+// =========================================================================
+// 20. size_t mf_asm_utf8_count_cp(const uint8_t *src, size_t len)
+//     64-byte/iter NEON ASCII fast-skip + signed cmge (-64 = 0xC0) non-
+//     continuation byte count ((b & 0xC0) != 0x80), plus 16B and 1B tails.
+//     Args: x0=src, x1=len -> Returns x0=codepoint count.
+// =========================================================================
+.globl _mf_asm_utf8_count_cp
+.align 4
+_mf_asm_utf8_count_cp:
+    cbz     x0, .Lucp_zero
+    cbz     x1, .Lucp_zero
+
+    mov     x2, #0                  // total codepoints
+    movi    v16.16b, #0xc0          // -64 as int8: (int8_t)b >= -64 iff (b & 0xC0) != 0x80
+
+    cmp     x1, #64
+    b.lo    .Lucp_vec16
+
+.Lucp_loop64:
+    ldp     q0, q1, [x0]
+    ldp     q2, q3, [x0, #32]
+    add     x0, x0, #64
+    orr     v4.16b, v0.16b, v1.16b
+    orr     v5.16b, v2.16b, v3.16b
+    orr     v4.16b, v4.16b, v5.16b
+    umaxv   b4, v4.16b
+    fmov    w9, s4
+    tbnz    w9, #7, .Lucp_nonascii64
+    add     x2, x2, #64
+    sub     x1, x1, #64
+    cmp     x1, #64
+    b.hs    .Lucp_loop64
+    b       .Lucp_vec16
+
+.Lucp_nonascii64:
+    cmge    v0.16b, v0.16b, v16.16b
+    cmge    v1.16b, v1.16b, v16.16b
+    cmge    v2.16b, v2.16b, v16.16b
+    cmge    v3.16b, v3.16b, v16.16b
+    add     v0.16b, v0.16b, v1.16b
+    add     v2.16b, v2.16b, v3.16b
+    add     v0.16b, v0.16b, v2.16b  // each lane in [-4, 0]
+    neg     v0.16b, v0.16b          // each lane in [0, 4]
+    uaddlv  h4, v0.16b              // sum in [0, 64]
+    umov    w9, v4.h[0]
+    add     x2, x2, x9
+    sub     x1, x1, #64
+    cmp     x1, #64
+    b.hs    .Lucp_loop64
+
+.Lucp_vec16:
+    cmp     x1, #16
+    b.lo    .Lucp_scalar
+
+.Lucp_loop16:
+    ldr     q0, [x0], #16
+    cmge    v0.16b, v0.16b, v16.16b
+    neg     v0.16b, v0.16b
+    uaddlv  h4, v0.16b
+    umov    w9, v4.h[0]
+    add     x2, x2, x9
+    sub     x1, x1, #16
+    cmp     x1, #16
+    b.hs    .Lucp_loop16
+
+.Lucp_scalar:
+    cbz     x1, .Lucp_done
+
+.Lucp_loop1:
+    ldrb    w9, [x0], #1
+    and     w9, w9, #0xc0
+    cmp     w9, #0x80
+    cinc    x2, x2, ne
+    subs    x1, x1, #1
+    b.ne    .Lucp_loop1
+
+.Lucp_done:
+    mov     x0, x2
+    ret
+
+.Lucp_zero:
+    mov     x0, #0
+    ret
+
+
+// =========================================================================
+// 21. uint32_t mf_asm_bvh_aabb_test4_f32(const float *min_x4, const float *min_y4,
+//                                        const float *max_x4, const float *max_y4,
+//                                        float qmin_x, float qmin_y,
+//                                        float qmax_x, float qmax_y)
+//     4-wide NEON inclusive AABB-vs-rect overlap returning 4-bit mask (bits 0..3).
+//     Args: x0=min_x4, x1=min_y4, x2=max_x4, x3=max_y4,
+//           s0=qmin_x, s1=qmin_y, s2=qmax_x, s3=qmax_y -> Returns w0 (0..15).
+// =========================================================================
+.globl _mf_asm_bvh_aabb_test4_f32
+.align 4
+_mf_asm_bvh_aabb_test4_f32:
+    cbz     x0, .Lbvh_aabb_zero
+    cbz     x1, .Lbvh_aabb_zero
+    cbz     x2, .Lbvh_aabb_zero
+    cbz     x3, .Lbvh_aabb_zero
+
+    ldr     q4, [x0]                // min_x4
+    ldr     q5, [x1]                // min_y4
+    ldr     q6, [x2]                // max_x4
+    ldr     q7, [x3]                // max_y4
+
+    dup     v16.4s, v0.s[0]         // qmin_x
+    dup     v17.4s, v1.s[0]         // qmin_y
+    dup     v18.4s, v2.s[0]         // qmax_x
+    dup     v19.4s, v3.s[0]         // qmax_y
+
+    fcmge   v20.4s, v6.4s, v16.4s   // max_x >= qmin_x
+    fcmge   v21.4s, v18.4s, v4.4s   // qmax_x >= min_x
+    fcmge   v22.4s, v7.4s, v17.4s   // max_y >= qmin_y
+    fcmge   v23.4s, v19.4s, v5.4s   // qmax_y >= min_y
+    and     v20.16b, v20.16b, v21.16b
+    and     v22.16b, v22.16b, v23.16b
+    and     v20.16b, v20.16b, v22.16b
+
+    // Pack 4 lane masks into bits 0..3 using {1, 2, 4, 8}
+    movz    x9, #1
+    movk    x9, #2, lsl #32
+    movz    x10, #4
+    movk    x10, #8, lsl #32
+    fmov    d24, x9
+    ins     v24.d[1], x10
+    and     v20.16b, v20.16b, v24.16b
+    addv    s20, v20.4s
+    fmov    w0, s20
+    ret
+
+.Lbvh_aabb_zero:
+    mov     w0, #0
+    ret
+
+
+// =========================================================================
+// 22. uint32_t mf_asm_bvh_ray_slab4_f32(const float *min_x4, const float *min_y4,
+//                                       const float *max_x4, const float *max_y4,
+//                                       float ox, float oy, float inv_dx, float inv_dy,
+//                                       float t_max, float *out_tnear4)
+//     4-wide NEON Kay-Kajiya ray-slab test returning 4-bit hit mask and writing
+//     4 clamped t_near values to out_tnear4 (if non-NULL).
+//     Args: x0=min_x4, x1=min_y4, x2=max_x4, x3=max_y4, x4=out_tnear4,
+//           s0=ox, s1=oy, s2=inv_dx, s3=inv_dy, s4=t_max -> Returns w0 (0..15).
+// =========================================================================
+.globl _mf_asm_bvh_ray_slab4_f32
+.align 4
+_mf_asm_bvh_ray_slab4_f32:
+    cbz     x0, .Lbvh_ray_zero
+    cbz     x1, .Lbvh_ray_zero
+    cbz     x2, .Lbvh_ray_zero
+    cbz     x3, .Lbvh_ray_zero
+
+    ldr     q5, [x0]                // min_x4
+    ldr     q6, [x1]                // min_y4
+    ldr     q7, [x2]                // max_x4
+    ldr     q16, [x3]               // max_y4
+
+    dup     v17.4s, v0.s[0]         // ox
+    dup     v18.4s, v1.s[0]         // oy
+    dup     v19.4s, v2.s[0]         // inv_dx
+    dup     v20.4s, v3.s[0]         // inv_dy
+    dup     v21.4s, v4.s[0]         // t_max
+    movi    v22.4s, #0              // 0.0f
+
+    fsub    v5.4s, v5.4s, v17.4s    // min_x - ox
+    fsub    v7.4s, v7.4s, v17.4s    // max_x - ox
+    fmul    v5.4s, v5.4s, v19.4s    // tx1
+    fmul    v7.4s, v7.4s, v19.4s    // tx2
+    fminnm  v23.4s, v5.4s, v7.4s    // tmin_x
+    fmaxnm  v24.4s, v5.4s, v7.4s    // tmax_x
+
+    fsub    v6.4s, v6.4s, v18.4s    // min_y - oy
+    fsub    v16.4s, v16.4s, v18.4s  // max_y - oy
+    fmul    v6.4s, v6.4s, v20.4s    // ty1
+    fmul    v16.4s, v16.4s, v20.4s  // ty2
+    fminnm  v25.4s, v6.4s, v16.4s   // tmin_y
+    fmaxnm  v26.4s, v6.4s, v16.4s   // tmax_y
+
+    fmaxnm  v23.4s, v23.4s, v25.4s  // max(tmin_x, tmin_y)
+    fminnm  v24.4s, v24.4s, v26.4s  // min(tmax_x, tmax_y)
+    fmaxnm  v23.4s, v23.4s, v22.4s  // t_enter = max(t_enter, 0.0f)
+    fminnm  v24.4s, v24.4s, v21.4s  // t_exit  = min(t_exit, t_max)
+
+    cbz     x4, 1f
+    str     q23, [x4]
+1:
+    fcmge   v25.4s, v24.4s, v23.4s  // hit = (t_exit >= t_enter)
+
+    movz    x9, #1
+    movk    x9, #2, lsl #32
+    movz    x10, #4
+    movk    x10, #8, lsl #32
+    fmov    d26, x9
+    ins     v26.d[1], x10
+    and     v25.16b, v25.16b, v26.16b
+    addv    s25, v25.4s
+    fmov    w0, s25
+    ret
+
+.Lbvh_ray_zero:
+    mov     w0, #0
+    ret
+
+
+// =========================================================================
+// 23. size_t mf_asm_lttb_bucket_f32(const float *xs, const float *ys, size_t n,
+//                                   float ax, float ay, float avg_x, float avg_y)
+//     4-wide NEON LTTB bucket max-triangle-area index finder:
+//       area2 = fabsf((ax - avg_x)*(y - ay) - (ax - x)*(avg_y - ay))
+//     Deterministic tie-breaking (lowest index wins), NaN-skipping.
+//     Args: x0=xs, x1=ys, x2=n, s0=ax, s1=ay, s2=avg_x, s3=avg_y -> Returns x0=idx.
+// =========================================================================
+.globl _mf_asm_lttb_bucket_f32
+.align 4
+_mf_asm_lttb_bucket_f32:
+    cbz     x0, .Llttb_zero
+    cbz     x1, .Llttb_zero
+    cmp     x2, #1
+    b.ls    .Llttb_zero
+
+    fsub    s4, s0, s2              // dx = ax - avg_x
+    fsub    s5, s3, s1              // dy = avg_y - ay
+    dup     v16.4s, v4.s[0]         // v16 = dx
+    dup     v17.4s, v5.s[0]         // v17 = dy
+    dup     v18.4s, v0.s[0]         // v18 = ax
+    dup     v19.4s, v1.s[0]         // v19 = ay
+
+    // v20 = best_area (-1.0f), v21 = best_idx (0), v22 = cur_idx ({0,1,2,3}), v23 = {4,4,4,4}
+    fmov    v20.4s, #-1.0
+    movi    v21.4s, #0
+    movz    x9, #0
+    movk    x9, #1, lsl #32
+    movz    x10, #2
+    movk    x10, #3, lsl #32
+    fmov    d22, x9
+    ins     v22.d[1], x10
+    movi    v23.4s, #4
+
+    mov     x5, #0                  // scalar start index
+    cmp     x2, #4
+    b.lo    .Llttb_init_scalar
+
+.Llttb_loop4:
+    ldr     q0, [x0], #16           // x
+    ldr     q1, [x1], #16           // y
+    fsub    v1.4s, v1.4s, v19.4s    // y - ay
+    fsub    v0.4s, v18.4s, v0.4s    // ax - x
+    fmul    v1.4s, v1.4s, v16.4s    // dx * (y - ay)
+    fmls    v1.4s, v0.4s, v17.4s    // dx*(y - ay) - (ax - x)*dy
+    fabs    v1.4s, v1.4s            // area2
+    fcmgt   v2.4s, v1.4s, v20.4s    // mask = area2 > best_area (false if NaN)
+    bit     v20.16b, v1.16b, v2.16b
+    bit     v21.16b, v22.16b, v2.16b
+    add     v22.4s, v22.4s, v23.4s
+    add     x5, x5, #4
+    sub     x2, x2, #4
+    cmp     x2, #4
+    b.hs    .Llttb_loop4
+
+    // Horizontal reduction across 4 lanes with deterministic lowest-index tie-break
+    fmov    s6, s20                 // best_a = lane 0
+    umov    w6, v21.s[0]            // x6 = best_idx (zero-extended)
+
+    // Lane 1
+    mov     s7, v20.s[1]
+    umov    w9, v21.s[1]
+    fcmp    s7, s6
+    b.gt    1f
+    b.ne    2f
+    cmp     w9, w6
+    b.hs    2f
+1:
+    fmov    s6, s7
+    mov     x6, x9
+2:
+    // Lane 2
+    mov     s7, v20.s[2]
+    umov    w9, v21.s[2]
+    fcmp    s7, s6
+    b.gt    3f
+    b.ne    4f
+    cmp     w9, w6
+    b.hs    4f
+3:
+    fmov    s6, s7
+    mov     x6, x9
+4:
+    // Lane 3
+    mov     s7, v20.s[3]
+    umov    w9, v21.s[3]
+    fcmp    s7, s6
+    b.gt    5f
+    b.ne    6f
+    cmp     w9, w6
+    b.hs    6f
+5:
+    fmov    s6, s7
+    mov     x6, x9
+6:
+    b       .Llttb_tail_check
+
+.Llttb_init_scalar:
+    fmov    s6, #-1.0
+    mov     x6, #0
+
+.Llttb_tail_check:
+    cbz     x2, .Llttb_done
+
+.Llttb_scalar:
+    ldr     s0, [x0], #4
+    ldr     s1, [x1], #4
+    fsub    s1, s1, s19             // y - ay
+    fsub    s0, s18, s0             // ax - x
+    fmul    s1, s1, s16             // dx * (y - ay)
+    fmsub   s1, s0, s17, s1         // s1 - s0 * s17 = dx*(y - ay) - (ax - x)*dy
+    fabs    s1, s1
+    fcmp    s1, s6
+    b.le    7f
+    fmov    s6, s1
+    mov     x6, x5
+7:
+    add     x5, x5, #1
+    subs    x2, x2, #1
+    b.ne    .Llttb_scalar
+
+.Llttb_done:
+    mov     x0, x6
+    ret
+
+.Llttb_zero:
+    mov     x0, #0
+    ret
+
+
+// =========================================================================
+// 24. void mf_asm_mul_f32(float *dst, const float *a, const float *b, size_t n)
+//     4x unrolled (16 f32/iter) NEON elementwise multiply + 4-wide + scalar tail.
+//     In-place safe (dst==a, dst==b, dst==a==b).
+//     Args: x0=dst, x1=a, x2=b, x3=n
+// =========================================================================
+.globl _mf_asm_mul_f32
+.align 4
+_mf_asm_mul_f32:
+    cbz     x0, .Lmul_ret
+    cbz     x1, .Lmul_ret
+    cbz     x2, .Lmul_ret
+    cbz     x3, .Lmul_ret
+
+    cmp     x3, #16
+    b.lo    .Lmul_vec4
+
+.Lmul_loop16:
+    ldp     q0, q1, [x1], #32
+    ldp     q2, q3, [x1], #32
+    ldp     q4, q5, [x2], #32
+    ldp     q6, q7, [x2], #32
+    fmul    v0.4s, v0.4s, v4.4s
+    fmul    v1.4s, v1.4s, v5.4s
+    fmul    v2.4s, v2.4s, v6.4s
+    fmul    v3.4s, v3.4s, v7.4s
+    stp     q0, q1, [x0], #32
+    stp     q2, q3, [x0], #32
+    sub     x3, x3, #16
+    cmp     x3, #16
+    b.hs    .Lmul_loop16
+
+.Lmul_vec4:
+    cmp     x3, #4
+    b.lo    .Lmul_scalar
+
+.Lmul_loop4:
+    ldr     q0, [x1], #16
+    ldr     q1, [x2], #16
+    fmul    v0.4s, v0.4s, v1.4s
+    str     q0, [x0], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    .Lmul_loop4
+
+.Lmul_scalar:
+    cbz     x3, .Lmul_ret
+
+.Lmul_loop1:
+    ldr     s0, [x1], #4
+    ldr     s1, [x2], #4
+    fmul    s0, s0, s1
+    str     s0, [x0], #4
+    subs    x3, x3, #1
+    b.ne    .Lmul_loop1
+
+.Lmul_ret:
+    ret
+
+
+// =========================================================================
+// 25. void mf_asm_stereo_gain_pan_f32(float *out_l, float *out_r,
+//                                     const float *in_mono, size_t n,
+//                                     float gain_l, float gain_r)
+//     4x unrolled (16 f32/iter) NEON FMA mono-to-stereo pan mix:
+//       out_l[i] += in_mono[i] * gain_l;
+//       out_r[i] += in_mono[i] * gain_r;
+//     Args: x0=out_l, x1=out_r, x2=in_mono, x3=n, s0=gain_l, s1=gain_r
+// =========================================================================
+.globl _mf_asm_stereo_gain_pan_f32
+.align 4
+_mf_asm_stereo_gain_pan_f32:
+    cbz     x0, .Lpan_ret
+    cbz     x1, .Lpan_ret
+    cbz     x2, .Lpan_ret
+    cbz     x3, .Lpan_ret
+
+    dup     v16.4s, v0.s[0]         // gain_l
+    dup     v17.4s, v1.s[0]         // gain_r
+
+    cmp     x3, #16
+    b.lo    .Lpan_vec4
+
+.Lpan_loop16:
+    ldp     q0, q1, [x2]
+    ldp     q2, q3, [x2, #32]
+    add     x2, x2, #64
+    ldp     q4, q5, [x0]
+    ldp     q6, q7, [x0, #32]
+    ldp     q18, q19, [x1]
+    ldp     q20, q21, [x1, #32]
+    fmla    v4.4s, v0.4s, v16.4s
+    fmla    v5.4s, v1.4s, v16.4s
+    fmla    v6.4s, v2.4s, v16.4s
+    fmla    v7.4s, v3.4s, v16.4s
+    fmla    v18.4s, v0.4s, v17.4s
+    fmla    v19.4s, v1.4s, v17.4s
+    fmla    v20.4s, v2.4s, v17.4s
+    fmla    v21.4s, v3.4s, v17.4s
+    stp     q4, q5, [x0]
+    stp     q6, q7, [x0, #32]
+    add     x0, x0, #64
+    stp     q18, q19, [x1]
+    stp     q20, q21, [x1, #32]
+    add     x1, x1, #64
+    sub     x3, x3, #16
+    cmp     x3, #16
+    b.hs    .Lpan_loop16
+
+.Lpan_vec4:
+    cmp     x3, #4
+    b.lo    .Lpan_scalar
+
+.Lpan_loop4:
+    ldr     q0, [x2], #16
+    ldr     q4, [x0]
+    ldr     q18, [x1]
+    fmla    v4.4s, v0.4s, v16.4s
+    fmla    v18.4s, v0.4s, v17.4s
+    str     q4, [x0], #16
+    str     q18, [x1], #16
+    sub     x3, x3, #4
+    cmp     x3, #4
+    b.hs    .Lpan_loop4
+
+.Lpan_scalar:
+    cbz     x3, .Lpan_ret
+
+.Lpan_loop1:
+    ldr     s0, [x2], #4
+    ldr     s4, [x0]
+    ldr     s18, [x1]
+    fmadd   s4, s0, s16, s4
+    fmadd   s18, s0, s17, s18
+    str     s4, [x0], #4
+    str     s18, [x1], #4
+    subs    x3, x3, #1
+    b.ne    .Lpan_loop1
+
+.Lpan_ret:
+    ret
+
+
+// =========================================================================
+// 26. void mf_asm_tanh_approx_f32(float *dst, const float *src, size_t n)
+//     8/4-wide NEON Pade [3/2] tanh approximation:
+//       x_c = clamp(x, -3, 3)  (NaN propagates via fmax/fmin; +/-Inf -> +/-1)
+//       dst = x_c * (27 + x_c^2) / (27 + 9 * x_c^2)
+//     In-place safe (dst == src).
+//     Args: x0=dst, x1=src, x2=n
+// =========================================================================
+.globl _mf_asm_tanh_approx_f32
+.align 4
+_mf_asm_tanh_approx_f32:
+    cbz     x0, .Ltanh_ret
+    cbz     x1, .Ltanh_ret
+    cbz     x2, .Ltanh_ret
+
+    fmov    v16.4s, #3.0
+    fmov    v17.4s, #-3.0
+    fmov    v18.4s, #27.0
+    fmov    v19.4s, #9.0
+
+    cmp     x2, #8
+    b.lo    .Ltanh_vec4
+
+.Ltanh_loop8:
+    ldp     q0, q1, [x1], #32
+    fmax    v0.4s, v0.4s, v17.4s
+    fmax    v1.4s, v1.4s, v17.4s
+    fmin    v0.4s, v0.4s, v16.4s
+    fmin    v1.4s, v1.4s, v16.4s
+    fmul    v2.4s, v0.4s, v0.4s     // x0^2
+    fmul    v3.4s, v1.4s, v1.4s     // x1^2
+    fadd    v4.4s, v2.4s, v18.4s    // 27 + x0^2
+    fadd    v5.4s, v3.4s, v18.4s    // 27 + x1^2
+    mov     v6.16b, v18.16b
+    mov     v7.16b, v18.16b
+    fmla    v6.4s, v2.4s, v19.4s    // 27 + 9*x0^2
+    fmla    v7.4s, v3.4s, v19.4s    // 27 + 9*x1^2
+    fmul    v4.4s, v0.4s, v4.4s     // x0*(27 + x0^2)
+    fmul    v5.4s, v1.4s, v5.4s     // x1*(27 + x1^2)
+    fdiv    v0.4s, v4.4s, v6.4s
+    fdiv    v1.4s, v5.4s, v7.4s
+    stp     q0, q1, [x0], #32
+    sub     x2, x2, #8
+    cmp     x2, #8
+    b.hs    .Ltanh_loop8
+
+.Ltanh_vec4:
+    cmp     x2, #4
+    b.lo    .Ltanh_scalar
+
+    ldr     q0, [x1], #16
+    fmax    v0.4s, v0.4s, v17.4s
+    fmin    v0.4s, v0.4s, v16.4s
+    fmul    v2.4s, v0.4s, v0.4s
+    fadd    v4.4s, v2.4s, v18.4s
+    mov     v6.16b, v18.16b
+    fmla    v6.4s, v2.4s, v19.4s
+    fmul    v4.4s, v0.4s, v4.4s
+    fdiv    v0.4s, v4.4s, v6.4s
+    str     q0, [x0], #16
+    sub     x2, x2, #4
+
+.Ltanh_scalar:
+    cbz     x2, .Ltanh_ret
+
+.Ltanh_loop1:
+    ldr     s0, [x1], #4
+    fmax    s0, s0, s17
+    fmin    s0, s0, s16
+    fmul    s2, s0, s0
+    fadd    s4, s2, s18
+    fmadd   s6, s2, s19, s18
+    fmul    s4, s0, s4
+    fdiv    s0, s4, s6
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    .Ltanh_loop1
+
+.Ltanh_ret:
+    ret
+
+
+// =========================================================================
+// 27. void mf_asm_srgb_to_linear_f32(float *dst, const float *src, size_t n)
+//     8/4-wide NEON IEC 61966-2-1 sRGB -> linear transfer curve:
+//       - Sanitizes NaN/Inf -> 0.0f, clamps input to [0, 1]
+//       - Linear toe: x <= 0.04045 -> x * (1 / 12.92)
+//       - Curve (0.04045, 1]: degree-5 minimax polynomial (max abs error 2.1e-5)
+//       - Output clamped to [0, 1] (exact 0.0 at 0.0 and 1.0 at 1.0)
+//     In-place safe (dst == src).
+//     Args: x0=dst, x1=src, x2=n
+// =========================================================================
+.globl _mf_asm_srgb_to_linear_f32
+.align 4
+_mf_asm_srgb_to_linear_f32:
+    cbz     x0, .Lsrgb_ret
+    cbz     x1, .Lsrgb_ret
+    cbz     x2, .Lsrgb_ret
+
+    movz    w9, #0xffff
+    movk    w9, #0x7f7f, lsl #16
+    dup     v16.4s, w9              // FLT_MAX
+    movi    v17.4s, #0              // 0.0f
+    fmov    v18.4s, #1.0            // 1.0f
+
+    movz    w9, #0xaee6
+    movk    w9, #0x3d25, lsl #16
+    dup     v19.4s, w9              // 0.04045f
+
+    movz    w9, #0x8391
+    movk    w9, #0x3d9e, lsl #16
+    dup     v20.4s, w9              // 1.0f / 12.92f
+
+    movz    w9, #0x8541
+    movk    w9, #0x3a84, lsl #16
+    dup     v21.4s, w9              // c0 = 0.00101105135f
+
+    movz    w9, #0xf1ad
+    movk    w9, #0x3cf6, lsl #16
+    dup     v22.4s, w9              // c1 = 0.0301445369f
+
+    movz    w9, #0xf60b
+    movk    w9, #0x3f09, lsl #16
+    dup     v23.4s, w9              // c2 = 0.538910568f
+
+    movz    w9, #0x7cc4
+    movk    w9, #0x3f1c, lsl #16
+    dup     v24.4s, w9              // c3 = 0.611278772f
+
+    movz    w9, #0xdb7a
+    movk    w9, #0xbe76, lsl #16
+    dup     v25.4s, w9              // c4 = -0.241071612f
+
+    movz    w9, #0xba34
+    movk    w9, #0x3d74, lsl #16
+    dup     v26.4s, w9              // c5 = 0.0597478896f
+
+    cmp     x2, #8
+    b.lo    .Lsrgb_vec4
+
+.Lsrgb_loop8:
+    ldp     q0, q1, [x1], #32
+    facge   v2.4s, v16.4s, v0.4s
+    facge   v3.4s, v16.4s, v1.4s
+    and     v0.16b, v0.16b, v2.16b
+    and     v1.16b, v1.16b, v3.16b
+    fmaxnm  v0.4s, v0.4s, v17.4s
+    fmaxnm  v1.4s, v1.4s, v17.4s
+    fminnm  v0.4s, v0.4s, v18.4s
+    fminnm  v1.4s, v1.4s, v18.4s
+
+    fmul    v2.4s, v0.4s, v20.4s    // toe0
+    fmul    v3.4s, v1.4s, v20.4s    // toe1
+
+    mov     v4.16b, v25.16b
+    mov     v5.16b, v25.16b
+    fmla    v4.4s, v0.4s, v26.4s    // c5*x + c4
+    fmla    v5.4s, v1.4s, v26.4s
+
+    mov     v6.16b, v24.16b
+    mov     v7.16b, v24.16b
+    fmla    v6.4s, v4.4s, v0.4s     // *x + c3
+    fmla    v7.4s, v5.4s, v1.4s
+
+    mov     v4.16b, v23.16b
+    mov     v5.16b, v23.16b
+    fmla    v4.4s, v6.4s, v0.4s     // *x + c2
+    fmla    v5.4s, v7.4s, v1.4s
+
+    mov     v6.16b, v22.16b
+    mov     v7.16b, v22.16b
+    fmla    v6.4s, v4.4s, v0.4s     // *x + c1
+    fmla    v7.4s, v5.4s, v1.4s
+
+    mov     v4.16b, v21.16b
+    mov     v5.16b, v21.16b
+    fmla    v4.4s, v6.4s, v0.4s     // *x + c0
+    fmla    v5.4s, v7.4s, v1.4s
+
+    fcmge   v6.4s, v19.4s, v0.4s    // 0.04045 >= x
+    fcmge   v7.4s, v19.4s, v1.4s
+    bsl     v6.16b, v2.16b, v4.16b
+    bsl     v7.16b, v3.16b, v5.16b
+    fmaxnm  v6.4s, v6.4s, v17.4s
+    fmaxnm  v7.4s, v7.4s, v17.4s
+    fminnm  v6.4s, v6.4s, v18.4s
+    fminnm  v7.4s, v7.4s, v18.4s
+    stp     q6, q7, [x0], #32
+    sub     x2, x2, #8
+    cmp     x2, #8
+    b.hs    .Lsrgb_loop8
+
+.Lsrgb_vec4:
+    cmp     x2, #4
+    b.lo    .Lsrgb_scalar
+
+    ldr     q0, [x1], #16
+    facge   v2.4s, v16.4s, v0.4s
+    and     v0.16b, v0.16b, v2.16b
+    fmaxnm  v0.4s, v0.4s, v17.4s
+    fminnm  v0.4s, v0.4s, v18.4s
+    fmul    v2.4s, v0.4s, v20.4s
+    mov     v4.16b, v25.16b
+    fmla    v4.4s, v0.4s, v26.4s
+    mov     v6.16b, v24.16b
+    fmla    v6.4s, v4.4s, v0.4s
+    mov     v4.16b, v23.16b
+    fmla    v4.4s, v6.4s, v0.4s
+    mov     v6.16b, v22.16b
+    fmla    v6.4s, v4.4s, v0.4s
+    mov     v4.16b, v21.16b
+    fmla    v4.4s, v6.4s, v0.4s
+    fcmge   v6.4s, v19.4s, v0.4s
+    bsl     v6.16b, v2.16b, v4.16b
+    fmaxnm  v6.4s, v6.4s, v17.4s
+    fminnm  v6.4s, v6.4s, v18.4s
+    str     q6, [x0], #16
+    sub     x2, x2, #4
+
+.Lsrgb_scalar:
+    cbz     x2, .Lsrgb_ret
+
+.Lsrgb_loop1:
+    ldr     s0, [x1], #4
+    fabs    s1, s0
+    fcmp    s1, s16
+    fcsel   s0, s17, s0, hi
+    fmaxnm  s0, s0, s17
+    fminnm  s0, s0, s18
+    fcmp    s0, s19
+    b.gt    1f
+    fmul    s0, s0, s20
+    b       2f
+1:
+    fmadd   s4, s0, s26, s25
+    fmadd   s4, s4, s0, s24
+    fmadd   s4, s4, s0, s23
+    fmadd   s4, s4, s0, s22
+    fmadd   s0, s4, s0, s21
+    fmaxnm  s0, s0, s17
+    fminnm  s0, s0, s18
+2:
+    str     s0, [x0], #4
+    subs    x2, x2, #1
+    b.ne    .Lsrgb_loop1
+
+.Lsrgb_ret:
     ret
