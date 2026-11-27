@@ -45,7 +45,7 @@ all: lib showcase companion
 $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
-$(ZIG_LIB): $(ZIG_SRCS) include/mf_version.h include/mf_simd.h include/mf_oklch.h include/mf_geom.h include/mf_telemetry.h include/mf_flexbox.h include/mf_reactive.h include/mf_text_buffer.h include/mf_svg.h include/mf_charts.h include/mf_style.h include/mf_audio.h include/mf_canvas.h include/mf_css.h include/mf_dom.h build.zig
+$(ZIG_LIB): $(ZIG_SRCS) $(wildcard include/*.h) build.zig
 	$(ZIG) build -Doptimize=ReleaseFast
 
 $(BUILD_DIR)/mf_shaders_inc.o: src/mf_shaders_inc.S src/mf_shaders.metal | $(BUILD_DIR)

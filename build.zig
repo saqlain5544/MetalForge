@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 15 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 17 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
