@@ -233,6 +233,10 @@ static void test_events_and_controls(void) {
     mf_dom_on(dom, sl,   MF_EVT_INPUT, on_input, &log);
     mf_dom_on(dom, sc,   MF_EVT_SCROLL, on_scroll, &log);
 
+    /* Hovering a non-hoverable container does NOT dirty/wake the DOM; hovering .btn:hover DOES */
+    MfRect wb = mf_dom_get_layout(dom, wrap).border_box;
+    CHECK(!mf_dom_dispatch_mouse_move(dom, wb.x + 2, wb.y + 2));
+
     /* Hover + click bubbling */
     MfRect bb = mf_dom_get_layout(dom, btn).border_box;
     CHECK(mf_dom_dispatch_mouse_move(dom, bb.x + 8, bb.y + 8));
@@ -339,11 +343,20 @@ static void test_benchmark_and_leaks(void) {
 
     double t0 = now_us();
     for (int it = 0; it < 100; it++) {
+        mf_dom_set_text(dom, root, "", 0); /* force dirty re-solve */
         mf_dom_update_and_layout(dom, 1280.0f, 800.0f, 1.0f / 60.0f);
     }
-    double avg_us = (now_us() - t0) / 100.0;
-    printf("  [bench] 201-node Retained DOM cascade + Grid + text-wrap solve: %.1f us/frame\n", avg_us);
-    CHECK(avg_us < 8000.0);
+    double avg_dirty_us = (now_us() - t0) / 100.0;
+
+    double t1 = now_us();
+    for (int it = 0; it < 1000; it++) {
+        mf_dom_update_and_layout(dom, 1280.0f, 800.0f, 1.0f / 60.0f);
+    }
+    double avg_clean_us = (now_us() - t1) / 1000.0;
+    printf("  [bench] 201-node Retained DOM: dirty solve=%.1f us/frame | clean skip=%.3f us/frame\n",
+           avg_dirty_us, avg_clean_us);
+    CHECK(avg_dirty_us < 8000.0);
+    CHECK(avg_clean_us < 10.0);
 
     mf_dom_destroy(dom);
 

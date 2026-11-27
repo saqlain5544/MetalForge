@@ -95,7 +95,7 @@ Verified with `zig build bench -Doptimize=ReleaseFast` and `zig build verify-all
 | `[21]` | **Flat 2D BVH (1,000 items)** | 1,000 builds, 50,000 rect queries, 50,000 slab raycasts | **25.85 µs build** · **59 ns query** · **118 ns raycast** | 0.059 µs / 0.118 µs |
 | `[22]` | **XPBD 2D Elastic Physics** | 16-link pinned chain × 8 substeps × 20,000 steps | **721,845 steps/s** | **1.39 µs / step** |
 | `[CSS]` | **CSS Grid Level 2 + 3D Mat4 SLERP** | 512-node Grid solve + Thomas 3D matrix decompose/SLERP | **5,650 solves/s** · **9.0 M SLERP/s** | **177 µs / solve** · **0.11 µs / op** |
-| `[DOM]` | **Retained HTML/CSS DOM + Text Wrap** | 201-node cascade + CSS Grid + Knuth-Plass auto-wrap (0 B GC) | **1,448 full solves/s** (0.46 ms GPU encode) | **690 µs / solve** |
+| `[DOM]` | **Retained HTML/CSS DOM + CoreText Wrap** | Full CoreText `MFDomHost` app (`dirty` vs `clean` skip); 201-node DOM | **8,368 dirty solves/s** · **200 M clean/s** | **119.5 µs dirty** · **0.005 µs clean** |
 
 ---
 

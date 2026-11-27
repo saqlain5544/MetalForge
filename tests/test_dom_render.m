@@ -174,6 +174,24 @@ int main(void) {
         printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms CPU encode)\n",
                outPng.UTF8String, (unsigned long)png.length, st.drawCalls, st.lastCpuEncodeMs);
 
+        /* Benchmark warm dirty re-layout vs clean-frame skip with real CoreText measure hook */
+        double dt0 = CACurrentMediaTime();
+        for (int i = 0; i < 60; i++) {
+            mf_dom_set_text_cstr(host.dom, deployBtn, (i & 1) ? "Deploy A" : "Deploy B");
+            mf_dom_update_and_layout(host.dom, 1140.0f, 760.0f, 1.0f / 60.0f);
+        }
+        double dirtyUs = (CACurrentMediaTime() - dt0) * 1e6 / 60.0;
+
+        double ct0 = CACurrentMediaTime();
+        for (int i = 0; i < 600; i++) {
+            mf_dom_update_and_layout(host.dom, 1140.0f, 760.0f, 1.0f / 60.0f);
+        }
+        double cleanUs = (CACurrentMediaTime() - ct0) * 1e6 / 600.0;
+        printf("  [perf] MFDomHost + CoreText layout: warm dirty=%.1f us/frame | clean skip=%.3f us/frame\n",
+               dirtyUs, cleanUs);
+        CHECK(dirtyUs < 2000.0);
+        CHECK(cleanUs < 20.0);
+
         [gfx releaseImage:imgId];
         host = nil; /* triggers dealloc -> mf_dom_destroy */
 

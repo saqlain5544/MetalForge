@@ -7,7 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MF_CSS_TEXT_CACHE_CAP 256
+#define MF_CSS_TEXT_CACHE_SETS    128
+#define MF_CSS_TEXT_CACHE_WAYS    4
+#define MF_CSS_TEXT_CACHE_CAP     (MF_CSS_TEXT_CACHE_SETS * MF_CSS_TEXT_CACHE_WAYS)
+#define MF_CSS_FONT_CACHE_SETS    16
+#define MF_CSS_FONT_CACHE_WAYS    4
+#define MF_CSS_FONT_CACHE_CAP     (MF_CSS_FONT_CACHE_SETS * MF_CSS_FONT_CACHE_WAYS)
+#define MF_CSS_MEASURE_CACHE_CAP  512
 
 typedef struct {
     uint64_t key;
@@ -20,6 +26,23 @@ typedef struct {
 } MfCssTextCacheSlot;
 
 typedef struct {
+    uint64_t key;
+    uint64_t last_use;
+    __strong NSFont *font;
+    float    ascent;
+    float    descent;
+    float    ascii_adv[128];
+    uint8_t  used;
+} MfCssFontCacheSlot;
+
+typedef struct {
+    uint64_t key;
+    float    v0;
+    float    v1;
+    uint8_t  used;
+} MfCssMeasureSlot;
+
+typedef struct {
     MfCssTree *tree;
     __unsafe_unretained MFCssRenderer *renderer;
 } MfCssMeasureBridge;
@@ -27,6 +50,7 @@ typedef struct {
 typedef struct {
     __unsafe_unretained MFCssRenderer *renderer;
     const MfCssTypography *typo;
+    const MfCssFontCacheSlot *font_slot;
 } MfCssAdvanceCtx;
 
 /* =========================================================================
@@ -161,9 +185,95 @@ static NSFont *mf_css_build_nsfont(const MfCssTypography *typo, float resolvedSi
     return finalFont ?: base;
 }
 
+static inline uint32_t mf_css_weight_bucket(float w) {
+    if (w <= 150.0f) return 100u;
+    if (w <= 250.0f) return 200u;
+    if (w <= 350.0f) return 300u;
+    if (w <= 450.0f) return 400u;
+    if (w <= 550.0f) return 500u;
+    if (w <= 650.0f) return 600u;
+    if (w <= 750.0f) return 700u;
+    if (w <= 850.0f) return 800u;
+    return 900u;
+}
+
+static inline uint64_t mf_css_font_cache_key(const MfCssTypography *typo, float sz) {
+    uint32_t qFS = (uint32_t)lroundf(fmaxf(4.0f, sz) * 4.0f);
+    uint32_t wb  = mf_css_weight_bucket(typo ? typo->font_weight : 400.0f);
+    uint32_t gen = typo ? typo->font_generic : MF_CSS_FONT_SANS;
+    uint32_t sty = typo ? typo->font_style : 0u;
+    uint32_t tab = typo ? (uint32_t)typo->tabular_nums : 0u;
+    uint64_t h = 14695981039346656037ULL;
+    h = mf_fnv1a(&qFS, sizeof(qFS), h);
+    h = mf_fnv1a(&wb,  sizeof(wb),  h);
+    h = mf_fnv1a(&gen, sizeof(gen), h);
+    h = mf_fnv1a(&sty, sizeof(sty), h);
+    h = mf_fnv1a(&tab, sizeof(tab), h);
+    if (typo && typo->font_family[0] != '\0') {
+        h = mf_fnv1a(typo->font_family, strnlen(typo->font_family, sizeof(typo->font_family)), h);
+    }
+    return h;
+}
+
+static inline uint64_t mf_css_measure_base_key(const char *utf8, size_t len, const MfCssTypography *typo) {
+    float fs = (typo && typo->font_size.unit == MF_CSS_UNIT_PX && typo->font_size.value > 0.0f)
+        ? typo->font_size.value : 14.0f;
+    uint64_t h = mf_fnv1a(utf8, len, 14695981039346656037ULL);
+    uint64_t fk = mf_css_font_cache_key(typo, fs);
+    h = mf_fnv1a(&fk, sizeof(fk), h);
+    if (typo) {
+        h = mf_fnv1a(&typo->line_height, sizeof(typo->line_height), h);
+        h = mf_fnv1a(&typo->line_height_px, sizeof(typo->line_height_px), h);
+        h = mf_fnv1a(&typo->letter_spacing, sizeof(typo->letter_spacing), h);
+        h = mf_fnv1a(&typo->word_spacing, sizeof(typo->word_spacing), h);
+        h = mf_fnv1a(&typo->white_space, sizeof(typo->white_space), h);
+        h = mf_fnv1a(&typo->overflow_wrap, sizeof(typo->overflow_wrap), h);
+        h = mf_fnv1a(&typo->line_clamp, sizeof(typo->line_clamp), h);
+        h = mf_fnv1a(&typo->optimal_wrapping, sizeof(typo->optimal_wrapping), h);
+    }
+    return h;
+}
+
+static inline float mf_css_measure_ascii_fast(const char *utf8, size_t len,
+                                              const MfCssTypography *typo,
+                                              const MfCssFontCacheSlot *fc,
+                                              BOOL *outIsAscii) {
+    float kern = typo ? typo->letter_spacing : 0.0f;
+    float wsp  = typo ? typo->word_spacing   : 0.0f;
+    float adv  = 0.0f;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = (uint8_t)utf8[i];
+        if (c >= 0x20u && c <= 0x7Eu) {
+            adv += fc->ascii_adv[c];
+            if (c == ' ') adv += wsp;
+            if (i + 1 < len) adv += kern;
+        } else if (c == '\t') {
+            adv += fc->ascii_adv[' '] * 4.0f;
+        } else {
+            *outIsAscii = NO;
+            return 0.0f;
+        }
+    }
+    *outIsAscii = YES;
+    return fmaxf(0.0f, adv);
+}
+
+@interface MFCssRenderer ()
+- (MfCssFontCacheSlot *)_cachedFontForTypo:(const MfCssTypography *)typo size:(float)sz;
+- (BOOL)_lookupMinMax:(uint64_t)key outMin:(float *)outMin outMax:(float *)outMax;
+- (void)_storeMinMax:(uint64_t)key minW:(float)minW maxW:(float)maxW;
+- (BOOL)_lookupWrapH:(uint64_t)key outH:(float *)outH;
+- (void)_storeWrapH:(uint64_t)key h:(float)h;
+@end
+
 static float mf_css_advance_callback(const char *utf8, size_t len, void *ctx) {
     MfCssAdvanceCtx *ac = (MfCssAdvanceCtx *)ctx;
-    if (!ac || !ac->renderer) return (float)len * 8.0f;
+    if (!ac || !ac->renderer || !utf8 || len == 0) return 0.0f;
+    if (ac->font_slot) {
+        BOOL isAscii = NO;
+        float fast = mf_css_measure_ascii_fast(utf8, len, ac->typo, ac->font_slot, &isAscii);
+        if (isAscii) return fast;
+    }
     return [ac->renderer measureText:utf8 length:len typography:ac->typo];
 }
 
@@ -198,18 +308,42 @@ static void mf_css_metal_measure_node(uint32_t node_id,
         useText = xformBuf;
     }
 
-    MfCssAdvanceCtx ac = { bridge->renderer, &st->typo };
-    /* Max-content width: unconstrained single-line advance (or longest explicit line) */
-    MfCssLineBreakResult maxRes = mf_css_break_lines(useText, useLen, 1e6f, &st->typo, mf_css_advance_callback, &ac);
-    /* Min-content width: measure with tiny width to find longest indivisible word */
-    MfCssLineBreakResult minRes = mf_css_break_lines(useText, useLen, 1.0f, &st->typo, mf_css_advance_callback, &ac);
+    MFCssRenderer *r = bridge->renderer;
+    uint64_t baseKey = mf_css_measure_base_key(useText, useLen, &st->typo);
+    float minW = 0.0f, maxW = 0.0f;
+    MfCssFontCacheSlot *fc = NULL;
 
-    float targetW = (avail_w > 0.0f) ? avail_w : maxRes.max_line_width;
-    MfCssLineBreakResult wrapped = mf_css_break_lines(useText, useLen, targetW, &st->typo, mf_css_advance_callback, &ac);
+    if (![r _lookupMinMax:baseKey outMin:&minW outMax:&maxW]) {
+        float fs = (st->typo.font_size.unit == MF_CSS_UNIT_PX && st->typo.font_size.value > 0.0f)
+            ? st->typo.font_size.value : 14.0f;
+        fc = [r _cachedFontForTypo:&st->typo size:fs];
+        MfCssAdvanceCtx ac = { r, &st->typo, fc };
+        MfCssLineBreakResult maxRes = mf_css_break_lines(useText, useLen, 1e6f, &st->typo, mf_css_advance_callback, &ac);
+        MfCssLineBreakResult minRes = mf_css_break_lines(useText, useLen, 1.0f, &st->typo, mf_css_advance_callback, &ac);
+        minW = ceilf(minRes.max_line_width);
+        maxW = ceilf(maxRes.max_line_width);
+        [r _storeMinMax:baseKey minW:minW maxW:maxW];
+    }
 
-    if (out_min_w) *out_min_w = ceilf(minRes.max_line_width);
-    if (out_max_w) *out_max_w = ceilf(maxRes.max_line_width);
-    if (out_h)     *out_h     = ceilf(wrapped.total_height);
+    float targetW = (avail_w > 0.0f) ? avail_w : maxW;
+    uint32_t qTW = (uint32_t)lroundf(fmaxf(1.0f, targetW) * 2.0f);
+    uint64_t wrapKey = mf_fnv1a(&qTW, sizeof(qTW), baseKey);
+    float totalH = 0.0f;
+    if (![r _lookupWrapH:wrapKey outH:&totalH]) {
+        if (!fc) {
+            float fs = (st->typo.font_size.unit == MF_CSS_UNIT_PX && st->typo.font_size.value > 0.0f)
+                ? st->typo.font_size.value : 14.0f;
+            fc = [r _cachedFontForTypo:&st->typo size:fs];
+        }
+        MfCssAdvanceCtx ac = { r, &st->typo, fc };
+        MfCssLineBreakResult wrapped = mf_css_break_lines(useText, useLen, targetW, &st->typo, mf_css_advance_callback, &ac);
+        totalH = ceilf(wrapped.total_height);
+        [r _storeWrapH:wrapKey h:totalH];
+    }
+
+    if (out_min_w) *out_min_w = minW;
+    if (out_max_w) *out_max_w = maxW;
+    if (out_h)     *out_h     = totalH;
 }
 
 static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
@@ -227,6 +361,11 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
 @implementation MFCssRenderer {
     __weak MFMetalContext *_gfx;
     MfCssTextCacheSlot     _textCache[MF_CSS_TEXT_CACHE_CAP];
+    MfCssFontCacheSlot     _fontCache[MF_CSS_FONT_CACHE_CAP];
+    MfCssMeasureSlot       _minmaxCache[MF_CSS_MEASURE_CACHE_CAP];
+    MfCssMeasureSlot       _wrapCache[MF_CSS_MEASURE_CACHE_CAP];
+    uint8_t               *_bakeScratch;
+    size_t                 _bakeScratchCap;
     uint64_t               _useClock;
     MfCssMeasureBridge     _measureBridge;
 }
@@ -237,6 +376,11 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
     if ((self = [super init])) {
         _gfx = ctx;
         memset(_textCache, 0, sizeof(_textCache));
+        memset(_fontCache, 0, sizeof(_fontCache));
+        memset(_minmaxCache, 0, sizeof(_minmaxCache));
+        memset(_wrapCache, 0, sizeof(_wrapCache));
+        _bakeScratch = NULL;
+        _bakeScratchCap = 0;
         _useClock = 1;
         _measureBridge.tree = NULL;
         _measureBridge.renderer = self;
@@ -246,6 +390,15 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
 
 - (void)dealloc {
     [self purgeTextCache];
+    for (int i = 0; i < MF_CSS_FONT_CACHE_CAP; i++) {
+        _fontCache[i].font = nil;
+        _fontCache[i].used = 0;
+    }
+    if (_bakeScratch) {
+        free(_bakeScratch);
+        _bakeScratch = NULL;
+        _bakeScratchCap = 0;
+    }
 }
 
 - (void)purgeTextCache {
@@ -254,6 +407,87 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
         _textCache[i].used = 0;
         _textCache[i].key = 0;
     }
+    memset(_minmaxCache, 0, sizeof(_minmaxCache));
+    memset(_wrapCache, 0, sizeof(_wrapCache));
+}
+
+- (MfCssFontCacheSlot *)_cachedFontForTypo:(const MfCssTypography *)typo size:(float)sz {
+    uint64_t fk = mf_css_font_cache_key(typo, sz);
+    uint32_t base = (uint32_t)(fk & (MF_CSS_FONT_CACHE_SETS - 1u)) * MF_CSS_FONT_CACHE_WAYS;
+    int lruIdx = (int)base;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t w = 0; w < MF_CSS_FONT_CACHE_WAYS; w++) {
+        int idx = (int)(base + w);
+        if (_fontCache[idx].used && _fontCache[idx].key == fk && _fontCache[idx].font) {
+            _fontCache[idx].last_use = ++_useClock;
+            return &_fontCache[idx];
+        }
+        if (!_fontCache[idx].used) {
+            lruIdx = idx;
+            oldest = 0;
+        } else if (_fontCache[idx].last_use < oldest) {
+            oldest = _fontCache[idx].last_use;
+            lruIdx = idx;
+        }
+    }
+
+    NSFont *font = mf_css_build_nsfont(typo, sz);
+    CTFontRef ctFont = (__bridge CTFontRef)font;
+    MfCssFontCacheSlot *slot = &_fontCache[lruIdx];
+    slot->key = fk;
+    slot->last_use = ++_useClock;
+    slot->font = font;
+    slot->ascent = (float)CTFontGetAscent(ctFont);
+    slot->descent = (float)CTFontGetDescent(ctFont);
+    memset(slot->ascii_adv, 0, sizeof(slot->ascii_adv));
+
+    /* Precompute exact CoreText advances for all printable ASCII 0x20..0x7E ONCE per font */
+    UniChar chars[96];
+    CGGlyph glyphs[96];
+    CGSize advs[96];
+    for (int i = 0; i < 95; i++) chars[i] = (UniChar)(0x20 + i);
+    CTFontGetGlyphsForCharacters(ctFont, chars, glyphs, 95);
+    CTFontGetAdvancesForGlyphs(ctFont, kCTFontOrientationHorizontal, glyphs, advs, 95);
+    for (int i = 0; i < 95; i++) {
+        slot->ascii_adv[0x20 + i] = (float)advs[i].width;
+    }
+    slot->used = 1;
+    return slot;
+}
+
+- (BOOL)_lookupMinMax:(uint64_t)key outMin:(float *)outMin outMax:(float *)outMax {
+    MfCssMeasureSlot *s = &_minmaxCache[key & (MF_CSS_MEASURE_CACHE_CAP - 1u)];
+    if (s->used && s->key == key) {
+        if (outMin) *outMin = s->v0;
+        if (outMax) *outMax = s->v1;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)_storeMinMax:(uint64_t)key minW:(float)minW maxW:(float)maxW {
+    MfCssMeasureSlot *s = &_minmaxCache[key & (MF_CSS_MEASURE_CACHE_CAP - 1u)];
+    s->key = key;
+    s->v0 = minW;
+    s->v1 = maxW;
+    s->used = 1;
+}
+
+- (BOOL)_lookupWrapH:(uint64_t)key outH:(float *)outH {
+    MfCssMeasureSlot *s = &_wrapCache[key & (MF_CSS_MEASURE_CACHE_CAP - 1u)];
+    if (s->used && s->key == key) {
+        if (outH) *outH = s->v0;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)_storeWrapH:(uint64_t)key h:(float)h {
+    MfCssMeasureSlot *s = &_wrapCache[key & (MF_CSS_MEASURE_CACHE_CAP - 1u)];
+    s->key = key;
+    s->v0 = h;
+    s->v1 = 0.0f;
+    s->used = 1;
 }
 
 - (void)attachMeasureFnToNode:(uint32_t)nodeId inTree:(MfCssTree *)tree {
@@ -295,10 +529,17 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
     if (!utf8 || len == 0) return 0.0f;
     float fs = (typo && typo->font_size.unit == MF_CSS_UNIT_PX && typo->font_size.value > 0.0f)
         ? typo->font_size.value : 14.0f;
+    MfCssFontCacheSlot *fc = [self _cachedFontForTypo:typo size:fs];
+    if (fc) {
+        BOOL isAscii = NO;
+        float fast = mf_css_measure_ascii_fast(utf8, len, typo, fc, &isAscii);
+        if (isAscii) return fast;
+    }
+
     NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
     if (!str) return (float)len * fs * 0.55f;
 
-    NSFont *font = mf_css_build_nsfont(typo, fs);
+    NSFont *font = fc ? fc->font : mf_css_build_nsfont(typo, fs);
     NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObject:font forKey:NSFontAttributeName];
     if (typo && fabsf(typo->letter_spacing) > 1e-4f) {
         attrs[NSKernAttributeName] = @(typo->letter_spacing);
@@ -416,9 +657,11 @@ static void mf_css_draw_decoration(CGContextRef cg,
     h = mf_fnv1a(&effTypo.text_shadow.offset_x, sizeof(float) * 3, h);
     h = mf_fnv1a(&shC, sizeof(shC), h);
 
-    int lruSlot = 0;
+    uint32_t setBase = (uint32_t)(h & (MF_CSS_TEXT_CACHE_SETS - 1u)) * MF_CSS_TEXT_CACHE_WAYS;
+    int lruSlot = (int)setBase;
     uint64_t oldestUse = UINT64_MAX;
-    for (int i = 0; i < MF_CSS_TEXT_CACHE_CAP; i++) {
+    for (uint32_t w = 0; w < MF_CSS_TEXT_CACHE_WAYS; w++) {
+        int i = (int)(setBase + w);
         if (_textCache[i].used && _textCache[i].key == h && _textCache[i].tex) {
             _textCache[i].last_use = ++_useClock;
             return &_textCache[i];
@@ -442,7 +685,8 @@ static void mf_css_draw_decoration(CGContextRef cg,
         useText = xformBuf;
     }
 
-    MfCssAdvanceCtx ac = { self, &effTypo };
+    MfCssFontCacheSlot *fc = [self _cachedFontForTypo:&effTypo size:effTypo.font_size.value];
+    MfCssAdvanceCtx ac = { self, &effTypo, fc };
     MfCssLineBreakResult br = mf_css_break_lines(useText, useLen, fmaxf(1.0f, maxW),
                                                  &effTypo, mf_css_advance_callback, &ac);
     if (br.line_count == 0) return NULL;
@@ -475,15 +719,21 @@ static void mf_css_draw_decoration(CGContextRef cg,
     if (pxH > 4096) { pxH = 4096; ptH = (float)pxH / scale; }
 
     size_t bpr = (size_t)pxW * 4u;
-    uint8_t *buf = (uint8_t *)calloc((size_t)pxH, bpr);
-    if (!buf) return NULL;
+    size_t needBytes = (size_t)pxH * bpr;
+    if (needBytes > _bakeScratchCap) {
+        uint8_t *nb = (uint8_t *)realloc(_bakeScratch, needBytes);
+        if (!nb) return NULL;
+        _bakeScratch = nb;
+        _bakeScratchCap = needBytes;
+    }
+    uint8_t *buf = _bakeScratch;
+    memset(buf, 0, needBytes);
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
                                             (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
     if (!cg) {
         CGColorSpaceRelease(cs);
-        free(buf);
         return NULL;
     }
 
@@ -495,10 +745,9 @@ static void mf_css_draw_decoration(CGContextRef cg,
     CGContextSetAllowsFontSubpixelPositioning(cg, true);
     CGContextSetShouldSubpixelPositionFonts(cg, true);
 
-    NSFont *font = mf_css_build_nsfont(&effTypo, effTypo.font_size.value);
-    CTFontRef ctFont = (__bridge CTFontRef)font;
-    float ascent  = (float)CTFontGetAscent(ctFont);
-    float descent = (float)CTFontGetDescent(ctFont);
+    NSFont *font = fc ? fc->font : mf_css_build_nsfont(&effTypo, effTypo.font_size.value);
+    float ascent  = fc ? fc->ascent  : (float)CTFontGetAscent((__bridge CTFontRef)font);
+    float descent = fc ? fc->descent : (float)CTFontGetDescent((__bridge CTFontRef)font);
     NSColor *fgColor = [NSColor colorWithSRGBRed:rgbaC.r green:rgbaC.g blue:rgbaC.b alpha:rgbaC.a];
 
     MfScriptInfo si = mf_utf8_analyze(useText, useLen);
@@ -636,7 +885,6 @@ static void mf_css_draw_decoration(CGContextRef cg,
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH)
                mipmapLevel:0 withBytes:buf bytesPerRow:bpr];
     }
-    free(buf);
     if (!tex) return NULL;
 
     MfCssTextCacheSlot *slot = &_textCache[lruSlot];
@@ -791,12 +1039,37 @@ static BOOL mf_css_compute_ancestor_clip(const MfCssTree *tree,
             inOverlay = YES;
         }
 
-        /* Apply tightest ancestor overflow clip if any */
+        /* Apply tightest ancestor overflow clip if any + early cull offscreen scrolled nodes */
         simd_float4 clipRect = simd_make_float4(0, 0, 0, 0);
         float clipRad = 0.0f;
         BOOL hasAncClip = mf_css_compute_ancestor_clip(tree, nid, &clipRect, &clipRad);
         if (hasAncClip) {
             if (clipRect.z <= 0.0f || clipRect.w <= 0.0f) continue;
+            const float *m = lr.world_matrix.m;
+            BOOL simple2D = (fabsf(m[1]) < 1e-4f && fabsf(m[4]) < 1e-4f &&
+                             fabsf(m[3]) < 1e-4f && fabsf(m[7]) < 1e-4f &&
+                             fabsf(m[11]) < 1e-4f && fabsf(m[15] - 1.0f) < 1e-4f);
+            if (simple2D) {
+                float sx0 = m[0] * lr.border_box.x + m[12];
+                float sy0 = m[5] * lr.border_box.y + m[13];
+                float sx1 = m[0] * (lr.border_box.x + lr.border_box.w) + m[12];
+                float sy1 = m[5] * (lr.border_box.y + lr.border_box.h) + m[13];
+                float minX = fminf(sx0, sx1), maxX = fmaxf(sx0, sx1);
+                float minY = fminf(sy0, sy1), maxY = fmaxf(sy0, sy1);
+                float padM = 8.0f + st->outline.width + st->outline.offset;
+                for (uint32_t si = 0; si < st->shadow_count; si++) {
+                    const MfCssBoxShadow *sh = &st->shadows[si];
+                    if (!sh->inset) {
+                        float sp = sh->blur_radius * 2.0f + fabsf(sh->spread_radius) +
+                                   fmaxf(fabsf(sh->offset_x), fabsf(sh->offset_y));
+                        if (sp > padM) padM = sp;
+                    }
+                }
+                if (maxX + padM < clipRect.x || minX - padM > clipRect.x + clipRect.z ||
+                    maxY + padM < clipRect.y || minY - padM > clipRect.y + clipRect.w) {
+                    continue;
+                }
+            }
             if (clipRad > 0.5f) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
             else                [_gfx pushClipRect:clipRect];
         }

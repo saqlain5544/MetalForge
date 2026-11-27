@@ -500,8 +500,8 @@ static void studio_webui_on_any_input(MfDom *dom, MfDomEvent *e, void *ud);
     BOOL anim = [_host updateAndRenderInRect:rect dark:dark dt:dt time:nowSec];
     _lastSolveUs = _host.lastLayoutUs;
     if (_preset == 0 && (!_solveBadgeSynced || _lastSolveEventCount != _eventCount)) {
-        /* Skip frame-0 one-time CoreText warmup spike so KPI reflects true steady-state solve latency */
-        if (_lastSolveUs < 15000.0f || _solveBadgeSynced) {
+        /* Capture steady-state dirty solve latency (ignore frame-0 cold font init and 0-cost clean skips) */
+        if (_lastSolveUs > 15.0f && _lastSolveUs < 15000.0f) {
             _solveBadgeSynced = YES;
             _lastSolveEventCount = _eventCount;
             uint32_t sk = mf_dom_get_by_id(_host.dom, "kpi-solve");

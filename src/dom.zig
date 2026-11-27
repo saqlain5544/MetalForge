@@ -193,6 +193,12 @@ pub const Dom = struct {
     last_mouse_x: f32 = -1e6,
     last_mouse_y: f32 = -1e6,
     dirty: bool = true,
+    has_layout: bool = false,
+    had_active_anim: bool = false,
+    last_origin_x: f32 = 0.0,
+    last_origin_y: f32 = 0.0,
+    last_layout_w: f32 = 0.0,
+    last_layout_h: f32 = 0.0,
 
     img_resolver: DomImageResolverFn = null,
     img_resolver_ctx: ?*anyopaque = null,
@@ -211,6 +217,12 @@ pub const Dom = struct {
         self.last_mouse_x = -1e6;
         self.last_mouse_y = -1e6;
         self.dirty = true;
+        self.has_layout = false;
+        self.had_active_anim = false;
+        self.last_origin_x = 0.0;
+        self.last_origin_y = 0.0;
+        self.last_layout_w = 0.0;
+        self.last_layout_h = 0.0;
         self.img_resolver = null;
         self.img_resolver_ctx = null;
         self.measure_hook = null;
@@ -988,8 +1000,28 @@ pub const Dom = struct {
 
     pub fn updateAndLayoutInRect(self: *Dom, origin_x: f32, origin_y: f32, width: f32, height: f32, dt: f32) bool {
         if (self.root_id == DOM_INVALID) return false;
-        self.env.viewport_w = @max(1.0, T.finiteOr(width, 1280.0));
-        self.env.viewport_h = @max(1.0, T.finiteOr(height, 800.0));
+        const ox = T.finiteOr(origin_x, 0.0);
+        const oy = T.finiteOr(origin_y, 0.0);
+        const w = @max(1.0, T.finiteOr(width, 1280.0));
+        const h = @max(1.0, T.finiteOr(height, 800.0));
+
+        const rect_changed = !self.has_layout or
+            @abs(ox - self.last_origin_x) > 1e-4 or
+            @abs(oy - self.last_origin_y) > 1e-4 or
+            @abs(w - self.last_layout_w) > 1e-4 or
+            @abs(h - self.last_layout_h) > 1e-4;
+
+        // Fast path: skip full CSS cascade + Grid solve when nothing changed and no animations run!
+        if (!self.dirty and !self.had_active_anim and !rect_changed) {
+            return false;
+        }
+
+        self.env.viewport_w = w;
+        self.env.viewport_h = h;
+        self.last_origin_x = ox;
+        self.last_origin_y = oy;
+        self.last_layout_w = w;
+        self.last_layout_h = h;
 
         self.css_tree.reset();
         self.css_tree.env = self.env;
@@ -1001,9 +1033,11 @@ pub const Dom = struct {
 
         const root_cid = self.nodes[self.root_id].css_node_id;
         if (root_cid != T.INVALID) {
-            self.css_tree.solve(root_cid, T.finiteOr(origin_x, 0.0), T.finiteOr(origin_y, 0.0), self.env.viewport_w, self.env.viewport_h);
+            self.css_tree.solve(root_cid, ox, oy, w, h);
         }
         self.dirty = false;
+        self.has_layout = true;
+        self.had_active_anim = any_anim;
         return any_anim;
     }
 
@@ -1113,6 +1147,53 @@ pub const Dom = struct {
         return false;
     }
 
+    fn nodeMatchesHoverRuleOrListener(self: *const Dom, id: u32) bool {
+        if (id == DOM_INVALID or id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
+        const hover_bit = @intFromEnum(T.StateFlags.hover);
+        var cur: u32 = id;
+        var guard: usize = 0;
+        while (cur != DOM_INVALID and cur < MAX_DOM_NODES and self.nodes[cur].used and guard < 64) : (guard += 1) {
+            const c16: u16 = @intCast(cur);
+            for (0..MAX_EVENTS_TOTAL) |li| {
+                const l = self.listeners[li];
+                if (l.used and l.node_id == c16 and
+                    (l.kind == @intFromEnum(EventKind.mouse_enter) or
+                    l.kind == @intFromEnum(EventKind.mouse_leave) or
+                    l.kind == @intFromEnum(EventKind.hover)))
+                {
+                    return true;
+                }
+            }
+            const node = &self.nodes[cur];
+            var sels: [MAX_CLASSES_PER_NODE + 2]u64 = undefined;
+            var sc: usize = 0;
+            sels[sc] = T.hashStr(tagName(node.tag));
+            sc += 1;
+            for (0..node.class_count) |ci| {
+                sels[sc] = node.class_hashes[ci];
+                sc += 1;
+            }
+            if (node.id_hash != 0) {
+                sels[sc] = node.id_hash;
+                sc += 1;
+            }
+            for (0..self.sheet.rule_count) |ri| {
+                const r = &self.sheet.rules[ri];
+                if ((r.state_mask & hover_bit) == 0) continue;
+                var m1 = (r.selector_hash == 0);
+                var m2 = (r.selector_hash2 == 0);
+                for (sels[0..sc]) |sh| {
+                    if (sh == r.selector_hash) m1 = true;
+                    if (sh == r.selector_hash2) m2 = true;
+                }
+                if (m1 and m2) return true;
+            }
+            const p = node.parent;
+            cur = if (p == NO_NODE) DOM_INVALID else p;
+        }
+        return false;
+    }
+
     pub fn dispatchMouseMove(self: *Dom, x: f32, y: f32) bool {
         self.last_mouse_x = x;
         self.last_mouse_y = y;
@@ -1134,8 +1215,10 @@ pub const Dom = struct {
                 var ee = DomEvent{ .kind = @intFromEnum(EventKind.mouse_enter), .target_id = hit, .x = x, .y = y };
                 self.fireSingle(hit, &ee);
             }
-            self.dirty = true;
-            changed = true;
+            if (self.nodeMatchesHoverRuleOrListener(old) or self.nodeMatchesHoverRuleOrListener(hit)) {
+                self.dirty = true;
+                changed = true;
+            }
         }
         if (hit != DOM_INVALID) {
             var he = DomEvent{ .kind = @intFromEnum(EventKind.hover), .x = x, .y = y };
@@ -1973,8 +2056,15 @@ export fn mf_dom_dispatch_key(d_opt: ?*Dom, key_code: u32, utf8_ptr: ?[*]const u
 }
 export fn mf_dom_set_env(d_opt: ?*Dom, env: T.CssEnv) void {
     if (d_opt) |d| {
+        const changed = (@abs(d.env.viewport_w - env.viewport_w) > 1e-4) or
+            (@abs(d.env.viewport_h - env.viewport_h) > 1e-4) or
+            (@abs(d.env.backing_scale - env.backing_scale) > 1e-4) or
+            (@abs(d.env.root_font_size - env.root_font_size) > 1e-4) or
+            (d.env.dark_mode != env.dark_mode) or
+            (d.env.reduced_motion != env.reduced_motion) or
+            (d.env.high_contrast != env.high_contrast);
         d.env = env;
-        d.dirty = true;
+        if (changed) d.dirty = true;
     }
 }
 export fn mf_dom_update_and_layout(d_opt: ?*Dom, w: f32, h: f32, dt: f32) bool {
