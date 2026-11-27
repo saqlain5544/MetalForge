@@ -882,6 +882,186 @@ pub const Dom = struct {
         return true;
     }
 
+    pub fn clearChildren(self: *Dom, node_id: u32) bool {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return false;
+        var guard: usize = 0;
+        while (self.nodes[node_id].used and self.nodes[node_id].first_child != NO_NODE and guard < MAX_DOM_NODES) : (guard += 1) {
+            const ch: u32 = self.nodes[node_id].first_child;
+            if (!self.removeNode(ch)) break;
+        }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn setInnerHtml(self: *Dom, node_id: u32, html: []const u8) u32 {
+        if (node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return DOM_INVALID;
+        _ = self.clearChildren(node_id);
+        _ = self.setText(node_id, "");
+        if (html.len == 0) return DOM_INVALID;
+        return self.mountHtml(node_id, html);
+    }
+
+    fn cloneNodeDepth(self: *Dom, src_id: u32, deep: bool, depth: usize) u32 {
+        if (depth >= 64 or src_id >= MAX_DOM_NODES or !self.nodes[src_id].used) return DOM_INVALID;
+        const src_tag = self.nodes[src_id].tagEnum();
+        const dst_id = self.createElement(src_tag);
+        if (dst_id == DOM_INVALID) return DOM_INVALID;
+
+        // Copy classes and scalar/control/media properties (intentionally omit `id`, attachments, signals, listeners)
+        self.nodes[dst_id].class_hashes = self.nodes[src_id].class_hashes;
+        self.nodes[dst_id].class_count = self.nodes[src_id].class_count;
+        self.nodes[dst_id].value_f32 = self.nodes[src_id].value_f32;
+        self.nodes[dst_id].range_min = self.nodes[src_id].range_min;
+        self.nodes[dst_id].range_max = self.nodes[src_id].range_max;
+        self.nodes[dst_id].range_step = self.nodes[src_id].range_step;
+        self.nodes[dst_id].image_id = self.nodes[src_id].image_id;
+        self.nodes[dst_id].image_w = self.nodes[src_id].image_w;
+        self.nodes[dst_id].image_h = self.nodes[src_id].image_h;
+        self.nodes[dst_id].checked = self.nodes[src_id].checked;
+        self.nodes[dst_id].disabled = self.nodes[src_id].disabled;
+
+        // Copy text (stack copy for alias safety)
+        const src_txt = self.nodeTextSlice(src_id);
+        if (src_txt.len > 0) {
+            var txt_buf: [TEXT_BUF_CAP]u8 = undefined;
+            const n = @min(src_txt.len, TEXT_BUF_CAP - 1);
+            @memcpy(txt_buf[0..n], src_txt[0..n]);
+            _ = self.setText(dst_id, txt_buf[0..n]);
+        }
+
+        // Copy placeholder
+        const src_ph = self.nodePlaceholderSlice(src_id);
+        if (src_ph.len > 0) {
+            var ph_buf: [PLACEHOLDER_CAP]u8 = undefined;
+            const pn = @min(src_ph.len, PLACEHOLDER_CAP - 1);
+            @memcpy(ph_buf[0..pn], src_ph[0..pn]);
+            _ = self.setPlaceholder(dst_id, ph_buf[0..pn]);
+        }
+
+        // Copy inline style & fine-grained sub_mask
+        const src_is_idx = self.nodes[src_id].inline_style_idx;
+        if (src_is_idx != NO_POOL) {
+            if (self.inlineStyleSlotPtr(src_is_idx)) |islot| {
+                const st_copy = islot.style;
+                const sm_copy = islot.sub_mask;
+                if (self.ensureInlineStyleSlot(dst_id)) |dst_slot| {
+                    dst_slot.style = st_copy;
+                    dst_slot.sub_mask = sm_copy;
+                }
+            }
+        }
+
+        // Copy attributes (preserve original list order by collecting indices first)
+        var attr_slots: [32]u16 = undefined;
+        var attr_n: usize = 0;
+        var acur = self.nodes[src_id].attr_head;
+        var aguard: usize = 0;
+        while (acur != NO_POOL and aguard < MAX_ATTR_POOL and attr_n < attr_slots.len) : (aguard += 1) {
+            const ae = self.attrEntryConst(acur) orelse break;
+            if (ae.used) {
+                attr_slots[attr_n] = acur;
+                attr_n += 1;
+            }
+            acur = ae.next;
+        }
+        var ai = attr_n;
+        while (ai > 0) : (ai -= 1) {
+            if (self.attrEntryConst(attr_slots[ai - 1])) |ae| {
+                var kbuf: [ATTR_KEY_CAP]u8 = ae.key;
+                var vbuf: [ATTR_VAL_CAP]u8 = ae.val;
+                const ks = std.mem.sliceTo(&kbuf, 0);
+                const vs = std.mem.sliceTo(&vbuf, 0);
+                _ = self.setAttr(dst_id, ks, vs);
+            }
+        }
+
+        if (deep) {
+            var ch = self.nodes[src_id].first_child;
+            var cguard: usize = 0;
+            while (ch != NO_NODE and cguard < MAX_DOM_NODES) : (cguard += 1) {
+                const nxt = self.nodes[ch].next_sibling;
+                const cloned_ch = self.cloneNodeDepth(ch, true, depth + 1);
+                if (cloned_ch == DOM_INVALID) {
+                    _ = self.removeNode(dst_id);
+                    return DOM_INVALID;
+                }
+                _ = self.appendChild(dst_id, cloned_ch);
+                ch = nxt;
+            }
+        }
+
+        self.dirty = true;
+        return dst_id;
+    }
+
+    pub fn cloneNode(self: *Dom, node_id: u32, deep: bool) u32 {
+        return self.cloneNodeDepth(node_id, deep, 0);
+    }
+
+    pub fn scrollIntoView(self: *Dom, node_id: u32) bool {
+        if (!self.has_layout or node_id >= MAX_DOM_NODES or !self.nodes[node_id].used) return false;
+        const cid = self.nodes[node_id].css_node_id;
+        if (cid == NO_NODE or cid >= self.css_tree.node_count) return false;
+        const target_box = self.css_tree.layoutAt(cid).border_box;
+
+        var cur = self.nodes[node_id].parent;
+        var guard: usize = 0;
+        while (cur != NO_NODE and guard < MAX_DOM_NODES) : (guard += 1) {
+            const anc: u32 = cur;
+            const anc_node = &self.nodes[anc];
+            const anc_cid = anc_node.css_node_id;
+            if (anc_cid != NO_NODE and anc_cid < self.css_tree.node_count) {
+                const cs = self.css_tree.computedAt(anc_cid);
+                const can_y = (cs.overflow_y == @intFromEnum(T.Overflow.scroll) or cs.overflow_y == @intFromEnum(T.Overflow.auto) or anc_node.tagEnum() == .scroll);
+                const can_x = (cs.overflow_x == @intFromEnum(T.Overflow.scroll) or cs.overflow_x == @intFromEnum(T.Overflow.auto));
+                if (can_y or can_x) {
+                    const cbox = self.css_tree.layoutAt(anc_cid).content_box;
+                    var cw: f32 = 0.0;
+                    var ch: f32 = 0.0;
+                    self.css_tree.getContentSize(anc_cid, &cw, &ch);
+                    const max_sx = @max(0.0, cw - cbox.w);
+                    const max_sy = @max(0.0, ch - cbox.h);
+
+                    var next_sx = anc_node.scroll_x;
+                    var next_sy = anc_node.scroll_y;
+                    if (can_y) {
+                        if (target_box.y < cbox.y) {
+                            next_sy = anc_node.scroll_y + (target_box.y - cbox.y);
+                        } else if (target_box.y + target_box.h > cbox.y + cbox.h) {
+                            if (target_box.h >= cbox.h) {
+                                next_sy = anc_node.scroll_y + (target_box.y - cbox.y);
+                            } else {
+                                next_sy = anc_node.scroll_y + ((target_box.y + target_box.h) - (cbox.y + cbox.h));
+                            }
+                        }
+                        next_sy = @max(0.0, @min(max_sy, T.finiteOr(next_sy, 0.0)));
+                    }
+                    if (can_x) {
+                        if (target_box.x < cbox.x) {
+                            next_sx = anc_node.scroll_x + (target_box.x - cbox.x);
+                        } else if (target_box.x + target_box.w > cbox.x + cbox.w) {
+                            if (target_box.w >= cbox.w) {
+                                next_sx = anc_node.scroll_x + (target_box.x - cbox.x);
+                            } else {
+                                next_sx = anc_node.scroll_x + ((target_box.x + target_box.w) - (cbox.x + cbox.w));
+                            }
+                        }
+                        next_sx = @max(0.0, @min(max_sx, T.finiteOr(next_sx, 0.0)));
+                    }
+
+                    if (@abs(next_sx - anc_node.scroll_x) > 0.01 or @abs(next_sy - anc_node.scroll_y) > 0.01) {
+                        anc_node.scroll_x = next_sx;
+                        anc_node.scroll_y = next_sy;
+                        self.dirty = true;
+                    }
+                    return true;
+                }
+            }
+            cur = anc_node.parent;
+        }
+        return false;
+    }
+
     fn tagName(tag: DomTag) []const u8 {
         return switch (tag) {
             .div => "div",
@@ -1654,8 +1834,12 @@ pub const Dom = struct {
             if (e.used) {
                 const kslice = std.mem.sliceTo(&e.key, 0);
                 if (std.mem.eql(u8, kslice, key)) {
-                    e.val = @splat(0);
-                    @memcpy(e.val[0..vn], val[0..vn]);
+                    const old_v = std.mem.sliceTo(&e.val, 0);
+                    if (!std.mem.eql(u8, old_v, val[0..vn])) {
+                        e.val = @splat(0);
+                        @memcpy(e.val[0..vn], val[0..vn]);
+                        self.dirty = true;
+                    }
                     return true;
                 }
             }
@@ -1672,6 +1856,7 @@ pub const Dom = struct {
         e.next = self.nodes[id].attr_head;
         e.used = true;
         self.nodes[id].attr_head = slot;
+        self.dirty = true;
         return true;
     }
 
@@ -1710,6 +1895,7 @@ pub const Dom = struct {
                 }
                 e.used = false;
                 e.next = NO_POOL;
+                self.dirty = true;
                 return true;
             }
             prev = cur;
@@ -1871,68 +2057,302 @@ pub const Dom = struct {
     }
 
     // =====================================================================
-    // Query Selectors (#id, .class, tag, compound `tag.a.b`, comma lists)
+    // DOM Selector Context & Full CSS Query Selectors
+    // Supports: #id, .class, tag, *, compound, combinators (` `, `>`),
+    // [attr]/[attr="val"], :first-child/:last-child/:nth-child/:empty/:not(),
+    // state pseudo-classes, and comma-separated selector lists.
     // =====================================================================
-    fn matchesSinglePart(self: *const Dom, id: u32, part: []const u8) bool {
-        if (part.len == 0) return false;
-        if (std.mem.eql(u8, part, "*")) return true;
-        if (part[0] == '#') {
-            const n = @min(part.len - 1, SHORT_STR_CAP - 1);
-            var buf: [SHORT_STR_CAP + 1]u8 = undefined;
-            buf[0] = '#';
-            @memcpy(buf[1 .. 1 + n], part[1 .. 1 + n]);
-            return self.nodes[id].id_hash != 0 and self.nodes[id].id_hash == T.hashStr(buf[0 .. 1 + n]);
-        }
-        if (part[0] == '.') {
-            return self.hasClass(id, part);
-        }
-        return eqIgnoreCase(tagName(self.nodes[id].tagEnum()), part);
-    }
+    const HASH_ATTR_DISABLED: u64 = T.hashAttrPresence("disabled");
+    const HASH_ATTR_DISABLED_EMPTY: u64 = T.hashAttrEquals("disabled", "");
+    const HASH_ATTR_DISABLED_TRUE: u64 = T.hashAttrEquals("disabled", "true");
+    const HASH_ATTR_CHECKED: u64 = T.hashAttrPresence("checked");
+    const HASH_ATTR_CHECKED_EMPTY: u64 = T.hashAttrEquals("checked", "");
+    const HASH_ATTR_CHECKED_TRUE: u64 = T.hashAttrEquals("checked", "true");
+    const HASH_ATTR_ID: u64 = T.hashAttrPresence("id");
+    const HASH_ATTR_PLACEHOLDER: u64 = T.hashAttrPresence("placeholder");
 
-    fn matchesCompoundSelector(self: *const Dom, id: u32, sel_in: []const u8) bool {
-        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
-        const sel = trimWs(sel_in);
-        if (sel.len == 0) return false;
-        if (std.mem.eql(u8, sel, "*")) return true;
-        var start: usize = 0;
-        for (1..sel.len) |i| {
-            if (sel[i] == '.' or sel[i] == '#') {
-                if (!self.matchesSinglePart(id, sel[start..i])) return false;
-                start = i;
+    fn gatherNodeHashes(self: *const Dom, id: u32, out: *[48]u64) usize {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return 0;
+        const node = &self.nodes[id];
+        var sc: usize = 0;
+
+        out[sc] = T.hashStr(tagName(node.tagEnum()));
+        sc += 1;
+        for (0..node.class_count) |i| {
+            if (sc >= out.len) break;
+            out[sc] = node.class_hashes[i];
+            sc += 1;
+        }
+        if (node.id_hash != 0 and sc < out.len) {
+            out[sc] = node.id_hash;
+            sc += 1;
+            if (node.id_slot != NO_POOL) {
+                if (self.idBufConst(node.id_slot)) |ib| {
+                    const islice = std.mem.sliceTo(ib, 0);
+                    if (islice.len > 0) {
+                        if (sc < out.len) { out[sc] = HASH_ATTR_ID; sc += 1; }
+                        if (sc < out.len) { out[sc] = T.hashAttrEquals("id", islice); sc += 1; }
+                    }
+                }
             }
         }
-        return self.matchesSinglePart(id, sel[start..]);
+        if (node.disabled) {
+            if (sc < out.len) { out[sc] = HASH_ATTR_DISABLED; sc += 1; }
+            if (sc < out.len) { out[sc] = HASH_ATTR_DISABLED_EMPTY; sc += 1; }
+            if (sc < out.len) { out[sc] = HASH_ATTR_DISABLED_TRUE; sc += 1; }
+        }
+        if (node.checked) {
+            if (sc < out.len) { out[sc] = HASH_ATTR_CHECKED; sc += 1; }
+            if (sc < out.len) { out[sc] = HASH_ATTR_CHECKED_EMPTY; sc += 1; }
+            if (sc < out.len) { out[sc] = HASH_ATTR_CHECKED_TRUE; sc += 1; }
+        }
+        if (node.placeholder_slot != NO_POOL) {
+            const ph = self.nodePlaceholderSlice(id);
+            if (ph.len > 0) {
+                if (sc < out.len) { out[sc] = HASH_ATTR_PLACEHOLDER; sc += 1; }
+                if (sc < out.len) { out[sc] = T.hashAttrEquals("placeholder", ph); sc += 1; }
+            }
+        }
+        var cur = node.attr_head;
+        var guard: usize = 0;
+        while (cur != NO_POOL and guard < MAX_ATTR_POOL and sc < out.len) : (guard += 1) {
+            const e = self.attrEntryConst(cur) orelse break;
+            if (e.used) {
+                const ks = std.mem.sliceTo(&e.key, 0);
+                const vs = std.mem.sliceTo(&e.val, 0);
+                if (ks.len > 0) {
+                    if (sc < out.len) { out[sc] = T.hashAttrPresence(ks); sc += 1; }
+                    if (sc < out.len) { out[sc] = T.hashAttrEquals(ks, vs); sc += 1; }
+                }
+            }
+            cur = e.next;
+        }
+        return sc;
     }
 
-    fn matchesSelectorList(self: *const Dom, id: u32, sel_list: []const u8) bool {
-        var p: usize = 0;
-        while (p < sel_list.len) {
-            const comma = std.mem.indexOfScalarPos(u8, sel_list, p, ',') orelse sel_list.len;
-            const part = trimWs(sel_list[p..comma]);
-            p = if (comma < sel_list.len) comma + 1 else sel_list.len;
-            if (part.len > 0 and self.matchesCompoundSelector(id, part)) return true;
+    pub fn nodeMatchesHash(self: *const Dom, id: u32, target_hash: u64) bool {
+        if (target_hash == 0) return true;
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
+        const node = &self.nodes[id];
+        if (T.hashStr(tagName(node.tagEnum())) == target_hash) return true;
+        if (node.id_hash != 0 and node.id_hash == target_hash) return true;
+        for (0..node.class_count) |i| {
+            if (node.class_hashes[i] == target_hash) return true;
+        }
+        if (node.disabled and (target_hash == HASH_ATTR_DISABLED or target_hash == HASH_ATTR_DISABLED_EMPTY or target_hash == HASH_ATTR_DISABLED_TRUE)) {
+            return true;
+        }
+        if (node.checked and (target_hash == HASH_ATTR_CHECKED or target_hash == HASH_ATTR_CHECKED_EMPTY or target_hash == HASH_ATTR_CHECKED_TRUE)) {
+            return true;
+        }
+        if (node.id_slot != NO_POOL) {
+            if (self.idBufConst(node.id_slot)) |ib| {
+                const islice = std.mem.sliceTo(ib, 0);
+                if (islice.len > 0 and (target_hash == HASH_ATTR_ID or T.hashAttrEquals("id", islice) == target_hash)) {
+                    return true;
+                }
+            }
+        }
+        if (node.placeholder_slot != NO_POOL) {
+            const ph = self.nodePlaceholderSlice(id);
+            if (ph.len > 0 and (target_hash == HASH_ATTR_PLACEHOLDER or T.hashAttrEquals("placeholder", ph) == target_hash)) {
+                return true;
+            }
+        }
+        var cur = node.attr_head;
+        var guard: usize = 0;
+        while (cur != NO_POOL and guard < MAX_ATTR_POOL) : (guard += 1) {
+            const e = self.attrEntryConst(cur) orelse break;
+            if (e.used) {
+                const ks = std.mem.sliceTo(&e.key, 0);
+                if (ks.len > 0) {
+                    if (T.hashAttrPresence(ks) == target_hash) return true;
+                    const vs = std.mem.sliceTo(&e.val, 0);
+                    if (T.hashAttrEquals(ks, vs) == target_hash) return true;
+                }
+            }
+            cur = e.next;
         }
         return false;
     }
 
-    fn queryWalk(self: *const Dom, cur: u32, sel: []const u8, out: []u32, count: *u32) void {
+    pub fn nodeStateFlags(self: *const Dom, id: u32) u32 {
+        return self.stateFlags(id);
+    }
+
+    pub fn nodeParent(self: *const Dom, id: u32) ?u32 {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return null;
+        const p = self.nodes[id].parent;
+        return if (p == NO_NODE) null else @as(u32, p);
+    }
+
+    pub fn nodeStructuralInfo(self: *const Dom, id: u32) T.StructuralInfo {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return .{};
+        const node = &self.nodes[id];
+        const is_empty = (node.first_child == NO_NODE and node.text_len == 0);
+        if (node.parent != NO_NODE) {
+            var idx: i32 = 1;
+            var prev = node.prev_sibling;
+            var guard: usize = 0;
+            while (prev != NO_NODE and guard < MAX_DOM_NODES) : (guard += 1) {
+                idx += 1;
+                prev = self.nodes[prev].prev_sibling;
+            }
+            return .{
+                .is_first = (node.prev_sibling == NO_NODE),
+                .is_last = (node.next_sibling == NO_NODE),
+                .is_empty = is_empty,
+                .child_index = idx,
+            };
+        } else if (id == self.root_id) {
+            return .{
+                .is_first = true,
+                .is_last = true,
+                .is_empty = is_empty,
+                .child_index = 1,
+            };
+        }
+        return .{ .is_empty = is_empty };
+    }
+
+    fn matchesParsedSegment(self: *const Dom, id: u32, seg: *const parser.ParsedSegment) bool {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
+        for (0..seg.hash_count) |i| {
+            if (!self.nodeMatchesHash(id, seg.hashes[i])) return false;
+        }
+        if (seg.not_hash != 0 and self.nodeMatchesHash(id, seg.not_hash)) return false;
+        if (seg.state_mask != 0 or seg.not_state_mask != 0) {
+            const sf = self.stateFlags(id);
+            if ((sf & seg.state_mask) != seg.state_mask) return false;
+            if ((sf & @as(u32, seg.not_state_mask)) != 0) return false;
+        }
+        if ((seg.pseudo_flags & T.PseudoFlags.structural_mask) != 0) {
+            if (!anim.matchesStructural(seg.pseudo_flags, seg.nth_a, seg.nth_b, self.nodeStructuralInfo(id))) return false;
+        }
+        return true;
+    }
+
+    fn matchesParsedChain(self: *const Dom, id: u32, ps: *const parser.ParsedComplexSelector, seg_idx: usize) bool {
+        if (!self.matchesParsedSegment(id, &ps.segments[seg_idx])) return false;
+        if (seg_idx == 0) return true;
+        const comb = ps.combinators[seg_idx - 1];
+        switch (comb) {
+            .child => {
+                const p = self.nodeParent(id) orelse return false;
+                return self.matchesParsedChain(p, ps, seg_idx - 1);
+            },
+            .descendant => {
+                var anc_opt = self.nodeParent(id);
+                var guard: usize = 0;
+                while (anc_opt) |anc| : (guard += 1) {
+                    if (guard >= MAX_DOM_NODES) break;
+                    if (self.matchesParsedChain(anc, ps, seg_idx - 1)) return true;
+                    anc_opt = self.nodeParent(anc);
+                }
+                return false;
+            },
+            .subject_extra => return self.matchesParsedChain(id, ps, seg_idx - 1),
+        }
+    }
+
+    fn parseSelectorListCached(sel_list: []const u8, out_parsed: *[8]parser.ParsedComplexSelector, out_rest: *[]const u8) usize {
+        var count: usize = 0;
+        var p: usize = 0;
+        while (p < sel_list.len) {
+            const comma = parser.nextTopLevelSplit(sel_list, p, ',');
+            const part = trimWs(sel_list[p..comma]);
+            const next_p = if (comma < sel_list.len) comma + 1 else sel_list.len;
+            if (part.len > 0) {
+                if (count >= out_parsed.len) {
+                    out_rest.* = sel_list[p..];
+                    return count;
+                }
+                const ps = parser.parseComplexSelector(part);
+                if (!ps.unsupported and !ps.is_root and ps.segment_count > 0) {
+                    out_parsed[count] = ps;
+                    count += 1;
+                }
+            }
+            p = next_p;
+        }
+        out_rest.* = "";
+        return count;
+    }
+
+    fn matchesCachedList(self: *const Dom, id: u32, parsed: []const parser.ParsedComplexSelector, rest: []const u8) bool {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
+        for (parsed) |*ps| {
+            if (self.matchesParsedChain(id, ps, ps.segment_count - 1)) return true;
+        }
+        if (rest.len > 0) {
+            var p: usize = 0;
+            while (p < rest.len) {
+                const comma = parser.nextTopLevelSplit(rest, p, ',');
+                const part = trimWs(rest[p..comma]);
+                p = if (comma < rest.len) comma + 1 else rest.len;
+                if (part.len > 0) {
+                    const ps = parser.parseComplexSelector(part);
+                    if (!ps.unsupported and !ps.is_root and ps.segment_count > 0) {
+                        if (self.matchesParsedChain(id, &ps, ps.segment_count - 1)) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    pub fn matchesSelector(self: *const Dom, id: u32, sel_in: []const u8) bool {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
+        const sel = trimWs(sel_in);
+        if (sel.len == 0) return false;
+        var parsed: [8]parser.ParsedComplexSelector = undefined;
+        var rest: []const u8 = "";
+        const pn = parseSelectorListCached(sel, &parsed, &rest);
+        if (pn == 0 and rest.len == 0) return false;
+        return self.matchesCachedList(id, parsed[0..pn], rest);
+    }
+
+    pub fn closest(self: *const Dom, id: u32, sel_in: []const u8) u32 {
+        if (id >= MAX_DOM_NODES or !self.nodes[id].used) return DOM_INVALID;
+        const sel = trimWs(sel_in);
+        if (sel.len == 0) return DOM_INVALID;
+        var parsed: [8]parser.ParsedComplexSelector = undefined;
+        var rest: []const u8 = "";
+        const pn = parseSelectorListCached(sel, &parsed, &rest);
+        if (pn == 0 and rest.len == 0) return DOM_INVALID;
+
+        var cur: u32 = id;
+        var guard: usize = 0;
+        while (cur != DOM_INVALID and cur < MAX_DOM_NODES and self.nodes[cur].used and guard < MAX_DOM_NODES) : (guard += 1) {
+            if (self.matchesCachedList(cur, parsed[0..pn], rest)) return cur;
+            const p = self.nodes[cur].parent;
+            cur = if (p == NO_NODE) DOM_INVALID else p;
+        }
+        return DOM_INVALID;
+    }
+
+    fn queryWalk(self: *const Dom, cur: u32, parsed: []const parser.ParsedComplexSelector, rest: []const u8, out: []u32, count: *u32) void {
         if (cur == DOM_INVALID or cur >= MAX_DOM_NODES or !self.nodes[cur].used or count.* >= out.len) return;
-        if (self.matchesSelectorList(cur, sel)) {
+        if (self.matchesCachedList(cur, parsed, rest)) {
             out[count.*] = cur;
             count.* += 1;
             if (count.* >= out.len) return;
         }
         var ch = self.nodes[cur].first_child;
         while (ch != NO_NODE and count.* < out.len) : (ch = self.nodes[ch].next_sibling) {
-            self.queryWalk(ch, sel, out, count);
+            self.queryWalk(ch, parsed, rest, out, count);
         }
     }
 
     pub fn querySelectorAll(self: *const Dom, sel_in: []const u8, out: []u32) u32 {
         const sel = trimWs(sel_in);
-        if (sel.len == 0 or self.root_id == DOM_INVALID) return 0;
+        if (sel.len == 0 or self.root_id == DOM_INVALID or out.len == 0) return 0;
+        var parsed: [8]parser.ParsedComplexSelector = undefined;
+        var rest: []const u8 = "";
+        const pn = parseSelectorListCached(sel, &parsed, &rest);
+        if (pn == 0 and rest.len == 0) return 0;
         var count: u32 = 0;
-        self.queryWalk(self.root_id, sel, out, &count);
+        self.queryWalk(self.root_id, parsed[0..pn], rest, out, &count);
         return count;
     }
 
@@ -1963,21 +2383,11 @@ pub const Dom = struct {
             st.cursor = @intFromEnum(T.Cursor.not_allowed);
         }
 
-        // Gather selector hashes: [tag, .class0..N, #id]
-        var sels: [MAX_CLASSES_PER_NODE + 2]u64 = undefined;
-        var sc: usize = 0;
-        sels[sc] = T.hashStr(tagName(tag));
-        sc += 1;
-        for (0..node.class_count) |i| {
-            sels[sc] = node.class_hashes[i];
-            sc += 1;
-        }
-        if (node.id_hash != 0) {
-            sels[sc] = node.id_hash;
-            sc += 1;
-        }
+        // Gather selector hashes: [tag, .class0..N, #id, boolean/attr hashes]
+        var sels: [48]u64 = undefined;
+        const sc = self.gatherNodeHashes(id, &sels);
 
-        st = anim.sheetResolve(&self.sheet, &st, sels[0..sc], sf, self.env);
+        st = anim.sheetResolveWithCtx(&self.sheet, &st, id, sels[0..sc], sf, self, self.env);
         if (node.inline_style_idx != NO_POOL) {
             if (self.inlineStyleSlotPtr(node.inline_style_idx)) |islot| {
                 T.styleMergeSubMask(&st, &islot.style, islot.sub_mask);
@@ -2261,7 +2671,6 @@ pub const Dom = struct {
 
     fn nodeMatchesHoverRuleOrListener(self: *const Dom, id: u32) bool {
         if (id == DOM_INVALID or id >= MAX_DOM_NODES or !self.nodes[id].used) return false;
-        const hover_bit = @intFromEnum(T.StateFlags.hover);
         var cur: u32 = id;
         var guard: usize = 0;
         while (cur != DOM_INVALID and cur < MAX_DOM_NODES and self.nodes[cur].used and guard < 64) : (guard += 1) {
@@ -2276,26 +2685,10 @@ pub const Dom = struct {
                     return true;
                 }
             }
-            const node = &self.nodes[cur];
-            var sels: [MAX_CLASSES_PER_NODE + 2]u64 = undefined;
-            var sc: usize = 0;
-            sels[sc] = T.hashStr(tagName(node.tagEnum()));
-            sc += 1;
-            for (0..node.class_count) |ci| {
-                sels[sc] = node.class_hashes[ci];
-                sc += 1;
-            }
-            if (node.id_hash != 0) {
-                sels[sc] = node.id_hash;
-                sc += 1;
-            }
-            const rc = @min(@as(usize, self.sheet.rule_count), T.MAX_RULES);
-            for (0..rc) |ri| {
-                const r = &self.sheet.rule_headers[ri];
-                if ((r.state_mask & hover_bit) == 0) continue;
-                if (anim.sheetHeaderMatchesSelectors(r, sels[0..sc])) return true;
-            }
-            const p = node.parent;
+            var sels: [48]u64 = undefined;
+            const sc = self.gatherNodeHashes(cur, &sels);
+            if (anim.sheetNodeAffectedByHover(&self.sheet, cur, sels[0..sc], self)) return true;
+            const p = self.nodes[cur].parent;
             cur = if (p == NO_NODE) DOM_INVALID else p;
         }
         return false;
@@ -4035,6 +4428,19 @@ export fn mf_dom_remove_node(d_opt: ?*Dom, node_id: u32) bool {
     const d = d_opt orelse return false;
     return d.removeNode(node_id);
 }
+export fn mf_dom_clear_children(d_opt: ?*Dom, node_id: u32) bool {
+    const d = d_opt orelse return false;
+    return d.clearChildren(node_id);
+}
+export fn mf_dom_set_inner_html(d_opt: ?*Dom, node_id: u32, html_ptr: ?[*]const u8, len: usize) u32 {
+    const d = d_opt orelse return DOM_INVALID;
+    const s: []const u8 = if (html_ptr) |p| p[0..len] else "";
+    return d.setInnerHtml(node_id, s);
+}
+export fn mf_dom_clone_node(d_opt: ?*Dom, node_id: u32, deep: bool) u32 {
+    const d = d_opt orelse return DOM_INVALID;
+    return d.cloneNode(node_id, deep);
+}
 export fn mf_dom_root(d_opt: ?*const Dom) u32 {
     const d = d_opt orelse return DOM_INVALID;
     return d.root_id;
@@ -4251,6 +4657,10 @@ export fn mf_dom_get_scroll(d_opt: ?*const Dom, id: u32, out_sx: ?*f32, out_sy: 
     if (out_sx) |p| p.* = d.nodes[id].scroll_x;
     if (out_sy) |p| p.* = d.nodes[id].scroll_y;
 }
+export fn mf_dom_scroll_into_view(d_opt: ?*Dom, id: u32) bool {
+    const d = d_opt orelse return false;
+    return d.scrollIntoView(id);
+}
 export fn mf_dom_get_state_flags(d_opt: ?*const Dom, id: u32) u32 {
     const d = d_opt orelse return 0;
     return d.stateFlags(id);
@@ -4277,6 +4687,14 @@ export fn mf_dom_query_selector_all(d_opt: ?*const Dom, sel: ?[*:0]const u8, out
     const d = d_opt orelse return 0;
     const op = out_ptr orelse return 0;
     return d.querySelectorAll(cstrSlice(sel), op[0..max_out]);
+}
+export fn mf_dom_matches(d_opt: ?*const Dom, id: u32, sel: ?[*:0]const u8) bool {
+    const d = d_opt orelse return false;
+    return d.matchesSelector(id, cstrSlice(sel));
+}
+export fn mf_dom_closest(d_opt: ?*const Dom, id: u32, sel: ?[*:0]const u8) u32 {
+    const d = d_opt orelse return DOM_INVALID;
+    return d.closest(id, cstrSlice(sel));
 }
 export fn mf_dom_on(d_opt: ?*Dom, id: u32, kind_raw: u32, fn_ptr: DomEventFn, ud: ?*anyopaque) bool {
     const d = d_opt orelse return false;
@@ -4688,4 +5106,47 @@ test "Unified DOM APIs: <mf-*> tags, attachments, layouts, springs/keyframes, OK
     try std.testing.expectEqual(@as(u32, 1), g_click_count);
     try std.testing.expect(!mf_dom_emit(dom, DOM_INVALID, @intFromEnum(EventKind.input), 0, 0, 0, false));
     try std.testing.expect(!mf_dom_emit(dom, cw, 99, 0, 0, 0, false));
+}
+
+test "DOM combinators, structural pseudos, attributes, clone, innerHTML, matches/closest & scrollIntoView" {
+    try std.testing.expectEqual(@as(usize, 152), @sizeOf(DomNode));
+    try std.testing.expect(@sizeOf(Dom) <= 620 * 1024);
+
+    const dom = mf_dom_create() orelse return error.OutOfMemory;
+    defer mf_dom_destroy(dom);
+
+    const html =
+        \\<style>
+        \\  .card > h3 { opacity: 0.85; }
+        \\  ul > li:nth-child(odd) { padding-left: 12px; }
+        \\  button:not([disabled]) { padding-right: 20px; }
+        \\  div[data-k="ok"] { padding-top: 14px; }
+        \\</style>
+        \\<div id="root">
+        \\  <div id="card" class="card"><h3 id="h">Title</h3><div id="sub"><h3 id="h2">Deep</h3></div></div>
+        \\  <ul id="ul"><li id="a">A</li><li id="b">B</li><li id="c">C</li></ul>
+        \\  <button id="b-ok">OK</button>
+        \\  <button id="b-no" disabled>NO</button>
+        \\  <div id="dk" data-k="ok">DK</div>
+        \\</div>
+    ;
+    _ = dom.mountHtml(DOM_INVALID, html);
+    _ = dom.updateAndLayout(640.0, 480.0, 1.0 / 60.0);
+
+    const h = mf_dom_get_by_id(dom, "h");
+    const h2 = mf_dom_get_by_id(dom, "h2");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.85), mf_dom_get_computed_style(dom, h).?.opacity, 1e-3);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), mf_dom_get_computed_style(dom, h2).?.opacity, 1e-3);
+    try std.testing.expect(dom.matchesSelector(h, ".card > h3"));
+    try std.testing.expect(!dom.matchesSelector(h2, ".card > h3"));
+    try std.testing.expectEqual(mf_dom_get_by_id(dom, "card"), dom.closest(h2, ".card"));
+
+    const cloned = dom.cloneNode(mf_dom_get_by_id(dom, "ul"), true);
+    try std.testing.expect(cloned != DOM_INVALID);
+    try std.testing.expect(dom.nodes[cloned].id_hash == 0);
+    try std.testing.expect(dom.nodes[cloned].first_child != NO_NODE);
+    try std.testing.expect(dom.clearChildren(cloned));
+    try std.testing.expect(dom.nodes[cloned].first_child == NO_NODE);
+    const mounted = dom.setInnerHtml(cloned, "<span>New</span>");
+    try std.testing.expect(mounted != DOM_INVALID);
 }

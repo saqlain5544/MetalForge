@@ -126,11 +126,23 @@ pub fn sheetAddRuleWithSubMask(
     st: *const T.CssStyle,
     sm: u128,
 ) bool {
+    return sheetAddRuleWithExtSel(sheet, hdr_in, &.{}, st, sm);
+}
+
+pub fn sheetAddRuleWithExtSel(
+    sheet: *T.CssStyleSheet,
+    hdr_in: *const T.CssRuleHeader,
+    ext_sel: []const u8,
+    st: *const T.CssStyle,
+    sm: u128,
+) bool {
     if (sheet.rule_count >= T.MAX_RULES) return false;
+    if (ext_sel.len > 255) return false;
     const start: usize = sheet.payload_used;
     if (start >= T.SHEET_PAYLOAD_CAP) return false;
 
     var rb = RuleBuf{ .buf = sheet.payload[start..] };
+    if (ext_sel.len > 0) rb.putBytes(ext_sel);
 
     if ((sm & T.subBit(.display)) != 0) rb.putVal(.display, st.display);
     if ((sm & T.subBit(.position)) != 0) rb.putVal(.position, st.position);
@@ -312,6 +324,7 @@ pub fn sheetAddRuleWithSubMask(
     var hdr = hdr_in.*;
     hdr.payload_offset = @intCast(start);
     hdr.payload_len = @intCast(rb.pos);
+    hdr.ext_sel_len = @intCast(ext_sel.len);
     hdr.inherit_mask = st.inherit_mask;
     sheet.rule_headers[sheet.rule_count] = hdr;
     sheet.rule_count += 1;
@@ -594,45 +607,215 @@ pub fn sheetGetVarScalar(sheet: *const T.CssStyleSheet, name_hash: u64) ?f32 {
     return if (slot.kind == 3) slot.scalar_val else null;
 }
 
+pub inline fn hashesContain(selector_hashes: []const u64, target: u64) bool {
+    for (selector_hashes) |sh| {
+        if (sh == target) return true;
+    }
+    return false;
+}
+
+pub inline fn matchesNthChild(a: i16, b: i16, idx: i32) bool {
+    if (idx <= 0) return false;
+    if (a == 0) return idx == @as(i32, b);
+    const diff = idx - @as(i32, b);
+    if (a > 0) {
+        return diff >= 0 and @rem(diff, @as(i32, a)) == 0;
+    } else {
+        const neg_a: i32 = -@as(i32, a);
+        return diff <= 0 and @rem(-diff, neg_a) == 0;
+    }
+}
+
+pub inline fn matchesStructural(pseudo_flags: u8, nth_a: i16, nth_b: i16, info: T.StructuralInfo) bool {
+    if ((pseudo_flags & T.PseudoFlags.first_child) != 0 and !info.is_first) return false;
+    if ((pseudo_flags & T.PseudoFlags.last_child) != 0 and !info.is_last) return false;
+    if ((pseudo_flags & T.PseudoFlags.empty) != 0 and !info.is_empty) return false;
+    if ((pseudo_flags & T.PseudoFlags.nth_child) != 0 and !matchesNthChild(nth_a, nth_b, info.child_index)) return false;
+    return true;
+}
+
+pub const MAX_EXT_STEPS: usize = 10;
+
+pub const ExtStep = struct {
+    combinator: T.Combinator = .subject_extra,
+    hashes: [6]u64 = @splat(0),
+    hash_count: u8 = 0,
+    not_hash: u64 = 0,
+    state_mask: u8 = 0,
+    not_state_mask: u8 = 0,
+    pseudo_flags: u8 = 0,
+    nth_a: i16 = 0,
+    nth_b: i16 = 0,
+};
+
+pub fn decodeExtSteps(bytes: []const u8, out: *[MAX_EXT_STEPS]ExtStep) usize {
+    var pos: usize = 0;
+    var count: usize = 0;
+    while (pos + 2 <= bytes.len and count < MAX_EXT_STEPS) {
+        const comb_raw = bytes[pos];
+        const flags = bytes[pos + 1];
+        pos += 2;
+        const comb = std.enums.fromInt(T.Combinator, comb_raw) orelse break;
+        const hc: usize = @min(@as(usize, flags & T.ExtSelFlags.hash_count_mask), 6);
+        var step = ExtStep{ .combinator = comb, .hash_count = @intCast(hc) };
+        var ok = true;
+        for (0..hc) |i| {
+            step.hashes[i] = readVal(u64, bytes, &pos) orelse {
+                ok = false;
+                break;
+            };
+        }
+        if (!ok) break;
+        if ((flags & T.ExtSelFlags.has_not_hash) != 0) {
+            step.not_hash = readVal(u64, bytes, &pos) orelse break;
+        }
+        if ((flags & T.ExtSelFlags.has_state) != 0) {
+            step.state_mask = readVal(u8, bytes, &pos) orelse break;
+            step.not_state_mask = readVal(u8, bytes, &pos) orelse break;
+        }
+        if ((flags & T.ExtSelFlags.has_structural) != 0) {
+            step.pseudo_flags = readVal(u8, bytes, &pos) orelse break;
+            step.nth_a = readVal(i16, bytes, &pos) orelse break;
+            step.nth_b = readVal(i16, bytes, &pos) orelse break;
+        }
+        out[count] = step;
+        count += 1;
+    }
+    return count;
+}
+
 pub inline fn sheetHeaderMatchesSelectors(r: *const T.CssRuleHeader, selector_hashes: []const u64) bool {
-    if (r.selector_hash != 0) {
-        var hit = false;
-        for (selector_hashes) |sh| {
-            if (sh == r.selector_hash) {
-                hit = true;
-                break;
-            }
-        }
-        if (!hit) return false;
+    if (r.selector_hash != 0 and !hashesContain(selector_hashes, r.selector_hash)) return false;
+    if (r.selector_hash2 != 0 and !hashesContain(selector_hashes, r.selector_hash2)) return false;
+    if (r.selector_hash3 != 0 and !hashesContain(selector_hashes, r.selector_hash3)) return false;
+    if (r.not_hash != 0 and hashesContain(selector_hashes, r.not_hash)) return false;
+    return true;
+}
+
+fn ruleMatchesMedia(r: *const T.CssRuleHeader, env: T.CssEnv, vw_ok: bool) bool {
+    if (r.media_min_w > 0.0 and (!vw_ok or env.viewport_w < r.media_min_w)) return false;
+    if (r.media_max_w > 0.0 and (!vw_ok or env.viewport_w > r.media_max_w)) return false;
+    if (r.media_dark == 1 and !env.dark_mode) return false;
+    if (r.media_dark == 0 and env.dark_mode) return false;
+    if (r.media_reduced_motion == 1 and !env.reduced_motion) return false;
+    if (r.media_reduced_motion == 0 and env.reduced_motion) return false;
+    return true;
+}
+
+fn stepMatchesDomNode(step: *const ExtStep, node_id: u32, ctx: anytype, ignore_hover: bool) bool {
+    for (0..step.hash_count) |i| {
+        if (!ctx.nodeMatchesHash(node_id, step.hashes[i])) return false;
     }
-    if (r.selector_hash2 != 0) {
-        var hit2 = false;
-        for (selector_hashes) |sh| {
-            if (sh == r.selector_hash2) {
-                hit2 = true;
-                break;
-            }
-        }
-        if (!hit2) return false;
+    if (step.not_hash != 0 and ctx.nodeMatchesHash(node_id, step.not_hash)) return false;
+    if (step.state_mask != 0 or step.not_state_mask != 0) {
+        const hover_u8: u8 = @intCast(@intFromEnum(T.StateFlags.hover));
+        const sf = ctx.nodeStateFlags(node_id);
+        const req: u32 = if (ignore_hover) (@as(u32, step.state_mask & ~hover_u8)) else @as(u32, step.state_mask);
+        const forb: u32 = if (ignore_hover) (@as(u32, step.not_state_mask & ~hover_u8)) else @as(u32, step.not_state_mask);
+        if ((sf & req) != req) return false;
+        if ((sf & forb) != 0) return false;
     }
-    if (r.selector_hash3 != 0) {
-        var hit3 = false;
-        for (selector_hashes) |sh| {
-            if (sh == r.selector_hash3) {
-                hit3 = true;
-                break;
-            }
-        }
-        if (!hit3) return false;
+    if ((step.pseudo_flags & T.PseudoFlags.structural_mask) != 0) {
+        if (!matchesStructural(step.pseudo_flags, step.nth_a, step.nth_b, ctx.nodeStructuralInfo(node_id))) return false;
     }
     return true;
 }
 
-pub fn sheetResolve(
+fn matchExtStepsDom(steps: []const ExtStep, idx: usize, cur_node: u32, ctx: anytype, ignore_hover: bool) bool {
+    if (idx >= steps.len) return true;
+    const st = &steps[idx];
+    switch (st.combinator) {
+        .subject_extra => {
+            if (!stepMatchesDomNode(st, cur_node, ctx, ignore_hover)) return false;
+            return matchExtStepsDom(steps, idx + 1, cur_node, ctx, ignore_hover);
+        },
+        .child => {
+            const p = ctx.nodeParent(cur_node) orelse return false;
+            if (!stepMatchesDomNode(st, p, ctx, ignore_hover)) return false;
+            return matchExtStepsDom(steps, idx + 1, p, ctx, ignore_hover);
+        },
+        .descendant => {
+            var anc_opt = ctx.nodeParent(cur_node);
+            var guard: usize = 0;
+            while (anc_opt) |anc| : (guard += 1) {
+                if (guard >= 512) break;
+                if (stepMatchesDomNode(st, anc, ctx, ignore_hover)) {
+                    if (matchExtStepsDom(steps, idx + 1, anc, ctx, ignore_hover)) return true;
+                }
+                anc_opt = ctx.nodeParent(anc);
+            }
+            return false;
+        },
+    }
+}
+
+pub fn sheetNodeAffectedByHover(
+    sheet: *const T.CssStyleSheet,
+    node_id: u32,
+    subject_hashes: []const u64,
+    ctx: anytype,
+) bool {
+    const hover_bit: u32 = @intFromEnum(T.StateFlags.hover);
+    const hover_u8: u8 = @intCast(hover_bit);
+    const rc: usize = @min(sheet.rule_count, T.MAX_RULES);
+
+    var struct_loaded = false;
+    var struct_info = T.StructuralInfo{};
+
+    for (0..rc) |i| {
+        const r = &sheet.rule_headers[i];
+        const subj_has_hover = ((r.state_mask & hover_bit) != 0) or ((r.not_state_mask & hover_u8) != 0);
+        const anc_has_hover = (r.pseudo_flags & T.PseudoFlags.ancestor_hover) != 0;
+        if (!subj_has_hover and !anc_has_hover) continue;
+
+        if (subj_has_hover and sheetHeaderMatchesSelectors(r, subject_hashes)) {
+            var ok = true;
+            if ((r.pseudo_flags & T.PseudoFlags.structural_mask) != 0) {
+                if (!struct_loaded) {
+                    struct_info = ctx.nodeStructuralInfo(node_id);
+                    struct_loaded = true;
+                }
+                if (!matchesStructural(r.pseudo_flags, r.nth_a, r.nth_b, struct_info)) ok = false;
+            }
+            if (ok and r.ext_sel_len > 0) {
+                const off: usize = r.payload_offset;
+                const ext_end: usize = @min(T.SHEET_PAYLOAD_CAP, off + r.ext_sel_len);
+                if (off < ext_end) {
+                    var steps: [MAX_EXT_STEPS]ExtStep = undefined;
+                    const sn = decodeExtSteps(sheet.payload[off..ext_end], &steps);
+                    if (!matchExtStepsDom(steps[0..sn], 0, node_id, ctx, true)) ok = false;
+                }
+            }
+            if (ok) return true;
+        }
+
+        if (anc_has_hover and r.ext_sel_len > 0) {
+            const off: usize = r.payload_offset;
+            const ext_end: usize = @min(T.SHEET_PAYLOAD_CAP, off + r.ext_sel_len);
+            if (off < ext_end) {
+                var steps: [MAX_EXT_STEPS]ExtStep = undefined;
+                const sn = decodeExtSteps(sheet.payload[off..ext_end], &steps);
+                for (0..sn) |si| {
+                    const st = &steps[si];
+                    if (st.combinator != .subject_extra and
+                        (((st.state_mask & hover_u8) != 0) or ((st.not_state_mask & hover_u8) != 0)))
+                    {
+                        if (stepMatchesDomNode(st, node_id, ctx, true)) return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fn sheetResolveWithCtx(
     sheet: *const T.CssStyleSheet,
     base: *const T.CssStyle,
-    selector_hashes: []const u64,
+    node_id: u32,
+    subject_hashes: []const u64,
     state_flags: u32,
+    ctx: anytype,
     env: T.CssEnv,
 ) T.CssStyle {
     var out = base.*;
@@ -641,17 +824,32 @@ pub fn sheetResolve(
 
     const rc: usize = @min(sheet.rule_count, T.MAX_RULES);
     const vw_ok = math.isFinite(env.viewport_w);
+    var struct_loaded = false;
+    var struct_info = T.StructuralInfo{};
 
     for (0..rc) |i| {
         const r = &sheet.rule_headers[i];
-        if (!sheetHeaderMatchesSelectors(r, selector_hashes)) continue;
+        if (!sheetHeaderMatchesSelectors(r, subject_hashes)) continue;
         if ((state_flags & r.state_mask) != r.state_mask) continue;
-        if (r.media_min_w > 0.0 and (!vw_ok or env.viewport_w < r.media_min_w)) continue;
-        if (r.media_max_w > 0.0 and (!vw_ok or env.viewport_w > r.media_max_w)) continue;
-        if (r.media_dark == 1 and !env.dark_mode) continue;
-        if (r.media_dark == 0 and env.dark_mode) continue;
-        if (r.media_reduced_motion == 1 and !env.reduced_motion) continue;
-        if (r.media_reduced_motion == 0 and env.reduced_motion) continue;
+        if ((state_flags & @as(u32, r.not_state_mask)) != 0) continue;
+        if (!ruleMatchesMedia(r, env, vw_ok)) continue;
+
+        if ((r.pseudo_flags & T.PseudoFlags.structural_mask) != 0) {
+            if (!struct_loaded) {
+                struct_info = ctx.nodeStructuralInfo(node_id);
+                struct_loaded = true;
+            }
+            if (!matchesStructural(r.pseudo_flags, r.nth_a, r.nth_b, struct_info)) continue;
+        }
+
+        if (r.ext_sel_len > 0) {
+            const off: usize = r.payload_offset;
+            const ext_end: usize = @min(T.SHEET_PAYLOAD_CAP, off + r.ext_sel_len);
+            if (off >= ext_end) continue;
+            var steps: [MAX_EXT_STEPS]ExtStep = undefined;
+            const sn = decodeExtSteps(sheet.payload[off..ext_end], &steps);
+            if (!matchExtStepsDom(steps[0..sn], 0, node_id, ctx, false)) continue;
+        }
 
         matched[mn] = @intCast(i);
         mn += 1;
@@ -673,8 +871,84 @@ pub fn sheetResolve(
         const h = &sheet.rule_headers[matched[k]];
         const off: usize = h.payload_offset;
         const end: usize = @min(T.SHEET_PAYLOAD_CAP, off + h.payload_len);
-        if (off <= end) {
-            applyRulePayload(&out, sheet.payload[off..end], h.inherit_mask);
+        const prop_off: usize = @min(end, off + h.ext_sel_len);
+        if (prop_off <= end) {
+            applyRulePayload(&out, sheet.payload[prop_off..end], h.inherit_mask);
+        }
+    }
+    return out;
+}
+
+pub fn sheetResolve(
+    sheet: *const T.CssStyleSheet,
+    base: *const T.CssStyle,
+    selector_hashes: []const u64,
+    state_flags: u32,
+    env: T.CssEnv,
+) T.CssStyle {
+    var out = base.*;
+    var matched: [T.MAX_RULES]u16 = undefined;
+    var mn: usize = 0;
+
+    const rc: usize = @min(sheet.rule_count, T.MAX_RULES);
+    const vw_ok = math.isFinite(env.viewport_w);
+
+    for (0..rc) |i| {
+        const r = &sheet.rule_headers[i];
+        // Combinator & structural rules require DOM tree topology
+        if ((r.pseudo_flags & (T.PseudoFlags.has_combinator | T.PseudoFlags.structural_mask)) != 0) continue;
+        if (!sheetHeaderMatchesSelectors(r, selector_hashes)) continue;
+        if ((state_flags & r.state_mask) != r.state_mask) continue;
+        if ((state_flags & @as(u32, r.not_state_mask)) != 0) continue;
+        if (!ruleMatchesMedia(r, env, vw_ok)) continue;
+
+        if (r.ext_sel_len > 0) {
+            const off: usize = r.payload_offset;
+            const ext_end: usize = @min(T.SHEET_PAYLOAD_CAP, off + r.ext_sel_len);
+            if (off >= ext_end) continue;
+            var steps: [MAX_EXT_STEPS]ExtStep = undefined;
+            const sn = decodeExtSteps(sheet.payload[off..ext_end], &steps);
+            var ext_ok = true;
+            for (0..sn) |si| {
+                const st = &steps[si];
+                if (st.combinator != .subject_extra) {
+                    ext_ok = false;
+                    break;
+                }
+                for (0..st.hash_count) |hi| {
+                    if (!hashesContain(selector_hashes, st.hashes[hi])) {
+                        ext_ok = false;
+                        break;
+                    }
+                }
+                if (!ext_ok) break;
+            }
+            if (!ext_ok) continue;
+        }
+
+        matched[mn] = @intCast(i);
+        mn += 1;
+    }
+
+    // Stable insertion sort by specificity ascending (preserving source order on ties)
+    var i: usize = 1;
+    while (i < mn) : (i += 1) {
+        const key = matched[i];
+        const kspec = sheet.rule_headers[key].specificity;
+        var j = i;
+        while (j > 0 and sheet.rule_headers[matched[j - 1]].specificity > kspec) : (j -= 1) {
+            matched[j] = matched[j - 1];
+        }
+        matched[j] = key;
+    }
+
+    for (0..mn) |k| {
+        const h = &sheet.rule_headers[matched[k]];
+        const off: usize = h.payload_offset;
+        const end: usize = @min(T.SHEET_PAYLOAD_CAP, off + h.payload_len);
+        const prop_off: usize = @min(end, off + h.ext_sel_len);
+        if (prop_off <= end) {
+            applyRulePayload(&out, sheet.payload[prop_off..end], h.inherit_mask);
         }
     }
     return out;

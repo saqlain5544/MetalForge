@@ -200,6 +200,16 @@ uint32_t mf_dom_create_element(MfDom *dom, MfDomTag tag);
 bool     mf_dom_append_child(MfDom *dom, uint32_t parent_id, uint32_t child_id);
 bool     mf_dom_insert_before(MfDom *dom, uint32_t parent_id, uint32_t child_id, uint32_t ref_id);
 bool     mf_dom_remove_node(MfDom *dom, uint32_t node_id);
+/* Removes all children of `node_id` cleanly (firing attachment dtors & unbinding signals). */
+bool     mf_dom_clear_children(MfDom *dom, uint32_t node_id);
+/* Clears children/text of `node_id` and mounts `html` inside it; returns first mounted child or MF_DOM_INVALID. */
+uint32_t mf_dom_set_inner_html(MfDom *dom, uint32_t node_id, const char *html, size_t len);
+static inline uint32_t mf_dom_set_inner_html_cstr(MfDom *dom, uint32_t node_id, const char *html) {
+    return mf_dom_set_inner_html(dom, node_id, html ? html : "", mf_css_cstr_len_(html));
+}
+/* Zero-GC template clone (copies tag, classes, attrs, text, inline style, placeholder,
+ * value/checked/disabled/range/image; omits id, listeners, attachments, and signal bindings). */
+uint32_t mf_dom_clone_node(MfDom *dom, uint32_t node_id, bool deep);
 
 uint32_t mf_dom_root(const MfDom *dom);
 uint32_t mf_dom_node_count(const MfDom *dom);      /* High-water node slot index */
@@ -261,13 +271,18 @@ bool        mf_dom_set_disabled(MfDom *dom, uint32_t node_id, bool disabled);
 bool        mf_dom_is_disabled(const MfDom *dom, uint32_t node_id);
 void        mf_dom_set_scroll(MfDom *dom, uint32_t node_id, float sx, float sy);
 void        mf_dom_get_scroll(const MfDom *dom, uint32_t node_id, float *out_sx, float *out_sy);
+/* Adjusts nearest scrollable ancestor's scroll_x/scroll_y so `node_id`'s border_box is visible in content_box. */
+bool        mf_dom_scroll_into_view(MfDom *dom, uint32_t node_id);
 uint32_t    mf_dom_get_state_flags(const MfDom *dom, uint32_t node_id);
 
-/* Query Selectors (#id, .class, tag, compound tag.a.b, comma-separated lists) */
+/* Query Selectors (#id, .class, tag, compound, combinators ` ` & `>`,
+ * [attr]/[attr="val"], :first-child/:last-child/:nth-child/:empty/:not(...), comma lists) */
 uint32_t mf_dom_get_by_id(const MfDom *dom, const char *id_str);
 uint32_t mf_dom_query_selector(const MfDom *dom, const char *selector);
 uint32_t mf_dom_query_selector_all(const MfDom *dom, const char *selector,
                                    uint32_t *out_ids, uint32_t max_out);
+bool     mf_dom_matches(const MfDom *dom, uint32_t node_id, const char *selector);
+uint32_t mf_dom_closest(const MfDom *dom, uint32_t node_id, const char *selector);
 
 /* =========================================================================
  * 3. W3C Event Listeners, Focus & Input Dispatch

@@ -1065,11 +1065,13 @@ typedef struct {
     uint8_t     kind; /* 0=empty, 1=color, 2=length, 3=scalar */
 } MfCssCustomProp;
 
-/* Compact sparse rule header (~56 B); declared property values are packed into `payload`. */
+/* Compact sparse rule header (72 B); extended combinator bytecode + declared
+ * property values are packed into `payload`. */
 typedef struct {
     uint64_t selector_hash;
     uint64_t selector_hash2;
     uint64_t selector_hash3;
+    uint64_t not_hash;
     uint64_t inherit_mask;
     uint32_t state_mask;
     uint32_t specificity;
@@ -1077,11 +1079,17 @@ typedef struct {
     float    media_max_w;
     uint32_t payload_offset;
     uint16_t payload_len;
+    uint8_t  pseudo_flags;
+    uint8_t  ext_sel_len;
+    int16_t  nth_a;
+    int16_t  nth_b;
     int8_t   media_dark;
     int8_t   media_reduced_motion;
+    uint8_t  not_state_mask;
+    uint8_t  _pad;
 } MfCssRuleHeader;
 
-/* Self-contained, zero-GC sparse stylesheet (~77 KB vs 527 KB previously — 6.8x smaller). */
+/* Self-contained, zero-GC sparse stylesheet (~77.5 KB, strictly <= 96 KB). */
 typedef struct {
     MfCssRuleHeader rule_headers[MF_CSS_MAX_RULES];
     MfCssCustomProp vars[MF_CSS_MAX_CUSTOM_PROPS];
@@ -1492,9 +1500,9 @@ MF_CSS_STATIC_ASSERT(sizeof(MfCssTypography) == 256, "MfCssTypography ABI mismat
 MF_CSS_STATIC_ASSERT(sizeof(MfCssTransform) == 560, "MfCssTransform ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssStyle) == 4040, "MfCssStyle ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssRule) == 4080, "MfCssRule ABI mismatch");
-MF_CSS_STATIC_ASSERT(sizeof(MfCssRuleHeader) == 56, "MfCssRuleHeader ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssRuleHeader) == 72, "MfCssRuleHeader ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssCustomProp) == 72, "MfCssCustomProp ABI mismatch");
-MF_CSS_STATIC_ASSERT(sizeof(MfCssStyleSheet) == 77328, "MfCssStyleSheet ABI mismatch");
+MF_CSS_STATIC_ASSERT(sizeof(MfCssStyleSheet) == 79376, "MfCssStyleSheet ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssKeyframe) == 4072, "MfCssKeyframe ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssShadowList) == 244, "MfCssShadowList ABI mismatch");
 MF_CSS_STATIC_ASSERT(sizeof(MfCssAnimSnap) == 728, "MfCssAnimSnap ABI mismatch");

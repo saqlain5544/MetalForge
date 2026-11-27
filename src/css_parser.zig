@@ -134,10 +134,11 @@ fn isWholeFnCall(s: []const u8, prefix: []const u8) bool {
     return findMatchingClose(s, prefix.len - 1, '(', ')') == s.len - 1;
 }
 
-/// Split string at top-level delimiter (ignoring delimiters inside `(...)` or quotes).
-fn nextTopLevelSplit(s: []const u8, start: usize, delim: u8) usize {
+/// Split string at top-level delimiter (ignoring delimiters inside `(...)`, `[...]`, or quotes).
+pub fn nextTopLevelSplit(s: []const u8, start: usize, delim: u8) usize {
     var p = start;
     var paren: usize = 0;
+    var bracket: usize = 0;
     var in_str: u8 = 0;
     while (p < s.len) : (p += 1) {
         const c = s[p];
@@ -163,7 +164,11 @@ fn nextTopLevelSplit(s: []const u8, start: usize, delim: u8) usize {
             paren += 1;
         } else if (c == ')') {
             if (paren > 0) paren -= 1;
-        } else if (paren == 0 and c == delim) {
+        } else if (c == '[') {
+            bracket += 1;
+        } else if (c == ']') {
+            if (bracket > 0) bracket -= 1;
+        } else if (paren == 0 and bracket == 0 and c == delim) {
             return p;
         }
     }
@@ -1906,36 +1911,274 @@ fn parseCustomProps(decl_block: []const u8, sheet: *T.CssStyleSheet) void {
     }
 }
 
-const ParsedSelector = struct {
-    hash: u64 = 0,
-    hash2: u64 = 0,
-    hash3: u64 = 0,
+pub const MAX_SEL_SEGMENTS: usize = 8;
+pub const MAX_SEGMENT_HASHES: usize = 6;
+
+pub const ParsedSegment = struct {
+    hashes: [MAX_SEGMENT_HASHES]u64 = @splat(0),
+    hash_count: u8 = 0,
+    not_hash: u64 = 0,
     state_mask: u32 = 0,
+    not_state_mask: u8 = 0,
+    pseudo_flags: u8 = 0,
+    nth_a: i16 = 0,
+    nth_b: i16 = 0,
+    specificity: u32 = 0,
+    has_not: bool = false,
+};
+
+pub const ParsedComplexSelector = struct {
+    segments: [MAX_SEL_SEGMENTS]ParsedSegment = @splat(.{}),
+    combinators: [MAX_SEL_SEGMENTS]T.Combinator = @splat(.descendant),
+    segment_count: u8 = 0,
     specificity: u32 = 0,
     is_root: bool = false,
     unsupported: bool = false,
 };
 
-fn hashBasePart(part_in: []const u8, spec: *u32) u64 {
-    const part = trimWs(part_in);
-    if (part.len == 0 or std.mem.eql(u8, part, "*")) return 0;
-    if (part[0] == '#') {
-        spec.* += (1 << 16);
-        return T.hashStr(part);
-    }
-    if (part[0] == '.') {
-        spec.* += (1 << 8);
-        return T.hashStr(part);
-    }
+fn isIdentChar(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or
+        (c >= '0' and c <= '9') or c == '-' or c == '_';
+}
+
+fn hashTagLower(tag: []const u8) u64 {
     var lower_buf: [32]u8 = undefined;
-    const n = @min(part.len, lower_buf.len);
-    for (0..n) |i| lower_buf[i] = asciiLower(part[i]);
-    spec.* += 1;
+    const n = @min(tag.len, lower_buf.len);
+    for (0..n) |i| lower_buf[i] = asciiLower(tag[i]);
     return T.hashStr(lower_buf[0..n]);
 }
 
-fn parseSingleSelector(sel_in: []const u8) ParsedSelector {
-    var out = ParsedSelector{};
+fn parseAttrInnerHash(inner_in: []const u8) ?u64 {
+    const inner = trimWs(inner_in);
+    if (inner.len == 0) return null;
+
+    var eq_pos: ?usize = null;
+    var in_q: u8 = 0;
+    var i: usize = 0;
+    while (i < inner.len) : (i += 1) {
+        const c = inner[i];
+        if (in_q != 0) {
+            if (c == '\\' and i + 1 < inner.len) {
+                i += 1;
+            } else if (c == in_q) {
+                in_q = 0;
+            }
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            in_q = c;
+            continue;
+        }
+        if (c == '=') {
+            eq_pos = i;
+            break;
+        }
+    }
+    if (in_q != 0) return null;
+
+    if (eq_pos) |eq| {
+        if (eq == 0) return null;
+        const prev = inner[eq - 1];
+        if (prev == '~' or prev == '|' or prev == '^' or prev == '$' or prev == '*') return null;
+        const key = trimWs(inner[0..eq]);
+        if (key.len == 0) return null;
+        for (key) |kc| {
+            if (!isIdentChar(kc)) return null;
+        }
+        var raw_val = trimWs(inner[eq + 1 ..]);
+        if (raw_val.len >= 2 and (raw_val[0] == '"' or raw_val[0] == '\'') and raw_val[raw_val.len - 1] == raw_val[0]) {
+            raw_val = raw_val[1 .. raw_val.len - 1];
+        } else {
+            for (raw_val) |vc| {
+                if (vc == '"' or vc == '\'' or isWs(vc)) return null;
+            }
+        }
+        return T.hashAttrEquals(key, raw_val);
+    } else {
+        for (inner) |kc| {
+            if (!isIdentChar(kc)) return null;
+        }
+        return T.hashAttrPresence(inner);
+    }
+}
+
+fn parseNthExpr(raw_in: []const u8) ?struct { a: i16, b: i16 } {
+    const s = trimWs(raw_in);
+    if (s.len == 0) return null;
+    if (eqIgnoreCase(s, "odd")) return .{ .a = 2, .b = 1 };
+    if (eqIgnoreCase(s, "even")) return .{ .a = 2, .b = 0 };
+
+    var n_idx: ?usize = null;
+    for (0..s.len) |i| {
+        if (s[i] == 'n' or s[i] == 'N') {
+            n_idx = i;
+            break;
+        }
+    }
+
+    if (n_idx) |ni| {
+        const lhs = s[0..ni];
+        const a: i16 = if (lhs.len == 0 or std.mem.eql(u8, lhs, "+"))
+            1
+        else if (std.mem.eql(u8, lhs, "-"))
+            -1
+        else
+            std.fmt.parseInt(i16, lhs, 10) catch return null;
+
+        const rhs = trimWs(s[ni + 1 ..]);
+        var b: i16 = 0;
+        if (rhs.len > 0) {
+            const sign: i16 = if (rhs[0] == '+')
+                1
+            else if (rhs[0] == '-')
+                -1
+            else
+                return null;
+            const digits = trimWs(rhs[1..]);
+            if (digits.len == 0) return null;
+            for (digits) |dc| {
+                if (dc < '0' or dc > '9') return null;
+            }
+            const mag = std.fmt.parseInt(i16, digits, 10) catch return null;
+            b = sign * mag;
+        }
+        return .{ .a = a, .b = b };
+    } else {
+        const b = std.fmt.parseInt(i16, s, 10) catch return null;
+        return .{ .a = 0, .b = b };
+    }
+}
+
+fn stateFlagFromName(name: []const u8) ?u32 {
+    if (eqIgnoreCase(name, "hover")) return @intFromEnum(T.StateFlags.hover);
+    if (eqIgnoreCase(name, "active")) return @intFromEnum(T.StateFlags.active);
+    if (eqIgnoreCase(name, "focus")) return @intFromEnum(T.StateFlags.focus);
+    if (eqIgnoreCase(name, "focus-visible")) return @intFromEnum(T.StateFlags.focus_visible);
+    if (eqIgnoreCase(name, "disabled")) return @intFromEnum(T.StateFlags.disabled);
+    if (eqIgnoreCase(name, "checked")) return @intFromEnum(T.StateFlags.checked);
+    return null;
+}
+
+fn parseCompoundSegment(seg_in: []const u8) ?ParsedSegment {
+    const seg = trimWs(seg_in);
+    if (seg.len == 0) return null;
+    var out = ParsedSegment{};
+    var pos: usize = 0;
+
+    // Optional leading universal `*` or tag name
+    if (seg[0] == '*') {
+        pos = 1;
+    } else if (seg[0] != '.' and seg[0] != '#' and seg[0] != '[' and seg[0] != ':') {
+        var end = pos;
+        while (end < seg.len and seg[end] != '.' and seg[end] != '#' and seg[end] != '[' and seg[end] != ':') : (end += 1) {
+            if (!isIdentChar(seg[end])) return null;
+        }
+        if (end == pos) return null;
+        out.hashes[out.hash_count] = hashTagLower(seg[pos..end]);
+        out.hash_count += 1;
+        out.specificity += 1;
+        pos = end;
+    }
+
+    while (pos < seg.len) {
+        const c = seg[pos];
+        if (c == '.' or c == '#') {
+            const start = pos;
+            pos += 1;
+            while (pos < seg.len and seg[pos] != '.' and seg[pos] != '#' and seg[pos] != '[' and seg[pos] != ':') : (pos += 1) {
+                if (!isIdentChar(seg[pos])) return null;
+            }
+            if (pos <= start + 1) return null;
+            if (out.hash_count >= MAX_SEGMENT_HASHES) return null;
+            const tok = seg[start..pos];
+            const clamped_len = if (c == '#') @min(tok.len, 48) else @min(tok.len, 49);
+            out.hashes[out.hash_count] = T.hashStr(tok[0..clamped_len]);
+            out.hash_count += 1;
+            out.specificity += if (c == '#') (@as(u32, 1) << 16) else (@as(u32, 1) << 8);
+        } else if (c == '[') {
+            const close_br = findMatchingClose(seg, pos, '[', ']');
+            if (close_br >= seg.len) return null;
+            const ah = parseAttrInnerHash(seg[pos + 1 .. close_br]) orelse return null;
+            if (out.hash_count >= MAX_SEGMENT_HASHES) return null;
+            out.hashes[out.hash_count] = ah;
+            out.hash_count += 1;
+            out.specificity += (@as(u32, 1) << 8);
+            pos = close_br + 1;
+        } else if (c == ':') {
+            // Pseudo-elements (`::before`, `::after`) are rejected
+            if (pos + 1 < seg.len and seg[pos + 1] == ':') return null;
+            pos += 1;
+            const name_start = pos;
+            while (pos < seg.len and seg[pos] != '(' and seg[pos] != ':' and seg[pos] != '.' and seg[pos] != '#' and seg[pos] != '[') : (pos += 1) {}
+            const pname = trimWs(seg[name_start..pos]);
+            if (pname.len == 0) return null;
+
+            if (pos < seg.len and seg[pos] == '(') {
+                const close_p = findMatchingClose(seg, pos, '(', ')');
+                if (close_p >= seg.len) return null;
+                const arg = trimWs(seg[pos + 1 .. close_p]);
+                pos = close_p + 1;
+
+                if (eqIgnoreCase(pname, "nth-child")) {
+                    const ab = parseNthExpr(arg) orelse return null;
+                    out.pseudo_flags |= T.PseudoFlags.nth_child;
+                    out.nth_a = ab.a;
+                    out.nth_b = ab.b;
+                    out.specificity += (@as(u32, 1) << 8);
+                } else if (eqIgnoreCase(pname, "not")) {
+                    if (out.has_not or arg.len == 0) return null;
+                    out.has_not = true;
+                    if (arg[0] == '.' or arg[0] == '#') {
+                        if (arg.len < 2) return null;
+                        for (arg[1..]) |ac| {
+                            if (!isIdentChar(ac)) return null;
+                        }
+                        out.not_hash = T.hashStr(arg);
+                        out.specificity += if (arg[0] == '#') (@as(u32, 1) << 16) else (@as(u32, 1) << 8);
+                    } else if (arg[0] == '[' and arg[arg.len - 1] == ']') {
+                        out.not_hash = parseAttrInnerHash(arg[1 .. arg.len - 1]) orelse return null;
+                        out.specificity += (@as(u32, 1) << 8);
+                    } else if (arg[0] == ':') {
+                        if (arg.len >= 2 and arg[1] == ':') return null;
+                        const sf = stateFlagFromName(arg[1..]) orelse return null;
+                        out.not_state_mask |= @intCast(sf);
+                        out.specificity += (@as(u32, 1) << 8);
+                    } else {
+                        for (arg) |ac| {
+                            if (!isIdentChar(ac)) return null;
+                        }
+                        out.not_hash = hashTagLower(arg);
+                        out.specificity += 1;
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                if (stateFlagFromName(pname)) |sf| {
+                    out.state_mask |= sf;
+                    out.specificity += (@as(u32, 1) << 8);
+                } else if (eqIgnoreCase(pname, "first-child")) {
+                    out.pseudo_flags |= T.PseudoFlags.first_child;
+                    out.specificity += (@as(u32, 1) << 8);
+                } else if (eqIgnoreCase(pname, "last-child")) {
+                    out.pseudo_flags |= T.PseudoFlags.last_child;
+                    out.specificity += (@as(u32, 1) << 8);
+                } else if (eqIgnoreCase(pname, "empty")) {
+                    out.pseudo_flags |= T.PseudoFlags.empty;
+                    out.specificity += (@as(u32, 1) << 8);
+                } else {
+                    return null;
+                }
+            }
+        } else {
+            return null;
+        }
+    }
+    return out;
+}
+
+pub fn parseComplexSelector(sel_in: []const u8) ParsedComplexSelector {
+    var out = ParsedComplexSelector{};
     const sel = trimWs(sel_in);
     if (sel.len == 0) {
         out.unsupported = true;
@@ -1946,83 +2189,142 @@ fn parseSingleSelector(sel_in: []const u8) ParsedSelector {
         return out;
     }
 
-    // Split base selector from pseudo-classes (`:hover:active`, etc.)
-    const colon = std.mem.indexOfScalar(u8, sel, ':') orelse sel.len;
-    const base = trimWs(sel[0..colon]);
-    var pseudo = sel[colon..];
-    var pseudo_cnt: u32 = 0;
+    var p: usize = 0;
+    while (p < sel.len) {
+        while (p < sel.len and isWs(sel[p])) p += 1;
+        if (p >= sel.len) break;
 
-    while (pseudo.len > 0) {
-        // Pseudo-elements (`::before`, `::after`) are not matched onto the host element
-        if (pseudo.len >= 2 and pseudo[0] == ':' and pseudo[1] == ':') {
+        // Leading or stray combinator check
+        if (sel[p] == '>' or sel[p] == '+' or sel[p] == '~') {
             out.unsupported = true;
             return out;
         }
-        if (pseudo[0] == ':') pseudo = pseudo[1..];
-        const next_c = std.mem.indexOfScalar(u8, pseudo, ':') orelse pseudo.len;
-        const pname = trimWs(pseudo[0..next_c]);
-        pseudo = pseudo[next_c..];
-        if (eqIgnoreCase(pname, "hover")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.hover);
-            pseudo_cnt += 1;
-        } else if (eqIgnoreCase(pname, "active")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.active);
-            pseudo_cnt += 1;
-        } else if (eqIgnoreCase(pname, "focus")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.focus);
-            pseudo_cnt += 1;
-        } else if (eqIgnoreCase(pname, "focus-visible")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.focus_visible);
-            pseudo_cnt += 1;
-        } else if (eqIgnoreCase(pname, "disabled")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.disabled);
-            pseudo_cnt += 1;
-        } else if (eqIgnoreCase(pname, "checked")) {
-            out.state_mask |= @intFromEnum(T.StateFlags.checked);
-            pseudo_cnt += 1;
+
+        // Scan compound segment respecting (...), [...], and quotes
+        const seg_start = p;
+        var paren: usize = 0;
+        var bracket: usize = 0;
+        var in_q: u8 = 0;
+        while (p < sel.len) : (p += 1) {
+            const c = sel[p];
+            if (in_q != 0) {
+                if (c == '\\' and p + 1 < sel.len) {
+                    p += 1;
+                } else if (c == in_q) {
+                    in_q = 0;
+                }
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                in_q = c;
+                continue;
+            }
+            if (c == '(') {
+                paren += 1;
+            } else if (c == ')') {
+                if (paren == 0) {
+                    out.unsupported = true;
+                    return out;
+                }
+                paren -= 1;
+            } else if (c == '[') {
+                bracket += 1;
+            } else if (c == ']') {
+                if (bracket == 0) {
+                    out.unsupported = true;
+                    return out;
+                }
+                bracket -= 1;
+            } else if (paren == 0 and bracket == 0) {
+                if (isWs(c) or c == '>' or c == '+' or c == '~') break;
+            }
+        }
+        if (in_q != 0 or paren != 0 or bracket != 0) {
+            out.unsupported = true;
+            return out;
+        }
+        if (out.segment_count >= MAX_SEL_SEGMENTS) {
+            out.unsupported = true;
+            return out;
+        }
+        const seg = parseCompoundSegment(sel[seg_start..p]) orelse {
+            out.unsupported = true;
+            return out;
+        };
+        out.segments[out.segment_count] = seg;
+        out.specificity += seg.specificity;
+        out.segment_count += 1;
+
+        // Scan combinator (whitespace, `>`, or reject `+` / `~`)
+        var saw_ws = false;
+        while (p < sel.len and isWs(sel[p])) {
+            saw_ws = true;
+            p += 1;
+        }
+        if (p >= sel.len) break;
+
+        if (sel[p] == '>') {
+            out.combinators[out.segment_count - 1] = .child;
+            p += 1;
+            while (p < sel.len and isWs(sel[p])) p += 1;
+            if (p >= sel.len or sel[p] == '>' or sel[p] == '+' or sel[p] == '~') {
+                out.unsupported = true;
+                return out;
+            }
+        } else if (sel[p] == '+' or sel[p] == '~') {
+            out.unsupported = true;
+            return out;
+        } else if (saw_ws) {
+            out.combinators[out.segment_count - 1] = .descendant;
         } else {
             out.unsupported = true;
             return out;
         }
     }
 
-    out.specificity = pseudo_cnt << 8;
-    if (base.len == 0 or std.mem.eql(u8, base, "*")) {
-        out.hash = 0;
-        return out;
+    if (out.segment_count == 0) {
+        out.unsupported = true;
     }
-
-    // Reject combinators (` `, `>`, `+`, `~`) safely instead of mangling hashes
-    for (base) |c| {
-        if (isWs(c) or c == '>' or c == '+' or c == '~') {
-            out.unsupported = true;
-            return out;
-        }
-    }
-
-    // Support up to 3-part compound selectors (`button.tab.active`, `.chip.green`, `#hero.dark`)
-    var parts: [3][]const u8 = .{ "", "", "" };
-    var pcnt: usize = 0;
-    var start: usize = 0;
-    for (1..base.len) |i| {
-        if (base[i] == '.' or base[i] == '#') {
-            if (pcnt < 2) {
-                parts[pcnt] = base[start..i];
-                pcnt += 1;
-                start = i;
-            } else {
-                out.unsupported = true;
-                return out;
-            }
-        }
-    }
-    parts[pcnt] = base[start..];
-    pcnt += 1;
-
-    if (pcnt >= 1) out.hash = hashBasePart(parts[0], &out.specificity);
-    if (pcnt >= 2) out.hash2 = hashBasePart(parts[1], &out.specificity);
-    if (pcnt >= 3) out.hash3 = hashBasePart(parts[2], &out.specificity);
     return out;
+}
+
+fn appendExtStep(buf: *[256]u8, pos: *usize, comb: T.Combinator, hashes: []const u64, not_hash: u64, state_mask: u32, not_state_mask: u8, pseudo_flags: u8, nth_a: i16, nth_b: i16) bool {
+    const hc: usize = @min(hashes.len, 6);
+    var flags: u8 = @intCast(hc);
+    if (not_hash != 0) flags |= T.ExtSelFlags.has_not_hash;
+    if (state_mask != 0 or not_state_mask != 0) flags |= T.ExtSelFlags.has_state;
+    const spf = pseudo_flags & T.PseudoFlags.structural_mask;
+    if (spf != 0) flags |= T.ExtSelFlags.has_structural;
+
+    var need: usize = 2 + hc * 8;
+    if (not_hash != 0) need += 8;
+    if (state_mask != 0 or not_state_mask != 0) need += 2;
+    if (spf != 0) need += 5;
+    if (pos.* + need > 255) return false;
+
+    buf[pos.*] = @intFromEnum(comb);
+    buf[pos.* + 1] = flags;
+    pos.* += 2;
+    for (0..hc) |i| {
+        @memcpy(buf[pos.* .. pos.* + 8], std.mem.asBytes(&hashes[i]));
+        pos.* += 8;
+    }
+    if (not_hash != 0) {
+        @memcpy(buf[pos.* .. pos.* + 8], std.mem.asBytes(&not_hash));
+        pos.* += 8;
+    }
+    if (state_mask != 0 or not_state_mask != 0) {
+        buf[pos.*] = @intCast(state_mask & 0xFF);
+        buf[pos.* + 1] = not_state_mask;
+        pos.* += 2;
+    }
+    if (spf != 0) {
+        buf[pos.*] = spf;
+        @memcpy(buf[pos.* + 1 .. pos.* + 3], std.mem.asBytes(&nth_a));
+        @memcpy(buf[pos.* + 3 .. pos.* + 5], std.mem.asBytes(&nth_b));
+        pos.* += 5;
+    }
+    return true;
 }
 
 const MediaCond = struct {
@@ -2189,23 +2491,81 @@ fn parseRuleBlock(
             sp = if (se < header.len) se + 1 else header.len;
             if (sel_str.len == 0) continue;
 
-            const ps = parseSingleSelector(sel_str);
-            if (ps.is_root or ps.unsupported) continue;
+            const ps = parseComplexSelector(sel_str);
+            if (ps.is_root or ps.unsupported or ps.segment_count == 0) continue;
             if (sub_mask == 0 and base_style.inherit_mask == 0) continue;
 
+            const subj = &ps.segments[ps.segment_count - 1];
+            var ext_buf: [256]u8 = undefined;
+            var ext_pos: usize = 0;
+            var pflags: u8 = subj.pseudo_flags;
+            var ext_ok = true;
+
+            // Encode overflow subject hashes (>3) as a `.subject_extra` step
+            if (subj.hash_count > 3) {
+                ext_ok = appendExtStep(
+                    &ext_buf,
+                    &ext_pos,
+                    .subject_extra,
+                    subj.hashes[3..subj.hash_count],
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+            }
+
+            // Encode ancestor combinator chain right-to-left (from immediate ancestor to outermost)
+            if (ext_ok and ps.segment_count > 1) {
+                pflags |= T.PseudoFlags.has_combinator;
+                const hover_bit = @intFromEnum(T.StateFlags.hover);
+                var idx: usize = ps.segment_count - 1;
+                while (idx > 0) : (idx -= 1) {
+                    const anc = &ps.segments[idx - 1];
+                    const comb = ps.combinators[idx - 1];
+                    if ((anc.state_mask & hover_bit) != 0 or (anc.not_state_mask & @as(u8, @intCast(hover_bit))) != 0) {
+                        pflags |= T.PseudoFlags.ancestor_hover;
+                    }
+                    if (!appendExtStep(
+                        &ext_buf,
+                        &ext_pos,
+                        comb,
+                        anc.hashes[0..anc.hash_count],
+                        anc.not_hash,
+                        anc.state_mask,
+                        anc.not_state_mask,
+                        anc.pseudo_flags,
+                        anc.nth_a,
+                        anc.nth_b,
+                    )) {
+                        ext_ok = false;
+                        break;
+                    }
+                }
+            }
+            if (!ext_ok) continue;
+
             const hdr = T.CssRuleHeader{
-                .selector_hash = ps.hash,
-                .selector_hash2 = ps.hash2,
-                .selector_hash3 = ps.hash3,
+                .selector_hash = if (subj.hash_count >= 1) subj.hashes[0] else 0,
+                .selector_hash2 = if (subj.hash_count >= 2) subj.hashes[1] else 0,
+                .selector_hash3 = if (subj.hash_count >= 3) subj.hashes[2] else 0,
+                .not_hash = subj.not_hash,
                 .inherit_mask = base_style.inherit_mask,
-                .state_mask = ps.state_mask,
+                .state_mask = subj.state_mask,
                 .specificity = ps.specificity,
                 .media_min_w = media.min_w,
                 .media_max_w = media.max_w,
+                .pseudo_flags = pflags,
+                .ext_sel_len = @intCast(ext_pos),
+                .nth_a = subj.nth_a,
+                .nth_b = subj.nth_b,
                 .media_dark = media.dark,
                 .media_reduced_motion = media.reduced_motion,
+                .not_state_mask = subj.not_state_mask,
             };
-            if (anim.sheetAddRuleWithSubMask(sheet, &hdr, &base_style, sub_mask)) added += 1;
+            if (anim.sheetAddRuleWithExtSel(sheet, &hdr, ext_buf[0..ext_pos], &base_style, sub_mask)) added += 1;
         }
     }
     return added;
@@ -2276,4 +2636,31 @@ test "CSS stylesheet parser handles :root vars, @media, @keyframes, Grid, OKLCH 
     try std.testing.expect(idle.animation.keyframes_id != 0);
     try std.testing.expectEqual(@as(u32, 2), hover.transform.op_count);
     _ = &env;
+}
+
+test "CSS parser handles combinators, structural pseudo-classes, :not(), and [attr]" {
+    var sheet: T.CssStyleSheet = undefined;
+    anim.sheetInit(&sheet);
+
+    const css =
+        \\.card > h3 { opacity: 0.9; }
+        \\.sidebar .nav-tab.active { opacity: 0.8; }
+        \\nav > button:hover { opacity: 0.7; }
+        \\ul > li:nth-child(2n + 1) { padding-left: 8px; }
+        \\div:empty { padding-top: 12px; }
+        \\button:not(.muted) { opacity: 0.85; }
+        \\mf-modal[open] { opacity: 0.95; }
+        \\div[data-x="y"] { padding-right: 16px; }
+        \\h1 + p { opacity: 0.1; }
+    ;
+    const count = parseStylesheet(css, &sheet, null, null);
+    try std.testing.expectEqual(@as(u32, 8), count);
+    try std.testing.expect(@sizeOf(T.CssStyleSheet) <= 96 * 1024);
+
+    const ps_nth = parseComplexSelector("ul > li:nth-child(2n + 1)");
+    try std.testing.expect(!ps_nth.unsupported);
+    try std.testing.expectEqual(@as(u8, 2), ps_nth.segment_count);
+    try std.testing.expectEqual(T.Combinator.child, ps_nth.combinators[0]);
+    try std.testing.expectEqual(@as(i16, 2), ps_nth.segments[1].nth_a);
+    try std.testing.expectEqual(@as(i16, 1), ps_nth.segments[1].nth_b);
 }
