@@ -7,6 +7,14 @@ const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 
 const arm64_asm = struct {
     extern "c" fn mf_asm_audio_mix_add_f32(dst: ?[*]f32, src: ?[*]const f32, count: usize, gain: f32) void;
+    extern "c" fn mf_asm_stereo_gain_pan_f32(
+        out_l: ?[*]f32,
+        out_r: ?[*]f32,
+        in_mono: ?[*]const f32,
+        n: usize,
+        gain_l: f32,
+        gain_r: f32,
+    ) void;
     extern "c" fn mf_asm_audio_peak_rms_f32(
         l: ?[*]const f32,
         r: ?[*]const f32,
@@ -2143,10 +2151,9 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
             }
             if (active_count == 0) continue;
 
-            // SIMD stereo gain & bus accumulation (ARM64 NEON ASM 16-wide FMA on macOS aarch64)
+            // SIMD stereo gain & bus accumulation (ARM64 NEON ASM 16-wide fused pan FMA on macOS aarch64)
             if (comptime use_arm64_asm) {
-                arm64_asm.mf_asm_audio_mix_add_f32(&bus_l[b_idx], &mono_blk, active_count, v.gain_l);
-                arm64_asm.mf_asm_audio_mix_add_f32(&bus_r[b_idx], &mono_blk, active_count, v.gain_r);
+                arm64_asm.mf_asm_stereo_gain_pan_f32(&bus_l[b_idx], &bus_r[b_idx], &mono_blk, active_count, v.gain_l, v.gain_r);
             } else {
                 const gl_v: Vec4 = @splat(v.gain_l);
                 const gr_v: Vec4 = @splat(v.gain_r);

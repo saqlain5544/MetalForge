@@ -1055,7 +1055,7 @@ int main(void) {
                us_step, steps_s);
     }
 
-    /* 23. Expanded 19-Kernel ARM64 NEON ASM Suite Showcase */
+    /* 23. Expanded 28-Kernel ARM64 NEON ASM Suite Showcase (Part 1: v1 kernels) */
 #if defined(__aarch64__) || defined(_M_ARM64)
     {
         const size_t N = 16384; /* 64 KB per f32 array (L1/L2 hot) */
@@ -1153,8 +1153,141 @@ int main(void) {
             g_sink_f32 += c[0] + c[N - 1];
             double gbs_mat = ((double)VEC_N * 8.0 * sizeof(float) * MAT_ITERS) / (double)dt_mat;
 
-            printf("[23] ARM64 ASM 19-Kernel : mix_add %5.1f GB/s | fft_bfly %5.1f GB/s | lerp %5.1f GB/s | newlines %4.1f GB/s | zero128 %5.1f GB/s | mat4x4v %5.1f GB/s\n",
+            printf("[23] ARM64 ASM 28-Kernel : mix_add %5.1f GB/s | fft_bfly %5.1f GB/s | lerp %5.1f GB/s | newlines %4.1f GB/s | zero128 %5.1f GB/s | mat4x4v %5.1f GB/s\n",
                    gbs_mix, gbs_fft, gbs_lerp, gbs_nl, gbs_zero, gbs_mat);
+
+            /* 24. Stage 5 ARM64 NEON v2 Kernels (9 new kernels) */
+            for (size_t i = 0; i < N; i++) {
+                a[i] = (float)(i & 1023u) * (1.0f / 1023.0f); /* [0, 1] for sRGB */
+                b[i] = ((float)(i & 1023u) * (6.0f / 1023.0f)) - 3.0f; /* [-3, 3] for tanh */
+                c[i] = (float)i;
+                d[i] = sinf((float)i * 0.013f);
+            }
+
+            /* 24a. utf8_count_cp (64 KB ASCII + multi-byte mix) */
+            const int UTF8_ITERS = 8000;
+            size_t cp_acc = 0;
+            for (int w = 0; w < 32; w++) cp_acc += mf_asm_utf8_count_cp(txt, 65536);
+            uint64_t u0 = mf_time_now_ns();
+            for (int it = 0; it < UTF8_ITERS; it++) {
+                cp_acc += mf_asm_utf8_count_cp(txt, 65536);
+            }
+            uint64_t dt_utf8 = mf_time_now_ns() - u0;
+            g_sink_u64 += cp_acc;
+            double gbs_utf8 = (65536.0 * UTF8_ITERS) / (double)dt_utf8;
+
+            /* 24b. mul_f32 (dst = a * b: 2R + 1W = 3 * 64 KB) */
+            const int MUL_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_mul_f32(c, a, b, N);
+            uint64_t u1 = mf_time_now_ns();
+            for (int it = 0; it < MUL_ITERS; it++) {
+                mf_asm_mul_f32(c, a, b, N);
+            }
+            uint64_t dt_mul = mf_time_now_ns() - u1;
+            g_sink_f32 += c[0] + c[N - 1];
+            double gbs_mul = ((double)N * 3.0 * sizeof(float) * MUL_ITERS) / (double)dt_mul;
+
+            /* 24c. stereo_gain_pan_f32 (out_l += in*gl, out_r += in*gr: 5 * 64 KB) */
+            const int PAN_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_stereo_gain_pan_f32(c, d, a, N, 0.0001f, 0.0002f);
+            uint64_t u2 = mf_time_now_ns();
+            for (int it = 0; it < PAN_ITERS; it++) {
+                mf_asm_stereo_gain_pan_f32(c, d, a, N, 0.0001f, 0.0002f);
+            }
+            uint64_t dt_pan = mf_time_now_ns() - u2;
+            g_sink_f32 += c[0] + d[N - 1];
+            double gbs_pan = ((double)N * 5.0 * sizeof(float) * PAN_ITERS) / (double)dt_pan;
+
+            /* 24d. tanh_approx_f32 (1R + 1W = 2 * 64 KB) */
+            const int TANH_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_tanh_approx_f32(c, b, N);
+            uint64_t u3 = mf_time_now_ns();
+            for (int it = 0; it < TANH_ITERS; it++) {
+                mf_asm_tanh_approx_f32(c, b, N);
+            }
+            uint64_t dt_tanh = mf_time_now_ns() - u3;
+            g_sink_f32 += c[0] + c[N - 1];
+            double gbs_tanh = ((double)N * 2.0 * sizeof(float) * TANH_ITERS) / (double)dt_tanh;
+
+            /* 24e. srgb_to_linear_f32 (1R + 1W = 2 * 64 KB) */
+            const int SRGB_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_srgb_to_linear_f32(c, a, N);
+            uint64_t u4 = mf_time_now_ns();
+            for (int it = 0; it < SRGB_ITERS; it++) {
+                mf_asm_srgb_to_linear_f32(c, a, N);
+            }
+            uint64_t dt_srgb = mf_time_now_ns() - u4;
+            g_sink_f32 += c[0] + c[N - 1];
+            double gbs_srgb = ((double)N * 2.0 * sizeof(float) * SRGB_ITERS) / (double)dt_srgb;
+
+            /* 24f. lttb_bucket_f32 (16,384 pts bucket scan) */
+            for (size_t i = 0; i < N; i++) c[i] = (float)i;
+            const int LTTB_ITERS = 8000;
+            size_t lttb_acc = 0;
+            for (int w = 0; w < 32; w++) lttb_acc += mf_asm_lttb_bucket_f32(c, d, N, -1.0f, 0.0f, (float)N, 0.5f);
+            uint64_t u5 = mf_time_now_ns();
+            for (int it = 0; it < LTTB_ITERS; it++) {
+                lttb_acc += mf_asm_lttb_bucket_f32(c, d, N, -1.0f, 0.0f, (float)N, 0.5f);
+            }
+            uint64_t dt_lttb = mf_time_now_ns() - u5;
+            g_sink_u64 += lttb_acc;
+            double mpts_lttb = ((double)N * LTTB_ITERS / 1e6) / ((double)dt_lttb / 1e9);
+
+            /* 24g. bvh_aabb_test4_f32 & bvh_ray_slab4_f32 (4-wide NEON) */
+            const float mnx[4] = { 0.0f, 10.0f, 20.0f, -5.0f };
+            const float mny[4] = { 0.0f, 10.0f, 20.0f, -5.0f };
+            const float mxx[4] = { 5.0f, 15.0f, 25.0f, 1.0f };
+            const float mxy[4] = { 5.0f, 15.0f, 25.0f, 1.0f };
+            float tnear4[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            const int BVH4_ITERS = 2000000;
+            uint32_t aabb_acc = 0, ray_acc = 0;
+            for (int w = 0; w < 1024; w++) {
+                aabb_acc += mf_asm_bvh_aabb_test4_f32(mnx, mny, mxx, mxy, -1.0f, -1.0f, 12.0f, 12.0f);
+                ray_acc  += mf_asm_bvh_ray_slab4_f32(mnx, mny, mxx, mxy, -2.0f, 2.0f, 1.0f, 100.0f, 50.0f, tnear4);
+            }
+            uint64_t u6 = mf_time_now_ns();
+            for (int it = 0; it < BVH4_ITERS; it++) {
+                float off = (float)(it & 7) * 0.1f;
+                aabb_acc += mf_asm_bvh_aabb_test4_f32(mnx, mny, mxx, mxy, -1.0f + off, -1.0f, 12.0f, 12.0f);
+            }
+            uint64_t dt_aabb4 = mf_time_now_ns() - u6;
+            uint64_t u7 = mf_time_now_ns();
+            for (int it = 0; it < BVH4_ITERS; it++) {
+                float off = (float)(it & 7) * 0.1f;
+                ray_acc += mf_asm_bvh_ray_slab4_f32(mnx, mny, mxx, mxy, -2.0f + off, 2.0f, 1.0f, 100.0f, 50.0f, tnear4);
+            }
+            uint64_t dt_ray4 = mf_time_now_ns() - u7;
+            g_sink_u64 += aabb_acc + ray_acc;
+            g_sink_f32 += tnear4[0];
+            double ns_aabb4 = (double)dt_aabb4 / (double)BVH4_ITERS;
+            double ns_ray4  = (double)dt_ray4  / (double)BVH4_ITERS;
+
+            /* 24h. cull_rects_aos (16,384 AoS rects) */
+            MfRect *aos_rects = (MfRect *)malloc(N * sizeof(MfRect));
+            uint8_t *aos_vis = (uint8_t *)malloc(N);
+            double mrects_aos = 0.0;
+            if (aos_rects && aos_vis) {
+                for (size_t i = 0; i < N; i++) {
+                    aos_rects[i] = (MfRect){ (float)((i * 37) % 2000) - 200.0f, (float)((i * 53) % 1400) - 200.0f, 64.0f, 32.0f };
+                }
+                const int AOS_ITERS = 2000;
+                size_t vis_acc = 0;
+                for (int w = 0; w < 16; w++) {
+                    vis_acc += mf_asm_cull_rects_aos((const float *)aos_rects, N, 0.0f, 0.0f, 1440.0f, 900.0f, aos_vis);
+                }
+                uint64_t u8 = mf_time_now_ns();
+                for (int it = 0; it < AOS_ITERS; it++) {
+                    vis_acc += mf_asm_cull_rects_aos((const float *)aos_rects, N, 0.0f, 0.0f, 1440.0f, 900.0f, aos_vis);
+                }
+                uint64_t dt_aos = mf_time_now_ns() - u8;
+                g_sink_u64 += vis_acc + aos_vis[0];
+                mrects_aos = ((double)N * AOS_ITERS / 1e6) / ((double)dt_aos / 1e9);
+            }
+            free(aos_rects);
+            free(aos_vis);
+
+            printf("[24] ARM64 ASM v2 (9 new): utf8_cp %5.1f GB/s | mul %5.1f GB/s | pan %5.1f GB/s | tanh %4.1f GB/s | srgb %4.1f GB/s | lttb %.0f M/s | aos %.0f M/s | aabb4 %.2fns | ray4 %.2fns\n",
+                   gbs_utf8, gbs_mul, gbs_pan, gbs_tanh, gbs_srgb, mpts_lttb, mrects_aos, ns_aabb4, ns_ray4);
         }
         free(a);
         free(b);

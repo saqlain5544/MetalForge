@@ -15,15 +15,15 @@ flowchart TD
     UI --> Platform["mf_platform.m (VoiceOver, Clipboard, Haptics, Cursors, Dialogs)"]
     UI --> ZigCore
 
-    ZigCore --> DOM["dom.zig (591 KB Tiered-Slab DOM, 152 B DomNode, 18 mf-* Tags, 32-Slot Attachments, 64-Slot Signal Bindings, Combinators/Mutation/Scroll)"]
+    ZigCore --> DOM["dom.zig (553 KB Bitset+Tiered-Slab DOM, 152 B DomNode, 18 mf-* Tags, 32-Slot Attachments, 64-Slot Signal Bindings, Combinators/Mutation/Scroll)"]
     ZigCore --> DOMTools["dom_tools.zig + mf_dom_tools.h (Unified 287 mf_dom_* Facade: 9 Budget-Tracked Tool Factories, BVH/XPBD/Audio/Canvas/SVG/Charts/Editor)"]
     ZigCore --> CSS["css.zig + css_types/grid/text/anim/parser.zig (79 KB Bytecode+Combinator Sheet, 232 KB Pooled Animator, 347 KB COW CssTree, Grid L2, 3D SLERP)"]
     DOM --> CSS
     DOMTools -. "Zero-Duplication C-ABI Bridge (23 Comptime Parity Locks)" .-> DOM
-    ZigCore --> OKLCH["oklch.zig (Bjorn Ottosson OKLCH, Halley Gamut Clip, APCA-W3/WCAG 2.1, 11-Step Ramps, Seed Palettes)"]
-    ZigCore --> Geom["geom_physics.zig (Shewchuk orient2d, Convex Hull, Iterative RDP, Flat 2D BVH, One-Euro Filter, XPBD Solver)"]
-    ZigCore --> SIMD["simd.zig (ARM64 NEON Color, Cull, Signal, 16B ASCII, SoA Cull & Spring Refs)"]
-    SIMD --> ASM["arm64_asm.S (5 Pure-Leaf Mach-O ARM64 NEON Kernels: up to 133.8 GB/s)"]
+    ZigCore --> OKLCH["oklch.zig (Bjorn Ottosson OKLCH, SIMD Halley Gamut Clip 38.5ns, APCA-W3/WCAG 2.1, 11-Step Ramps, Seed Palettes)"]
+    ZigCore --> Geom["geom_physics.zig (Shewchuk orient2d, Convex Hull, Iterative RDP, Flat 2D BVH 10.7us, One-Euro Filter, XPBD 1.14us)"]
+    ZigCore --> SIMD["simd.zig (ARM64 NEON Color 35ns, ld4 AoS Cull, Signal, 128B ASCII, SoA Cull & Spring Refs)"]
+    SIMD --> ASM["arm64_asm.S (28 Pure-Leaf Mach-O ARM64 NEON Kernels: up to 278.4 GB/s)"]
     ZigCore --> Mem["memory.zig (128B L2 Alignment, SmallBlockPool 6-Class, Canaried SlabPool, FrameArena, StringInterner, ABI Version)"]
     ZigCore --> Conc["concurrent.zig (128B Chase-Lev WorkStealingDeque, O(N) LSD Radix Sort, NEON Exclusive Scans, SpscRing, MpscQueue, parallel_for)"]
     ZigCore --> Style["style.zig (6 Aesthetic Presets, OKLCH Seed Re-Skinning & Morphing, StyleStack, Atomic SafetyStats + FaultCallback)"]
@@ -72,7 +72,7 @@ MetalForge v5.0 elevates perceptual color accuracy across both CPU design-token 
 ```mermaid
 flowchart LR
     Seed["Seed Hue/Chroma or sRGB Color"] --> CPU["oklch.zig (LMS Cube-Root <-> Oklab <-> OKLCH)"]
-    CPU --> Halley["Halley-Newton Constant-L/H Gamut Clip (83.47 ns/op)"]
+    CPU --> Halley["Halley-Newton Constant-L/H Gamut Clip (38.5 ns/op)"]
     CPU --> Contrast["WCAG 2.1 + APCA-W3 (0.0.98G-4g) Binary-Search Solver"]
     Halley --> Palette["11-Step Tonal Ramp / 15-Token MfOklchPalette"]
     Contrast --> Palette
@@ -82,7 +82,7 @@ flowchart LR
 
 - **Exact Björn Ottosson OKLCH ↔ sRGB & Constant-`L`/`H` Halley-Newton Gamut Clipping (`src/oklch.zig`)**:
   - Converts linear sRGB ↔ LMS cone responses (`cbrtf`) ↔ Oklab `(L, a, b)` ↔ cylindrical OKLCH `(L, C, H)` with exact IEC 61966-2-1 gamma transfer functions.
-  - Out-of-gamut OKLCH colors are clipped onto the exact sRGB gamut triangle along constant lightness `L` and constant hue angle `H` using Björn Ottosson's analytic sRGB gamut cusp approximation followed by Halley-Newton root refinement (`mf_oklch_gamut_clip`). Unlike naive per-channel RGB clamping, this guarantees **zero hue shifts** while running full gamut-clip + sRGB conversion at **11.98 M ops/s (83.47 ns/op)**.
+  - Out-of-gamut OKLCH colors are clipped onto the exact sRGB gamut triangle along constant lightness `L` and constant hue angle `H` using Björn Ottosson's analytic sRGB gamut cusp approximation followed by SIMD Halley-Newton root refinement (`mf_oklch_gamut_clip`) and Estrin `log2`/`exp2` transfer curves. Unlike naive per-channel RGB clamping, this guarantees **zero hue shifts** while running full gamut-clip + sRGB conversion at **25.98 M ops/s (38.49 ns/op)** (and `mf_color_oklab_lerp` at **28.25–33.20 M ops/s / 30.1–35.4 ns/op**).
   - `mf_oklch_lerp` implements all four CSS Color 4 hue interpolation arcs (`MF_HUE_SHORTEST`, `MF_HUE_LONGEST`, `MF_HUE_INCREASING`, `MF_HUE_DECREASING`) with proper **powerless achromatic hue handling** when either endpoint approaches zero chroma.
 - **Dual Accessibility Contrast Engine (WCAG 2.1 & APCA-W3 `0.0.98G-4g`)**:
   - `mf_oklch_contrast_wcag` computes exact relative luminance ratios in `[1.0, 21.0]`.
@@ -103,19 +103,19 @@ flowchart LR
 
 ## 2. Hand-Tuned Apple Silicon ARM64 NEON Assembly Layer (`src/arm64_asm.S` + `include/mf_simd.h`)
 
-To saturate Apple Silicon's wide out-of-order NEON execution units and 128-byte L2 streaming bandwidth beyond compiler auto-vectorization, `src/arm64_asm.S` provides **19 pure-leaf Mach-O `arm64` assembly kernels** (up to **268 GB/s**) linked directly into `libmetalforge_zig.a` and `libmetalforge.a`:
+To saturate Apple Silicon's wide out-of-order NEON execution units and 128-byte L2 streaming bandwidth beyond compiler auto-vectorization, `src/arm64_asm.S` provides **28 pure-leaf Mach-O `arm64` assembly kernels** (up to **278.4 GB/s**) linked directly into `libmetalforge_zig.a` and `libmetalforge.a`:
 
 - **Strict Darwin Mach-O AAPCS64 ABI Discipline**:
   - Section `.section __TEXT,__text,regular,pure_instructions`, 16-byte function alignment (`.align 4`), Mach-O leading-underscore exports (`_mf_asm_*`).
-  - Pure leaf routines with zero stack frame overhead: touch **only** caller-saved registers (`x0`–`x15`, `v0`–`v7`, `v16`–`v31`), strictly preserving `x18` (Darwin platform register), `x19`–`x28`, and `d8`–`d15` (verified across 1,450 disassembled instructions with 0 forbidden registers).
+  - Pure leaf routines with zero stack frame overhead: touch **only** caller-saved registers (`x0`–`x15`, `v0`–`v7`, `v16`–`v31`), strictly preserving `x18` (Darwin platform register), `x19`–`x28`, and `d8`–`d15` (verified across 2,083 disassembled instructions with 0 forbidden registers).
   - Every kernel implements full `NULL`/zero-count guards, NaN/±Inf safety, unaligned/arbitrary tail handling, and in-place aliasing safety where applicable.
 - **Hot-Path Wiring & Verified Apple Silicon Throughput (ReleaseFast)**:
-  - **Core SIMD (`src/simd.zig`)**: `is_ascii` (128B/iter `ldp` ×4 OR-tree + `umaxv`, **202.5 GB/s**), `dot_f32` (8-accumulator 32-float/iter `fmla`, **199.7 GB/s**), `minmax_f32` (branchless `facge`+`orn` NaN/±Inf skip, **68.2 GB/s**), `cull_rects_aabb` (8-wide 2×4-pipe NEON + `uadalp` + `uzp1`/`xtn`, **71.2 GB/s**), `lerp_f32` (**266.4 GB/s**), `premultiply_rgba_f32` (**77.4 GB/s**), and `alpha_blend_rgba_f32` (**58.4 GB/s**) all dispatch directly to `mf_asm_*` on macOS `aarch64` with portable Zig fallbacks intact.
-  - **Pro Audio DSP (`src/audio.zig`)**: `_mf_asm_audio_mix_add_f32` (**264.3–268.2 GB/s**, 16-float/iter `ldp`/`fmla`/`stp`) and `_mf_asm_audio_peak_rms_f32` (**72.4 GB/s**, single-pass 16-float/iter stereo peak + sum-of-squares) drive voice bus accumulation, sub-bus mixing, and master/sub-bus metering (**17.83 µs/block = 299x real-time @ 48kHz**).
-  - **Real FFT (`src/charts.zig`)**: `_mf_asm_fft_butterfly_f32` (**247.0 GB/s**, 83 ns / 512-bfly, 8-wide `ldp`/`stp` dual-pipe complex butterfly) executes all `half_len >= 8` Radix-2 stages over contiguous stage twiddles (**2.24 µs/FFT**, 446.5k FFTs/s).
-  - **Radix Sort & Scans (`src/concurrent.zig`)**: `_mf_asm_scan_exclusive_u32` (8-u32/iter NEON Hillis-Steele exclusive prefix sum, **64.6 GB/s**) and `_mf_asm_radix_hist4_u32` (single-pass 4-way unrolled 4×256-bucket histogram, **7.1 GB/s**) accelerate `scanExclusiveU32` and `radixSortU32Pairs` (**0.297 ms / 100k pairs**, 336.5 M pairs/s).
-  - **Gap-Buffer Text & CSS/Metal Hot Paths (`src/text_buffer.zig`, `src/mf_css_metal.m`)**: `_mf_asm_find_newlines` (64B/iter NEON newline scanner with zero-newline fast skip, **60.8–61.5 GB/s**) powers `TextBuffer` line-index rebuilds; `_mf_asm_ascii_advance_f32` (4× unrolled printable-ASCII LUT advance sum, **4.06 GB/s**) accelerates `mf_css_measure_ascii_fast`; `_mf_asm_mem_zero_128` (128B/iter `stp q0,q0` cache-line zeroing, **108.0–130.5 GB/s**) zeros `_bakeScratch` in `MFCssRenderer`.
-  - **Geometry, Hashing & Springs (`include/mf_simd.h`)**: `_mf_asm_mat4_mul` (**7.4 ns/op**), `_mf_asm_mat4_mul_vec4_batch` (**129.1–133.0 GB/s**), `_mf_asm_fnv1a_u64` (**1.09 GB/s**), and `_mf_asm_spring_step4_crit` (~12 NEON instructions) are directly callable from C/C++/ObjC/Zig.
+  - **Core SIMD (`src/simd.zig`)**: `is_ascii` (128B/iter `ldp` ×4 OR-tree + `umaxv`, **205.6–214.0 GB/s**), `dot_f32` (8-accumulator 32-float/iter `fmla`, **144.9 GB/s** @ 64K), `minmax_f32` (branchless `facge`+`orn` NaN/±Inf skip, **69.9 GB/s**), `cull_rects_aabb` (8-wide SoA, **71.2 GB/s**), `cull_rects_aos` (8/4-rect `ld4` AoS, **2,584–2,916 M rects/s**), `lerp_f32` (**278.4 GB/s**), `mul_f32` (**273.0 GB/s**), `premultiply_rgba_f32` (**77.4 GB/s**), `tanh_approx_f32` (**75.3 GB/s**), `alpha_blend_rgba_f32` (**58.4 GB/s**), and `srgb_to_linear_f32` (**38.7 GB/s**) all dispatch directly to `mf_asm_*` on macOS `aarch64` with portable Zig fallbacks intact.
+  - **Pro Audio DSP (`src/audio.zig`)**: `_mf_asm_audio_mix_add_f32` (**278.0 GB/s**), `_mf_asm_stereo_gain_pan_f32` (**160.9 GB/s**, 16-float/iter fused mono-to-stereo FMA pan), and `_mf_asm_audio_peak_rms_f32` (**72.4 GB/s**, single-pass stereo peak + sum-of-squares) drive voice bus accumulation, sub-bus mixing, and master/sub-bus metering (**9.61 µs/block = 555x real-time @ 48kHz**).
+  - **Real FFT & Charts (`src/charts.zig`)**: `_mf_asm_fft_butterfly_f32` (**248.2 GB/s**, 8-wide `ldp`/`stp` dual-pipe complex butterfly) executes all `half_len >= 8` Radix-2 stages over contiguous stage twiddles (**0.99 µs/FFT**, 1.01M FFTs/s); `_mf_asm_lttb_bucket_f32` provides 4-wide NEON LTTB bucket scanning (**4,484 M pts/s**).
+  - **Radix Sort & Scans (`src/concurrent.zig`)**: `_mf_asm_scan_exclusive_u32` (8-u32/iter NEON Hillis-Steele exclusive prefix sum, **64.6 GB/s**) and `_mf_asm_radix_hist4_u32` (single-pass 4-way unrolled 4×256-bucket histogram, **7.1 GB/s**) accelerate `scanExclusiveU32` and `radixSortU32Pairs` (**0.294 ms / 100k pairs**, 340.1 M pairs/s).
+  - **UTF-8, Gap-Buffer Text & CSS/Metal Hot Paths (`src/text_buffer.zig`, `src/mf_css_metal.m`)**: `_mf_asm_utf8_count_cp` (64B/iter NEON ASCII fast-skip + non-continuation count, **174.4 GB/s**), `_mf_asm_find_newlines` (**61.2 GB/s**), `_mf_asm_ascii_advance_f32` (**4.06 GB/s**), and `_mf_asm_mem_zero_128` (**123.8 GB/s**) accelerate UTF-8, `TextBuffer`, and `MFCssRenderer`.
+  - **Geometry, BVH, Hashing & Springs (`include/mf_simd.h`)**: `_mf_asm_mat4_mul` (**7.4 ns/op**), `_mf_asm_mat4_mul_vec4_batch` (**135.1 GB/s**), `_mf_asm_bvh_aabb_test4_f32` (**1.26 ns/call**), `_mf_asm_bvh_ray_slab4_f32` (**1.86 ns/call**), `_mf_asm_fnv1a_u64` (**1.09 GB/s**), and `_mf_asm_spring_step4_crit` (~12 NEON instructions) are directly callable from C/C++/ObjC/Zig.
 
 ---
 
@@ -157,11 +157,11 @@ Apple Silicon P-cores and E-cores operate on **128-byte L2 cache lines** (`MF_AP
   - Fixed capacity (`MF_BVH_MAX_ITEMS = 1024`, `MF_BVH_MAX_NODES = 2048`) laid out in a compact **24-byte preorder `MfBvhNode`** (`min_x, min_y, max_x, max_y, right_or_first, count`):
     - `count > 0` ⇒ leaf covering `items[right_or_first .. right_or_first + count)`.
     - `count == 0` ⇒ internal node where left child is implicitly `this_idx + 1` (linear prefetch friendly) and right child is `right_or_first`.
-  - Built in-place with **Hoare median-of-3 quickselect** longest-axis partitioning (eliminates $O(N^2)$ equal-centroid degeneracy; **22.17 µs** for 1,000 items); iterative stack-based AABB rect query runs in **72 ns**, and front-to-back slab-ordered raycast (`mf_bvh_raycast`) with subnormal-safe edge handling and early-out pruning on `best_t` runs in **115 ns**.
+  - Built in-place with **Hoare median-of-3 quickselect** longest-axis partitioning (eliminates $O(N^2)$ equal-centroid degeneracy; **10.73 µs** for 1,000 items); iterative stack-based AABB rect query runs in **93 ns**, and front-to-back NEON slab-ordered raycast (`mf_bvh_raycast`) with subnormal-safe edge handling and early-out pruning on `best_t` runs in **98 ns**.
 - **Casiez One-Euro Adaptive Low-Pass Filter (`MfOneEuroFilter`)**:
   - Smooths noisy trackpad/stylus/drag signals by dynamically scaling the low-pass cutoff frequency $f_c = f_{c,\min} + \beta |\dot{\hat{x}}|$ — rock-steady jitter elimination at low velocity with minimal phase lag during rapid pointer flicks.
 - **2D XPBD Elastic Physics Solver (`MfXpbdWorld`)**:
-  - Bounded Extended Position-Based Dynamics solver (`MF_XPBD_MAX_BODIES = 128`, `MF_XPBD_MAX_CONSTRAINTS = 256`) supporting sub-stepped semi-implicit prediction, physically consistent compliance $\tilde{\alpha} = \text{compliance} / \Delta t_{\text{sub}}^2$ with accumulated Lagrange multipliers (`lambda`), pinning, impulses, and AABB boundary collisions with restitution — solving a 16-link pinned chain × 8 substeps in **1.41 µs/step (710,604 steps/s)**.
+  - Bounded Extended Position-Based Dynamics solver (`MF_XPBD_MAX_BODIES = 128`, `MF_XPBD_MAX_CONSTRAINTS = 256`) supporting sub-stepped semi-implicit prediction, physically consistent compliance $\tilde{\alpha} = \text{compliance} / \Delta t_{\text{sub}}^2$ with accumulated Lagrange multipliers (`lambda`), pinning, impulses, and AABB boundary collisions with restitution — solving a 16-link pinned chain × 8 substeps in **1.14 µs/step (875,957 steps/s)**.
 
 ---
 
@@ -197,8 +197,8 @@ Every subsystem enforces strict crash-free and production-packaging guarantees:
 - **Ultra-Compact Context RAM (`1.61 MB → 211.6 KB`, `-87.1%`)**:
   - **`MFMetalContext` (`1,104.9 KB → 69.0 KB`, `-93.8%`, `< 128 KB`)**: Lazy CPU submission queues and clip batches allocate only for primitives actually drawn.
   - **`MFUICtx` (`540.6 KB → 142.6 KB`, `-73.6%`, `< 200 KB`)**: Lazy `MfFlexTree` plus lazy SVG/chart/canvas/editor scratch buffers (`~1.52 MB → 0 B` upfront, inspected via `ui.scratchMemoryBytes` and reclaimable via `[ui releaseScratchBuffers]`).
-- **Lazy Grow-on-Demand Triple-Buffered MTLBuffers (`12.2 MB → 0 B` at init)**: Base and overlay triple-buffered `MTLStorageModeShared` buffers (`MF_MAX_INFLIGHT = 3`) start at **0 bytes** and grow on demand only for primitives actually submitted (`64.0 KB` total GPU buffers for the full CSS Engine Showcase, `-99.5%`), using a **shared CSS image ring buffer** (`setVertex/FragmentBufferOffset`) + instanced `mf_quad_vs` + 5 cached `MTLRenderPassDescriptor`s for **0 per-frame ObjC allocations** and **0.37 ms** CPU encode.
-- **FP16 (`half4`) Metal Fragment Shaders**: Color interpolation, IGN micro-dithering, Dual-Kawase blur sampling, and `mf_sdf_fs` Oklab/aurora/OKLCH wheel blending run in Apple Silicon native `half`/`half4` registers while preserving `float` for SDF coordinates and gradients — cutting `mf_sdf_fs` GPU time by **15–18%** with zero visual banding.
+- **Lazy Grow-on-Demand Triple-Buffered MTLBuffers (`12.2 MB → 0 B` at init) & Encoder State-Shadowing**: Base and overlay triple-buffered `MTLStorageModeShared` buffers (`MF_MAX_INFLIGHT = 3`) start at **0 bytes** and grow on demand only for primitives actually submitted (`64.0 KB` total GPU buffers for the full CSS Engine Showcase, `-99.5%`), using an **encoder state-shadowing cache** (deduplicating redundant pipeline, scissor, buffer, and texture binds) + **shared CSS image ring buffer** (`setVertex/FragmentBufferOffset`) + instanced `mf_quad_vs` + 5 cached `MTLRenderPassDescriptor`s for **0 per-frame ObjC allocations** and **0.075–0.099 ms** CPU encode.
+- **FP16 (`flat half4`) Metal Shaders**: Color interpolation, `flat half4` vertex-to-fragment varyings, IGN micro-dithering, Dual-Kawase blur sampling, and `mf_sdf_fs` Oklab/aurora/OKLCH wheel blending run in Apple Silicon native `half`/`half4` registers while preserving `float` for SDF coordinates and gradients — cutting `mf_sdf_fs` GPU time by **15–18%** with zero visual banding.
 - **Lazy Subsystems & Auto-Releasing Blur Targets**:
   - **2048×2048 R8 Glyph Atlas** (`-6.33 MB` saved for pure CSS/DOM apps) and **2D Vector Mesh queues** (`-6.27 MB`) allocate only on first use.
   - **CSS command queues** grow on demand (`-3.4 MB` upfront savings) and `_frameArena` is sized to `1 MB` (`-3.0 MB`).
@@ -291,7 +291,7 @@ flowchart LR
 - **Leak-Proof Lazy Generational `SampleBank` & Dekker RT Guards**:
   - 16s @ 48kHz (`768,000` frames) planar pool across 32 generational slots (`MfSampleHandle`, live free frames via `mf_audio_sample_pool_free_frames`) plus 32,768-frame PCM stream ring are allocated **lazily on the control thread** via `std.heap.page_allocator` with `.release`/`.acquire` pointer publication — cutting static `libmetalforge_zig.a` `(__DATA, __bss)` from **`6.71 MB → 307 KB` (`-95.4%`)** while preserving a 100% lock-free, zero-allocation RT CoreAudio path. Lock-free `seq_cst` reader counting (`g_sample_readers[slot]`) paired with `g_sample_live_gen[slot]` invalidation guarantees wait-free RT reads and zero RT mutex blocking.
   - **Dekker RT Stream-Ring Guard (`g_stream_rt_reading` + `g_stream_discard_to` + producer lock)**: Eliminates concurrent `streamClear` / `streamPush` / RT read races with zero locks on the real-time CoreAudio thread and zero 1 KiB RT stack copy.
-- **Compacted Static Audio Image & 299x Real-Time DSP (`17.83 µs/block @ 48kHz`)**: `(__DATA, __data)` `40,368 B → 304 B` (`-99.2%`), `(__DATA, __bss)` `6.71 MB → 307 KB` (`-95.4%`), 96-byte `extern union` `Voice` layout, `bus_active_mask` lazy bus clearing, ARM64 NEON ASM bus mixing (`mf_asm_audio_mix_add_f32`) & stereo peak/RMS metering (`mf_asm_audio_peak_rms_f32`), `Vec2` 3-band EQ, `Vec4` parallel Freeverb combs, `fastLog2Pos`/`fastExp2` + below-knee compressor bypass, and multiplicative-envelope FM synthesis.
+- **Compacted Static Audio Image & 555x Real-Time DSP (`9.61 µs/block @ 48kHz`)**: `(__DATA, __data)` `40,368 B → 368 B` (`-99.1%`), `(__DATA, __bss)` `6.71 MB → 307 KB` (`-95.4%`), 96-byte `extern union` `Voice` layout, `bus_active_mask` lazy bus clearing, ARM64 NEON ASM fused mono-to-stereo pan (`mf_asm_stereo_gain_pan_f32`), bus mixing (`mf_asm_audio_mix_add_f32`) & stereo peak/RMS metering (`mf_asm_audio_peak_rms_f32`), `Vec2` 3-band EQ, `Vec4` parallel Freeverb combs, `fastLog2Pos`/`fastExp2` + below-knee compressor bypass, and multiplicative-envelope FM synthesis.
 
 ---
 

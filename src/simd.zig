@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const math = std.math;
+const oklch = @import("oklch.zig");
 
 const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
 
@@ -133,68 +134,71 @@ inline fn linearChanToSrgb(c: f32) f32 {
 
 /// Converts IEC 61966-2-1 sRGB RGBA to linear-light RGBA (alpha preserved and clamped to [0, 1]).
 pub fn srgbToLinear(c: Color4) Color4 {
+    const lin = oklch.srgbToLinearVec4(.{ c.r, c.g, c.b, 0.0 });
     return .{
-        .r = srgbChanToLinear(c.r),
-        .g = srgbChanToLinear(c.g),
-        .b = srgbChanToLinear(c.b),
+        .r = lin[0],
+        .g = lin[1],
+        .b = lin[2],
         .a = sanitizeUnit(c.a),
     };
 }
 
 /// Converts linear-light RGBA to IEC 61966-2-1 sRGB RGBA (alpha preserved and clamped to [0, 1]).
 pub fn linearToSrgb(c: Color4) Color4 {
+    const srgb = oklch.linearToSrgbVec4(.{ c.r, c.g, c.b, 0.0 });
     return .{
-        .r = linearChanToSrgb(c.r),
-        .g = linearChanToSrgb(c.g),
-        .b = linearChanToSrgb(c.b),
+        .r = srgb[0],
+        .g = srgb[1],
+        .b = srgb[2],
         .a = sanitizeUnit(c.a),
     };
 }
 
-/// Converts linear RGB + alpha to Björn Ottosson's Oklab (L, a, b, alpha).
+/// Converts linear RGB + alpha to Björn Ottosson's Oklab (L, a, b, alpha) using 4-wide NEON SIMD.
 inline fn linearToOklabVec(lin: Color4) Vec4 {
-    const r = lin.r;
-    const g = lin.g;
-    const b = lin.b;
+    const col_r = Vec4{ 0.4122214708, 0.2119034982, 0.0883024619, 0.0 };
+    const col_g = Vec4{ 0.5363325363, 0.6806995451, 0.2817188376, 0.0 };
+    const col_b = Vec4{ 0.0514459929, 0.1073969566, 0.6299787005, 0.0 };
+    const lms = @max(
+        @as(Vec4, @splat(0.0)),
+        col_r * @as(Vec4, @splat(lin.r)) +
+            col_g * @as(Vec4, @splat(lin.g)) +
+            col_b * @as(Vec4, @splat(lin.b)),
+    );
 
-    const l = @max(0.0, 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
-    const m = @max(0.0, 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
-    const s = @max(0.0, 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    const lms_ = oklch.fastCbrtVec4(lms);
 
-    const l_ = math.cbrt(l);
-    const m_ = math.cbrt(m);
-    const s_ = math.cbrt(s);
+    const col_l = Vec4{ 0.2104542553, 1.9779984951, 0.0259040371, 0.0 };
+    const col_m = Vec4{ 0.7936177850, -2.4285922050, 0.7827717662, 0.0 };
+    const col_s = Vec4{ -0.0040720468, 0.4505937099, -0.8086757660, 0.0 };
+    const lab = col_l * @as(Vec4, @splat(lms_[0])) +
+        col_m * @as(Vec4, @splat(lms_[1])) +
+        col_s * @as(Vec4, @splat(lms_[2]));
 
-    return .{
-        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
-        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
-        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
-        lin.a,
-    };
+    return .{ lab[0], lab[1], lab[2], lin.a };
 }
 
-/// Converts Oklab (L, a, b, alpha) back to linear RGB + alpha.
+/// Converts Oklab (L, a, b, alpha) back to linear RGB + alpha using 4-wide NEON SIMD.
 inline fn oklabVecToLinear(lab: Vec4) Color4 {
-    const L = lab[0];
-    const a = lab[1];
-    const b = lab[2];
+    const col_L: Vec4 = @splat(lab[0]);
+    const col_a = Vec4{ 0.3963377774, -0.1055613458, -0.0894841775, 0.0 };
+    const col_b = Vec4{ 0.2158037573, -0.0638541728, -1.2914855480, 0.0 };
+    const lms_ = col_L + col_a * @as(Vec4, @splat(lab[1])) + col_b * @as(Vec4, @splat(lab[2]));
+    const lms = lms_ * lms_ * lms_;
 
-    const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
-    const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
-    const s_ = L - 0.0894841775 * a - 1.2914855480 * b;
-
-    const l = l_ * l_ * l_;
-    const m = m_ * m_ * m_;
-    const s = s_ * s_ * s_;
-
-    const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-    const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-    const bl = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    const col_l = Vec4{ 4.0767416621, -1.2684380046, -0.0041960863, 0.0 };
+    const col_m = Vec4{ -3.3077115913, 2.6097574011, -0.7034186147, 0.0 };
+    const col_s = Vec4{ 0.2309699292, -0.3413193965, 1.7076147010, 0.0 };
+    const rgb = clampUnitVec4(
+        col_l * @as(Vec4, @splat(lms[0])) +
+            col_m * @as(Vec4, @splat(lms[1])) +
+            col_s * @as(Vec4, @splat(lms[2])),
+    );
 
     return .{
-        .r = sanitizeUnit(r),
-        .g = sanitizeUnit(g),
-        .b = sanitizeUnit(bl),
+        .r = rgb[0],
+        .g = rgb[1],
+        .b = rgb[2],
         .a = sanitizeUnit(lab[3]),
     };
 }

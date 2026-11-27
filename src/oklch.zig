@@ -59,7 +59,7 @@ const Vec4i = @Vector(4, i32);
 /// Fast 4-wide SIMD cube root for non-negative finite f32 values.
 /// Uses IEEE-754 bit-hack seed (shift-add 1/3 approximation, zero integer div)
 /// followed by 2 Halley iterations (cubic convergence -> ~1 ULP f32 accuracy).
-inline fn fastCbrtVec4(x_in: Vec4) Vec4 {
+pub inline fn fastCbrtVec4(x_in: Vec4) Vec4 {
     const zero: Vec4 = @splat(0.0);
     const two: Vec4 = @splat(2.0);
     const x = @max(zero, x_in);
@@ -105,7 +105,7 @@ inline fn fastLog2Vec4(x: Vec4) Vec4 {
     const m_bits = (adj & @as(Vec4u, @splat(0x007FFFFF))) +% @as(Vec4u, @splat(0x3F3504F3));
     const m: Vec4 = @bitCast(m_bits);
     const u = m - @as(Vec4, @splat(1.0)); // u in [-0.2929, 0.4142]
-    // Minimax/Horner polynomial for log2(1 + u) on [-0.293, 0.414] (zero fdiv!)
+    // Estrin's scheme for log2(1 + u) on [-0.293, 0.414] (halves FMA dependency chain, zero fdiv!)
     const c1: Vec4 = @splat(1.4426950408889634);
     const c2: Vec4 = @splat(-0.7213475204444817);
     const c3: Vec4 = @splat(0.4808983469629878);
@@ -114,7 +114,13 @@ inline fn fastLog2Vec4(x: Vec4) Vec4 {
     const c6: Vec4 = @splat(-0.2404491734814939);
     const c7: Vec4 = @splat(0.2060992915555662);
     const c8: Vec4 = @splat(-0.18033688011112042);
-    const poly = u * (c1 + u * (c2 + u * (c3 + u * (c4 + u * (c5 + u * (c6 + u * (c7 + u * c8)))))));
+    const uu2 = u * u;
+    const uu4 = uu2 * uu2;
+    const p0 = c1 + u * c2;
+    const p1 = c3 + u * c4;
+    const p2 = c5 + u * c6;
+    const p3 = c7 + u * c8;
+    const poly = u * ((p0 + uu2 * p1) + uu4 * (p2 + uu2 * p3));
     return exp_f + poly;
 }
 
@@ -125,7 +131,7 @@ inline fn fastExp2Vec4(x: Vec4) Vec4 {
     const xi: Vec4i = @intFromFloat(xi_f);
     const scale_bits: Vec4u = @as(Vec4u, @intCast(xi + @as(Vec4i, @splat(127)))) << @as(Vec4u, @splat(23));
     const scale: Vec4 = @bitCast(scale_bits);
-    // Degree-6 Taylor polynomial for 2^f on [-0.5, 0.5] (< 5e-8 error)
+    // Degree-6 Taylor polynomial for 2^f on [-0.5, 0.5] via Estrin's scheme (< 5e-8 error)
     const c0: Vec4 = @splat(1.0);
     const c1: Vec4 = @splat(0.6931471805599453);
     const c2: Vec4 = @splat(0.2402265069591007);
@@ -133,15 +139,21 @@ inline fn fastExp2Vec4(x: Vec4) Vec4 {
     const c4: Vec4 = @splat(0.009618129107628477);
     const c5: Vec4 = @splat(0.0013333558146428443);
     const c6: Vec4 = @splat(0.00015403530393381608);
-    const p = c0 + f * (c1 + f * (c2 + f * (c3 + f * (c4 + f * (c5 + f * c6)))));
+    const ff2 = f * f;
+    const ff4 = ff2 * ff2;
+    const p0 = c0 + f * c1;
+    const p1 = c2 + f * c3;
+    const p2 = c4 + f * c5;
+    const p = (p0 + ff2 * p1) + ff4 * (p2 + ff2 * c6);
     return p * scale;
 }
 
 /// Fast 4-wide SIMD linear-light RGB -> IEC 61966-2-1 sRGB transfer curve (< 5e-7 error).
-inline fn linearToSrgbVec4(lin_in: Vec4) Vec4 {
+pub inline fn linearToSrgbVec4(lin_in: Vec4) Vec4 {
     const zero: Vec4 = @splat(0.0);
     const one: Vec4 = @splat(1.0);
-    const valid = (lin_in == lin_in);
+    const max_f: Vec4 = @splat(math.floatMax(f32));
+    const valid = @abs(lin_in) <= max_f;
     const x = @min(one, @max(zero, @select(f32, valid, lin_in, zero)));
     const thresh: Vec4 = @splat(0.0031308);
     const lin_part = x * @as(Vec4, @splat(12.92));
@@ -153,18 +165,37 @@ inline fn linearToSrgbVec4(lin_in: Vec4) Vec4 {
     return @min(one, @max(zero, res));
 }
 
-/// Fast 4-wide SIMD IEC 61966-2-1 sRGB -> linear-light RGB transfer curve (< 5e-7 error).
-inline fn srgbToLinearVec4(srgb_in: Vec4) Vec4 {
+/// Fast 4-wide SIMD IEC 61966-2-1 sRGB -> linear-light RGB transfer curve (< 3.8e-7 error).
+/// Uses exact linear toe + degree-9 Chebyshev minimax polynomial via Estrin's scheme (zero log2/exp2).
+pub inline fn srgbToLinearVec4(srgb_in: Vec4) Vec4 {
     const zero: Vec4 = @splat(0.0);
     const one: Vec4 = @splat(1.0);
-    const valid = (srgb_in == srgb_in);
+    const max_f: Vec4 = @splat(math.floatMax(f32));
+    const valid = @abs(srgb_in) <= max_f;
     const x = @min(one, @max(zero, @select(f32, valid, srgb_in, zero)));
     const thresh: Vec4 = @splat(0.04045);
     const lin_part = x * @as(Vec4, @splat(1.0 / 12.92));
-    const u = (x + @as(Vec4, @splat(0.055))) * @as(Vec4, @splat(1.0 / 1.055));
-    const u_safe = @max(u, @as(Vec4, @splat(0.04045)));
-    const curve_part = fastExp2Vec4(fastLog2Vec4(u_safe) * @as(Vec4, @splat(2.4)));
-    return @select(f32, x <= thresh, lin_part, curve_part);
+    // Degree-9 Chebyshev polynomial for ((x + 0.055) / 1.055)^2.4 on [0.04045, 1.0] (max err 3.71e-7)
+    const c0: Vec4 = @splat(0.000847171);
+    const c1: Vec4 = @splat(0.035643925);
+    const c2: Vec4 = @splat(0.479636790);
+    const c3: Vec4 = @splat(0.908618086);
+    const c4: Vec4 = @splat(-1.069157662);
+    const c5: Vec4 = @splat(1.473531120);
+    const c6: Vec4 = @splat(-1.554816625);
+    const c7: Vec4 = @splat(1.095447227);
+    const c8: Vec4 = @splat(-0.451620190);
+    const c9: Vec4 = @splat(0.081870238);
+    const x2 = x * x;
+    const x4 = x2 * x2;
+    const x8 = x4 * x4;
+    const p0 = c0 + x * c1;
+    const p1 = c2 + x * c3;
+    const p2 = c4 + x * c5;
+    const p3 = c6 + x * c7;
+    const p4 = c8 + x * c9;
+    const curve_part = ((p0 + x2 * p1) + x4 * (p2 + x2 * p3)) + x8 * p4;
+    return @min(one, @max(zero, @select(f32, x <= thresh, lin_part, curve_part)));
 }
 
 /// Fast sin & cos of angle in degrees [0, 360) with full f32 precision (< 2e-7 error).
