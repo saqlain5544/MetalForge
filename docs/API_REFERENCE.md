@@ -250,33 +250,49 @@ Lock-free 48kHz stereo CoreAudio engine with 32 polyphonic voices, 4 Karplus-Str
 
 ## 10. ARM64 NEON SIMD & Hand-Tuned Mach-O Assembly Kernels (`include/mf_simd.h` / `src/simd.zig` + `src/arm64_asm.S`)
 
-Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON primitives (`MfColor4 { float r, g, b, a; }`) paired with 5 hand-tuned pure-leaf Mach-O `arm64` assembly kernels.
+Zero-allocation, finite-safe (NaN/Inf guarded) 4-wide and 16-wide ARM64 NEON primitives (`MfColor4 { float r, g, b, a; }`) paired with **19 hand-tuned pure-leaf Mach-O `arm64` assembly kernels**. On macOS `aarch64`, `src/simd.zig` dispatches `minmaxF32`, `dotF32`, `isAscii`, `lerpBatch`, `premultiplyBatch`, `alphaBlendBatch`, and `cullRectsAabbSoa` directly to `mf_asm_*`, while hot paths in `src/audio.zig`, `src/charts.zig`, `src/concurrent.zig`, `src/text_buffer.zig`, and `src/mf_css_metal.m` invoke the specialized kernels directly (portable Zig/C fallbacks remain intact for non-ARM64 targets).
 
 ### Zig NEON Primitives (`src/simd.zig`)
 | C-ABI Signature | Zig Symbol | Purpose |
 |---|---|---|
 | `MfColor4 mf_color_srgb_to_linear(MfColor4 srgb)` / `mf_color_linear_to_srgb(MfColor4 lin)` | `simd.srgbToLinear` / `.linearToSrgb` | IEC 61966-2-1 sRGB ↔ linear RGBA |
 | `MfColor4 mf_color_oklab_lerp(MfColor4 a, MfColor4 b, float t)` | `simd.oklabLerp` | Perceptually uniform Oklab interpolation between two sRGB colors |
-| `void mf_simd_alpha_blend_batch(const MfColor4 *src, MfColor4 *dst, size_t count, bool premultiply_src)` | `simd.alphaBlendBatch` | 4-wide NEON Porter-Duff `SrcOver` batch alpha blend |
-| `void mf_simd_premultiply_batch(MfColor4 *colors, size_t count)` | `simd.premultiplyBatch` | 4-wide NEON in-place RGB premultiplication |
+| `void mf_simd_alpha_blend_batch(const MfColor4 *src, MfColor4 *dst, size_t count, bool premultiply_src)` | `simd.alphaBlendBatch` | 4-wide NEON Porter-Duff `SrcOver` batch alpha blend (dispatches to `mf_asm_alpha_blend_rgba_f32` on arm64) |
+| `void mf_simd_premultiply_batch(MfColor4 *colors, size_t count)` | `simd.premultiplyBatch` | 4-wide NEON in-place RGB premultiplication (dispatches to `mf_asm_premultiply_rgba_f32` on arm64) |
 | `size_t mf_simd_cull_rects(const MfRect *rects, size_t count, MfRect clip, uint8_t *out_visible)` | `simd.cullRects` | 4-wide NEON AoS frustum/clip-rect culling; returns visible count |
 | `int32_t mf_simd_hit_test_first(const MfRect *rects, size_t count, float px, float py)` | `simd.hitTestFirst` | 4-wide AABB hit test (topmost wins); returns index or `-1` |
-| `bool mf_simd_minmax_f32(const float *data, size_t count, float *out_min, float *out_max)` | `simd.minmaxF32` | 4/8-wide NEON finite min/max reduction |
-| `void mf_simd_ema_smooth(const float *input, float *output, size_t count, float alpha)` | `simd.emaSmooth` | Exponential moving average smoothing pass |
-| `float mf_simd_dot4(const float a[4], const float b[4])` / `float mf_simd_dot_f32(const float *a, const float *b, size_t count)` | `simd.dot4` / `.dotF32` | 4-wide & arbitrary-length NEON dot product |
-| `void mf_simd_lerp_batch(const float *a, const float *b, float *out, size_t count, float t)` | `simd.lerpBatch` | 4-wide NEON batch linear interpolation |
-| `bool mf_simd_is_ascii(const uint8_t *ptr, size_t len)` | `simd.isAscii` | 16-byte `@Vector(16, u8)` NEON ASCII fast validation |
-| `size_t mf_simd_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs, size_t count, float cx, float cy, float cw, float ch, uint8_t *out_vis)` | `simd.cullRectsAabbSoa` | 4-wide NEON SoA AABB frustum culling (Zig reference implementation) |
-| `void mf_simd_spring_step4_crit(float x4[4], float v4[4], const float target4[4], float omega, float dt, float exp_neg_wdt)` | `simd.springStep4Crit` | 4-wide NEON critically-damped analytical spring step (Zig reference implementation) |
+| `bool mf_simd_minmax_f32(const float *data, size_t count, float *out_min, float *out_max)` | `simd.minmaxF32` | 16-wide NEON finite min/max reduction (dispatches to `mf_asm_minmax_f32` on arm64) |
+| `void mf_simd_ema_smooth(const float *input, float *output, size_t count, float alpha)` | `simd.emaSmooth` | 4-wide prefix-scan exponential moving average smoothing pass |
+| `float mf_simd_dot4(const float a[4], const float b[4])` / `float mf_simd_dot_f32(const float *a, const float *b, size_t count)` | `simd.dot4` / `.dotF32` | 4-wide & arbitrary-length NEON dot product (`dotF32` dispatches to `mf_asm_dot_f32` on arm64) |
+| `void mf_simd_lerp_batch(const float *a, const float *b, float *out, size_t count, float t)` | `simd.lerpBatch` | 16-wide NEON FMA batch linear interpolation (dispatches to `mf_asm_lerp_f32` on arm64) |
+| `bool mf_simd_is_ascii(const uint8_t *ptr, size_t len)` | `simd.isAscii` | 128-byte/iter NEON ASCII fast validation (dispatches to `mf_asm_is_ascii` on arm64) |
+| `size_t mf_simd_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs, size_t count, float cx, float cy, float cw, float ch, uint8_t *out_vis)` | `simd.cullRectsAabbSoa` | 8-wide NEON SoA AABB frustum culling (dispatches to `mf_asm_cull_rects_aabb` on arm64) |
+| `void mf_simd_spring_step4_crit(float x4[4], float v4[4], const float target4[4], float omega, float dt, float exp_neg_wdt)` | `simd.springStep4Crit` | 4-wide NEON critically-damped analytical spring step (Zig portable reference) |
 
 ### Hand-Tuned Apple Silicon ARM64 NEON Assembly Kernels (`src/arm64_asm.S`, `#if defined(__aarch64__) || defined(_M_ARM64)`)
-| C-ABI Signature | Mach-O ASM Symbol | Purpose |
-|---|---|---|
-| `bool mf_asm_minmax_f32(const float *data, size_t count, float *out_min, float *out_max)` | `_mf_asm_minmax_f32` | 4× unrolled 16-float/iter IEEE 754-2008 NaN-ignoring min/max (`fminnm`/`fmaxnm` + `fminnmv`/`fmaxnmv`) — **117.47 GB/s** |
-| `float mf_asm_dot_f32(const float *a, const float *b, size_t count)` | `_mf_asm_dot_f32` | 4-accumulator NEON FMA dot product (`fmla v.4s` + `faddp` horizontal reduction) — **133.84 GB/s** |
-| `bool mf_asm_is_ascii(const uint8_t *ptr, size_t len)` | `_mf_asm_is_ascii` | 64-byte/iter NEON ASCII validator (`ldp q0,q1` + `ldp q2,q3` + `orr` + `umaxv`) — **124.42 GB/s** |
-| `size_t mf_asm_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs, size_t count, float cx, float cy, float cw, float ch, uint8_t *out_vis)` | `_mf_asm_cull_rects_aabb` | 4-wide NEON SoA AABB frustum culling (`fcmgt` + `addv` + `xtn` 4-byte store); `out_vis` nullable; returns visible count |
-| `void mf_asm_spring_step4_crit(float x4[4], float v4[4], const float target4[4], float omega, float dt, float exp_neg_wdt)` | `_mf_asm_spring_step4_crit` | Branchless ~12-instruction 4-wide NEON critically-damped analytical spring step |
+All 19 kernels are pure-leaf Darwin Mach-O `arm64` routines (`.align 4`, caller-saved `x0`–`x15`, `v0`–`v7`, `v16`–`v31` only; zero stack frames; never touching `x18`–`x28` or `d8`–`d15`):
+
+| # | C-ABI Signature (verbatim `include/mf_simd.h`) | Mach-O ASM Symbol | Purpose & Measured Throughput |
+|---|---|---|---|
+| 1 | `bool mf_asm_minmax_f32(const float *data, size_t count, float *out_min, float *out_max)` | `_mf_asm_minmax_f32` | 4× unrolled 16-float/iter finite-only NaN/±Inf-skipping min/max (`facge`+`orn`+`fminnm`/`fmaxnm`) — **68.2 GB/s** |
+| 2 | `float mf_asm_dot_f32(const float *a, const float *b, size_t count)` | `_mf_asm_dot_f32` | 8-accumulator 32-float/iter NEON FMA dot product (`fmla v.4s` + `faddp` horizontal reduction) — **199.7 GB/s** (137.6 GB/s @ 64K) |
+| 3 | `bool mf_asm_is_ascii(const uint8_t *ptr, size_t len)` | `_mf_asm_is_ascii` | 128-byte/iter NEON ASCII validator (`ldp` ×4 + OR-tree + single `umaxv`/branch per 128B) — **202.5 GB/s** |
+| 4 | `size_t mf_asm_cull_rects_aabb(const float *xs, const float *ys, const float *ws, const float *hs, size_t count, float cx, float cy, float cw, float ch, uint8_t *out_vis)` | `_mf_asm_cull_rects_aabb` | 8-wide unrolled NEON SoA AABB frustum culling (`uadalp` + `uzp1`/`xtn` 8B store); `out_vis` nullable; returns visible count — **71.2 GB/s** |
+| 5 | `void mf_asm_spring_step4_crit(float x4[4], float v4[4], const float target4[4], float omega, float dt, float exp_neg_wdt)` | `_mf_asm_spring_step4_crit` | Branchless 4-wide NEON critically-damped analytical spring step (~12 NEON instructions) |
+| 6 | `void mf_asm_lerp_f32(const float *a, const float *b, float *out, size_t count, float t)` | `_mf_asm_lerp_f32` | 16-float/iter FMA linear interpolation `out[i] = a[i] + (b[i] - a[i]) * t` (in-place safe) — **266.4 GB/s** |
+| 7 | `void mf_asm_premultiply_rgba_f32(float *rgba, size_t count)` | `_mf_asm_premultiply_rgba_f32` | 4-color/iter NEON RGBA premultiply in-place (sanitizes NaN/Inf, clamps `[0,1]`, preserves alpha) — **77.4 GB/s** |
+| 8 | `void mf_asm_alpha_blend_rgba_f32(const float *src, float *dst, size_t count, bool premultiply_src)` | `_mf_asm_alpha_blend_rgba_f32` | 4-color/iter NEON Porter-Duff `SrcOver` alpha blend (`out = src_eff + dst * (1 - sa)`, in-place safe) — **58.4 GB/s** |
+| 9 | `void mf_asm_mat4_mul(const float a[16], const float b[16], float out[16])` | `_mf_asm_mat4_mul` | Pure-register NEON 4×4 column-major matrix multiply (alias-safe for `out==a` / `out==b`) — **7.4 ns/op** |
+| 10 | `void mf_asm_mat4_mul_vec4_batch(const float mat[16], const float *in4, float *out4, size_t count)` | `_mf_asm_mat4_mul_vec4_batch` | 4-vec4/iter NEON column-major `mat4 * vec4` batch transform (alias-safe) — **129.1–133.0 GB/s** |
+| 11 | `void mf_asm_audio_mix_add_f32(float *dst, const float *src, size_t count, float gain)` | `_mf_asm_audio_mix_add_f32` | 16-float/iter NEON audio bus mix-add: `dst[i] += src[i] * gain` (in-place safe; wired into `src/audio.zig`) — **264.3–268.2 GB/s** |
+| 12 | `void mf_asm_audio_peak_rms_f32(const float *l, const float *r, size_t count, float *out_peak_l, float *out_peak_r, float *out_sumsq_l, float *out_sumsq_r)` | `_mf_asm_audio_peak_rms_f32` | Single-pass 16-float/iter stereo peak (`fabs`+`fmaxnm`) + sum-of-squares (`fmla`) metering (nullable `r`/outs; wired into `src/audio.zig`) — **72.4 GB/s** |
+| 13 | `void mf_asm_fft_butterfly_f32(float *re, float *im, const float *wr, const float *wi, size_t half_len)` | `_mf_asm_fft_butterfly_f32` | 8/4-wide NEON Radix-2 complex butterfly inner loop (`a=[0..half_len)`, `b=[half_len..2*half_len)`; wired into `src/charts.zig` for `half_len >= 8`) — **247.0 GB/s** (83 ns / 512-bfly) |
+| 14 | `uint32_t mf_asm_scan_exclusive_u32(const uint32_t *in, uint32_t *out, size_t count)` | `_mf_asm_scan_exclusive_u32` | 8-u32/iter NEON Hillis-Steele exclusive prefix sum returning total wrapping sum (in-place safe; wired into `src/concurrent.zig`) — **64.6 GB/s** |
+| 15 | `void mf_asm_radix_hist4_u32(const uint32_t *keys, size_t count, uint32_t hist[1024])` | `_mf_asm_radix_hist4_u32` | Single-pass 4-way unrolled 4×256-bucket LSD radix histogram builder (zeroes `hist[1024]` first; wired into `src/concurrent.zig`) — **7.1 GB/s** |
+| 16 | `uint64_t mf_asm_fnv1a_u64(const uint8_t *ptr, size_t len, uint64_t seed)` | `_mf_asm_fnv1a_u64` | 4× unrolled ARM64 integer FNV-1a 64-bit hash (prime `0x100000001b3` kept in register) — **1.09 GB/s** |
+| 17 | `size_t mf_asm_find_newlines(const uint8_t *ptr, size_t len, uint32_t base_offset, uint32_t *out_offsets, size_t max_out)` | `_mf_asm_find_newlines` | 64-byte/iter NEON newline scanner; writes `base_offset+i` up to `max_out` (nullable), returns total count (wired into `src/text_buffer.zig`) — **60.8–61.5 GB/s** |
+| 18 | `bool mf_asm_ascii_advance_f32(const uint8_t *utf8, size_t len, const float lut[128], float letter_spacing, float word_spacing, float *out_adv)` | `_mf_asm_ascii_advance_f32` | 4× unrolled printable ASCII (`0x20..0x7E` + `'\t'`) check + LUT advance sum for text measurement (wired into `src/mf_css_metal.m`) — **4.06 GB/s** (63 ns / 256B) |
+| 19 | `void mf_asm_mem_zero_128(void *ptr, size_t bytes)` | `_mf_asm_mem_zero_128` | 128-byte/iter `stp q0,q0` cache-line zeroing with 64/16/8/4/1-byte tails (wired into `src/mf_css_metal.m` `_bakeScratch`) — **108.0–130.5 GB/s** |
 
 ---
 

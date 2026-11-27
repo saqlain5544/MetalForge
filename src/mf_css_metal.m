@@ -1,5 +1,6 @@
 #import "mf_css_metal.h"
 #import "mf_math.h"
+#import "mf_simd.h"
 #import "mf_utf8.h"
 #import <CoreText/CoreText.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -281,6 +282,15 @@ static inline float mf_css_measure_ascii_fast(const char *utf8, size_t len,
                                               BOOL *outIsAscii) {
     float kern = typo ? typo->letter_spacing : 0.0f;
     float wsp  = typo ? typo->word_spacing   : 0.0f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float adv = 0.0f;
+    if (mf_asm_ascii_advance_f32((const uint8_t *)utf8, len, fc->ascii_adv, kern, wsp, &adv)) {
+        *outIsAscii = YES;
+        return adv;
+    }
+    *outIsAscii = NO;
+    return 0.0f;
+#else
     float adv  = 0.0f;
     for (size_t i = 0; i < len; i++) {
         uint8_t c = (uint8_t)utf8[i];
@@ -297,6 +307,7 @@ static inline float mf_css_measure_ascii_fast(const char *utf8, size_t len,
     }
     *outIsAscii = YES;
     return fmaxf(0.0f, adv);
+#endif
 }
 
 @interface MFCssRenderer ()
@@ -867,7 +878,11 @@ static void mf_css_draw_decoration(CGContextRef cg,
             _bakeScratchCap = needBytes;
         }
         buf = _bakeScratch;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        mf_asm_mem_zero_128(buf, needBytes);
+#else
         memset(buf, 0, needBytes);
+#endif
     } else {
         /* Avoid permanently pinning multi-MB scratch RAM for rare oversized text bakes */
         buf = (uint8_t *)calloc(1, needBytes);

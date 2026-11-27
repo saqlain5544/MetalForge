@@ -1,6 +1,22 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const math = std.math;
 pub const codec = @import("audio_codec.zig");
+
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+const arm64_asm = struct {
+    extern "c" fn mf_asm_audio_mix_add_f32(dst: ?[*]f32, src: ?[*]const f32, count: usize, gain: f32) void;
+    extern "c" fn mf_asm_audio_peak_rms_f32(
+        l: ?[*]const f32,
+        r: ?[*]const f32,
+        count: usize,
+        out_peak_l: ?*f32,
+        out_peak_r: ?*f32,
+        out_sumsq_l: ?*f32,
+        out_sumsq_r: ?*f32,
+    ) void;
+};
 
 comptime {
     _ = codec;
@@ -2044,21 +2060,26 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
             }
             if (active_count == 0) continue;
 
-            // 4-wide SIMD stereo gain & bus accumulation
-            const gl_v: Vec4 = @splat(v.gain_l);
-            const gr_v: Vec4 = @splat(v.gain_r);
-            var k: usize = 0;
-            while (k + 4 <= active_count) : (k += 4) {
-                const m: Vec4 = mono_blk[k..][0..4].*;
-                const lc: Vec4 = bus_l[b_idx][k..][0..4].*;
-                const rc: Vec4 = bus_r[b_idx][k..][0..4].*;
-                bus_l[b_idx][k..][0..4].* = lc + m * gl_v;
-                bus_r[b_idx][k..][0..4].* = rc + m * gr_v;
-            }
-            while (k < active_count) : (k += 1) {
-                const m = mono_blk[k];
-                bus_l[b_idx][k] += m * v.gain_l;
-                bus_r[b_idx][k] += m * v.gain_r;
+            // SIMD stereo gain & bus accumulation (ARM64 NEON ASM 16-wide FMA on macOS aarch64)
+            if (comptime use_arm64_asm) {
+                arm64_asm.mf_asm_audio_mix_add_f32(&bus_l[b_idx], &mono_blk, active_count, v.gain_l);
+                arm64_asm.mf_asm_audio_mix_add_f32(&bus_r[b_idx], &mono_blk, active_count, v.gain_r);
+            } else {
+                const gl_v: Vec4 = @splat(v.gain_l);
+                const gr_v: Vec4 = @splat(v.gain_r);
+                var k: usize = 0;
+                while (k + 4 <= active_count) : (k += 4) {
+                    const m: Vec4 = mono_blk[k..][0..4].*;
+                    const lc: Vec4 = bus_l[b_idx][k..][0..4].*;
+                    const rc: Vec4 = bus_r[b_idx][k..][0..4].*;
+                    bus_l[b_idx][k..][0..4].* = lc + m * gl_v;
+                    bus_r[b_idx][k..][0..4].* = rc + m * gr_v;
+                }
+                while (k < active_count) : (k += 1) {
+                    const m = mono_blk[k];
+                    bus_l[b_idx][k] += m * v.gain_l;
+                    bus_r[b_idx][k] += m * v.gain_r;
+                }
             }
         }
 
@@ -2095,47 +2116,69 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
             @memset(bus_r[0][0..blk_n], 0.0);
         }
 
-        // 4. Mix active sub-buses (MUSIC, SFX, VOICE) into MASTER + 4-wide SIMD peak & RMS metering
+        // 4. Mix active sub-buses (MUSIC, SFX, VOICE) into MASTER + SIMD peak & RMS metering
         for (1..BUS_COUNT) |b| {
             if (bus_muted[b]) continue;
             if ((bus_active_mask & (@as(u8, 1) << @intCast(b))) == 0) continue;
             const gl = bus_gl[b];
             const gr = bus_gr[b];
-            const gl_v: Vec4 = @splat(gl);
-            const gr_v: Vec4 = @splat(gr);
-            var pk_l_v: Vec4 = @splat(b_peak_l[b]);
-            var pk_r_v: Vec4 = @splat(b_peak_r[b]);
-            var s2_l_v: Vec4 = @splat(0.0);
-            var s2_r_v: Vec4 = @splat(0.0);
-            var k: usize = 0;
-            while (k + 4 <= blk_n) : (k += 4) {
-                const sl: Vec4 = bus_l[b][k..][0..4].* * gl_v;
-                const sr: Vec4 = bus_r[b][k..][0..4].* * gr_v;
-                pk_l_v = @max(pk_l_v, @abs(sl));
-                pk_r_v = @max(pk_r_v, @abs(sr));
-                s2_l_v += sl * sl;
-                s2_r_v += sr * sr;
-                bus_l[0][k..][0..4].* = bus_l[0][k..][0..4].* + sl;
-                bus_r[0][k..][0..4].* = bus_r[0][k..][0..4].* + sr;
+            if (comptime use_arm64_asm) {
+                var blk_pk_l: f32 = 0.0;
+                var blk_pk_r: f32 = 0.0;
+                var blk_s2_l: f32 = 0.0;
+                var blk_s2_r: f32 = 0.0;
+                arm64_asm.mf_asm_audio_peak_rms_f32(
+                    &bus_l[b],
+                    &bus_r[b],
+                    blk_n,
+                    &blk_pk_l,
+                    &blk_pk_r,
+                    &blk_s2_l,
+                    &blk_s2_r,
+                );
+                b_peak_l[b] = @max(b_peak_l[b], blk_pk_l * @abs(gl));
+                b_peak_r[b] = @max(b_peak_r[b], blk_pk_r * @abs(gr));
+                b_sum2_l[b] += blk_s2_l * (gl * gl);
+                b_sum2_r[b] += blk_s2_r * (gr * gr);
+                arm64_asm.mf_asm_audio_mix_add_f32(&bus_l[0], &bus_l[b], blk_n, gl);
+                arm64_asm.mf_asm_audio_mix_add_f32(&bus_r[0], &bus_r[b], blk_n, gr);
+            } else {
+                const gl_v: Vec4 = @splat(gl);
+                const gr_v: Vec4 = @splat(gr);
+                var pk_l_v: Vec4 = @splat(b_peak_l[b]);
+                var pk_r_v: Vec4 = @splat(b_peak_r[b]);
+                var s2_l_v: Vec4 = @splat(0.0);
+                var s2_r_v: Vec4 = @splat(0.0);
+                var k: usize = 0;
+                while (k + 4 <= blk_n) : (k += 4) {
+                    const sl: Vec4 = bus_l[b][k..][0..4].* * gl_v;
+                    const sr: Vec4 = bus_r[b][k..][0..4].* * gr_v;
+                    pk_l_v = @max(pk_l_v, @abs(sl));
+                    pk_r_v = @max(pk_r_v, @abs(sr));
+                    s2_l_v += sl * sl;
+                    s2_r_v += sr * sr;
+                    bus_l[0][k..][0..4].* = bus_l[0][k..][0..4].* + sl;
+                    bus_r[0][k..][0..4].* = bus_r[0][k..][0..4].* + sr;
+                }
+                var pk_l = @reduce(.Max, pk_l_v);
+                var pk_r = @reduce(.Max, pk_r_v);
+                var s2_l = b_sum2_l[b] + @reduce(.Add, s2_l_v);
+                var s2_r = b_sum2_r[b] + @reduce(.Add, s2_r_v);
+                while (k < blk_n) : (k += 1) {
+                    const sl = bus_l[b][k] * gl;
+                    const sr = bus_r[b][k] * gr;
+                    pk_l = @max(pk_l, @abs(sl));
+                    pk_r = @max(pk_r, @abs(sr));
+                    s2_l += sl * sl;
+                    s2_r += sr * sr;
+                    bus_l[0][k] += sl;
+                    bus_r[0][k] += sr;
+                }
+                b_peak_l[b] = pk_l;
+                b_peak_r[b] = pk_r;
+                b_sum2_l[b] = s2_l;
+                b_sum2_r[b] = s2_r;
             }
-            var pk_l = @reduce(.Max, pk_l_v);
-            var pk_r = @reduce(.Max, pk_r_v);
-            var s2_l = b_sum2_l[b] + @reduce(.Add, s2_l_v);
-            var s2_r = b_sum2_r[b] + @reduce(.Add, s2_r_v);
-            while (k < blk_n) : (k += 1) {
-                const sl = bus_l[b][k] * gl;
-                const sr = bus_r[b][k] * gr;
-                pk_l = @max(pk_l, @abs(sl));
-                pk_r = @max(pk_r, @abs(sr));
-                s2_l += sl * sl;
-                s2_r += sr * sr;
-                bus_l[0][k] += sl;
-                bus_r[0][k] += sr;
-            }
-            b_peak_l[b] = pk_l;
-            b_peak_r[b] = pk_r;
-            b_sum2_l[b] = s2_l;
-            b_sum2_r[b] = s2_r;
         }
 
         // Apply MASTER bus gain/pan/mute * global master_gain (4-wide SIMD)
@@ -2350,20 +2393,24 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                 const cr = fastTanh4(bus_r[0][k..][0..4].*);
                 out_l[offset + k ..][0..4].* = cl;
                 r[offset + k ..][0..4].* = cr;
-                b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cl)));
-                b_peak_r[0] = @max(b_peak_r[0], @reduce(.Max, @abs(cr)));
-                b_sum2_l[0] += @reduce(.Add, cl * cl);
-                b_sum2_r[0] += @reduce(.Add, cr * cr);
+                if (comptime !use_arm64_asm) {
+                    b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cl)));
+                    b_peak_r[0] = @max(b_peak_r[0], @reduce(.Max, @abs(cr)));
+                    b_sum2_l[0] += @reduce(.Add, cl * cl);
+                    b_sum2_r[0] += @reduce(.Add, cr * cr);
+                }
             }
             while (k < blk_n) : (k += 1) {
                 const cl = fastTanh1(bus_l[0][k]);
                 const cr = fastTanh1(bus_r[0][k]);
                 out_l[offset + k] = cl;
                 r[offset + k] = cr;
-                b_peak_l[0] = @max(b_peak_l[0], @abs(cl));
-                b_peak_r[0] = @max(b_peak_r[0], @abs(cr));
-                b_sum2_l[0] += cl * cl;
-                b_sum2_r[0] += cr * cr;
+                if (comptime !use_arm64_asm) {
+                    b_peak_l[0] = @max(b_peak_l[0], @abs(cl));
+                    b_peak_r[0] = @max(b_peak_r[0], @abs(cr));
+                    b_sum2_l[0] += cl * cl;
+                    b_sum2_r[0] += cr * cr;
+                }
             }
         } else {
             const half_v: Vec4 = @splat(0.5);
@@ -2372,20 +2419,52 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                 const mr: Vec4 = bus_r[0][k..][0..4].*;
                 const cm = fastTanh4((ml + mr) * half_v);
                 out_l[offset + k ..][0..4].* = cm;
-                b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cm)));
-                b_sum2_l[0] += @reduce(.Add, cm * cm);
+                if (comptime !use_arm64_asm) {
+                    b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cm)));
+                    b_sum2_l[0] += @reduce(.Add, cm * cm);
+                }
             }
             while (k < blk_n) : (k += 1) {
                 const cm = fastTanh1(0.5 * (bus_l[0][k] + bus_r[0][k]));
                 out_l[offset + k] = cm;
-                b_peak_l[0] = @max(b_peak_l[0], @abs(cm));
-                b_sum2_l[0] += cm * cm;
+                if (comptime !use_arm64_asm) {
+                    b_peak_l[0] = @max(b_peak_l[0], @abs(cm));
+                    b_sum2_l[0] += cm * cm;
+                }
             }
-            b_peak_r[0] = b_peak_l[0];
-            b_sum2_r[0] = b_sum2_l[0];
+            if (comptime !use_arm64_asm) {
+                b_peak_r[0] = b_peak_l[0];
+                b_sum2_r[0] = b_sum2_l[0];
+            }
         }
 
         offset += blk_n;
+    }
+
+    if (comptime use_arm64_asm) {
+        if (out_r) |r| {
+            arm64_asm.mf_asm_audio_peak_rms_f32(
+                out_l.ptr,
+                r.ptr,
+                frames,
+                &b_peak_l[0],
+                &b_peak_r[0],
+                &b_sum2_l[0],
+                &b_sum2_r[0],
+            );
+        } else {
+            arm64_asm.mf_asm_audio_peak_rms_f32(
+                out_l.ptr,
+                null,
+                frames,
+                &b_peak_l[0],
+                null,
+                &b_sum2_l[0],
+                null,
+            );
+            b_peak_r[0] = b_peak_l[0];
+            b_sum2_r[0] = b_sum2_l[0];
+        }
     }
 
     // Store per-bus peak & RMS atomically

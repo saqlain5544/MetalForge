@@ -1,4 +1,12 @@
 const std = @import("std");
+const builtin = @import("builtin");
+
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+const arm64_asm = struct {
+    extern "c" fn mf_asm_scan_exclusive_u32(in: ?[*]const u32, out: ?[*]u32, count: usize) u32;
+    extern "c" fn mf_asm_radix_hist4_u32(keys: ?[*]const u32, count: usize, hist: ?*[1024]u32) void;
+};
 
 /// Apple Silicon M-series L2 spatial prefetcher cache-line pair alignment (128 bytes).
 pub const APPLE_CACHELINE: usize = 128;
@@ -624,42 +632,53 @@ fn radixSortImpl(
         payloads_opt.?.len >= n and scratch_payloads_opt.?.len >= n;
 
     // 1. Single 4x-unrolled linear pass computes all 4 byte histograms simultaneously (4 KB L1D)
-    var hist0: [256]CountT = @splat(0);
-    var hist1: [256]CountT = @splat(0);
-    var hist2: [256]CountT = @splat(0);
-    var hist3: [256]CountT = @splat(0);
-    const kp: [*]const u32 = keys.ptr;
-    var hi: usize = 0;
-    while (hi + 4 <= n) : (hi += 4) {
-        const k0 = kp[hi];
-        const k1 = kp[hi + 1];
-        const k2 = kp[hi + 2];
-        const k3 = kp[hi + 3];
-        hist0[k0 & 0xFF] += 1;
-        hist1[(k0 >> 8) & 0xFF] += 1;
-        hist2[(k0 >> 16) & 0xFF] += 1;
-        hist3[k0 >> 24] += 1;
-        hist0[k1 & 0xFF] += 1;
-        hist1[(k1 >> 8) & 0xFF] += 1;
-        hist2[(k1 >> 16) & 0xFF] += 1;
-        hist3[k1 >> 24] += 1;
-        hist0[k2 & 0xFF] += 1;
-        hist1[(k2 >> 8) & 0xFF] += 1;
-        hist2[(k2 >> 16) & 0xFF] += 1;
-        hist3[k2 >> 24] += 1;
-        hist0[k3 & 0xFF] += 1;
-        hist1[(k3 >> 8) & 0xFF] += 1;
-        hist2[(k3 >> 16) & 0xFF] += 1;
-        hist3[k3 >> 24] += 1;
+    var hist_all: [1024]CountT = undefined;
+    if (comptime use_arm64_asm and CountT == u32) {
+        arm64_asm.mf_asm_radix_hist4_u32(keys.ptr, n, &hist_all);
+    } else {
+        @memset(&hist_all, 0);
+        const hist0 = hist_all[0..256];
+        const hist1 = hist_all[256..512];
+        const hist2 = hist_all[512..768];
+        const hist3 = hist_all[768..1024];
+        const kp: [*]const u32 = keys.ptr;
+        var hi: usize = 0;
+        while (hi + 4 <= n) : (hi += 4) {
+            const k0 = kp[hi];
+            const k1 = kp[hi + 1];
+            const k2 = kp[hi + 2];
+            const k3 = kp[hi + 3];
+            hist0[k0 & 0xFF] += 1;
+            hist1[(k0 >> 8) & 0xFF] += 1;
+            hist2[(k0 >> 16) & 0xFF] += 1;
+            hist3[k0 >> 24] += 1;
+            hist0[k1 & 0xFF] += 1;
+            hist1[(k1 >> 8) & 0xFF] += 1;
+            hist2[(k1 >> 16) & 0xFF] += 1;
+            hist3[k1 >> 24] += 1;
+            hist0[k2 & 0xFF] += 1;
+            hist1[(k2 >> 8) & 0xFF] += 1;
+            hist2[(k2 >> 16) & 0xFF] += 1;
+            hist3[k2 >> 24] += 1;
+            hist0[k3 & 0xFF] += 1;
+            hist1[(k3 >> 8) & 0xFF] += 1;
+            hist2[(k3 >> 16) & 0xFF] += 1;
+            hist3[k3 >> 24] += 1;
+        }
+        while (hi < n) : (hi += 1) {
+            const k = kp[hi];
+            hist0[k & 0xFF] += 1;
+            hist1[(k >> 8) & 0xFF] += 1;
+            hist2[(k >> 16) & 0xFF] += 1;
+            hist3[k >> 24] += 1;
+        }
     }
-    while (hi < n) : (hi += 1) {
-        const k = kp[hi];
-        hist0[k & 0xFF] += 1;
-        hist1[(k >> 8) & 0xFF] += 1;
-        hist2[(k >> 16) & 0xFF] += 1;
-        hist3[k >> 24] += 1;
-    }
-    const hists = [4]*[256]CountT{ &hist0, &hist1, &hist2, &hist3 };
+    const hists = [4]*[256]CountT{
+        hist_all[0..256],
+        hist_all[256..512],
+        hist_all[512..768],
+        hist_all[768..1024],
+    };
 
     const first_key = keys[0];
     var src_k: [*]u32 = keys.ptr;
@@ -762,6 +781,10 @@ pub fn scanExclusiveF32(input: []const f32, output: []f32) f32 {
 pub fn scanExclusiveU32(input: []const u32, output: []u32) u32 {
     const n = @min(input.len, output.len);
     if (n == 0) return 0;
+
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_scan_exclusive_u32(input.ptr, output.ptr, n);
+    }
 
     const Vec4 = @Vector(4, u32);
     const zero: Vec4 = @splat(0);

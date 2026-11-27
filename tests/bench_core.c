@@ -1055,5 +1055,116 @@ int main(void) {
                us_step, steps_s);
     }
 
+    /* 23. Expanded 19-Kernel ARM64 NEON ASM Suite Showcase */
+#if defined(__aarch64__) || defined(_M_ARM64)
+    {
+        const size_t N = 16384; /* 64 KB per f32 array (L1/L2 hot) */
+        float *a = (float *)malloc(N * sizeof(float));
+        float *b = (float *)malloc(N * sizeof(float));
+        float *c = (float *)malloc(N * sizeof(float));
+        float *d = (float *)malloc(N * sizeof(float));
+        uint8_t *txt = (uint8_t *)malloc(65536);
+        uint32_t *nl_out = (uint32_t *)malloc(4096 * sizeof(uint32_t));
+        uint8_t *zbuf = (uint8_t *)malloc(65536);
+        if (a && b && c && d && txt && nl_out && zbuf) {
+            for (size_t i = 0; i < N; i++) {
+                a[i] = sinf((float)i * 0.011f);
+                b[i] = cosf((float)i * 0.017f);
+                c[i] = sinf((float)i * 0.003f);
+                d[i] = cosf((float)i * 0.005f);
+            }
+            for (size_t i = 0; i < 65536; i++) {
+                txt[i] = ((i & 63u) == 63u) ? (uint8_t)'\n' : (uint8_t)('a' + (i % 26u));
+            }
+            memset(zbuf, 0x5A, 65536);
+            float mat[16] = {
+                1.0f, 0.1f, 0.0f, 0.0f,
+                -0.1f, 1.0f, 0.2f, 0.0f,
+                0.0f, -0.2f, 1.0f, 0.0f,
+                12.0f, -8.0f, 4.0f, 1.0f
+            };
+
+            /* 23a. audio_mix_add_f32 (dst += src * gain: 2 read + 1 write = 3 * 64 KB) */
+            const int MIX_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_audio_mix_add_f32(a, b, N, 0.0001f);
+            uint64_t t0 = mf_time_now_ns();
+            for (int it = 0; it < MIX_ITERS; it++) {
+                mf_asm_audio_mix_add_f32(a, b, N, 0.0001f);
+            }
+            uint64_t dt_mix = mf_time_now_ns() - t0;
+            g_sink_f32 += a[0] + a[N - 1];
+            double gbs_mix = ((double)N * 3.0 * sizeof(float) * MIX_ITERS) / (double)dt_mix;
+
+            /* 23b. fft_butterfly_f32 (half_len=512: 2048 f32 R + 1024 f32 W + 1024 tw R = 6*512*4 = 12 KB) */
+            const size_t HALF = 512;
+            const int FFT_ITERS = 100000;
+            for (int w = 0; w < 64; w++) mf_asm_fft_butterfly_f32(a, b, c, d, HALF);
+            uint64_t t1 = mf_time_now_ns();
+            for (int it = 0; it < FFT_ITERS; it++) {
+                mf_asm_fft_butterfly_f32(a, b, c, d, HALF);
+            }
+            uint64_t dt_fft = mf_time_now_ns() - t1;
+            g_sink_f32 += a[0] + b[HALF];
+            double gbs_fft = ((double)HALF * 10.0 * sizeof(float) * FFT_ITERS) / (double)dt_fft;
+
+            /* 23c. lerp_f32 (out = a + (b - a) * t: 3 * 64 KB) */
+            const int LERP_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_lerp_f32(a, b, c, N, 0.37f);
+            uint64_t t2 = mf_time_now_ns();
+            for (int it = 0; it < LERP_ITERS; it++) {
+                mf_asm_lerp_f32(a, b, c, N, 0.37f);
+            }
+            uint64_t dt_lerp = mf_time_now_ns() - t2;
+            g_sink_f32 += c[0] + c[N - 1];
+            double gbs_lerp = ((double)N * 3.0 * sizeof(float) * LERP_ITERS) / (double)dt_lerp;
+
+            /* 23d. find_newlines (64 KB text, 1024 newlines) */
+            const int NL_ITERS = 8000;
+            size_t nl_acc = 0;
+            for (int w = 0; w < 32; w++) nl_acc += mf_asm_find_newlines(txt, 65536, 0, nl_out, 4096);
+            uint64_t t3 = mf_time_now_ns();
+            for (int it = 0; it < NL_ITERS; it++) {
+                nl_acc += mf_asm_find_newlines(txt, 65536, 0, nl_out, 4096);
+            }
+            uint64_t dt_nl = mf_time_now_ns() - t3;
+            g_sink_u64 += nl_acc + nl_out[0];
+            double gbs_nl = (65536.0 * NL_ITERS) / (double)dt_nl;
+
+            /* 23e. mem_zero_128 (64 KB buffer) */
+            const int ZERO_ITERS = 12000;
+            for (int w = 0; w < 32; w++) mf_asm_mem_zero_128(zbuf, 65536);
+            uint64_t t4 = mf_time_now_ns();
+            for (int it = 0; it < ZERO_ITERS; it++) {
+                mf_asm_mem_zero_128(zbuf, 65536);
+            }
+            uint64_t dt_zero = mf_time_now_ns() - t4;
+            g_sink_u64 += zbuf[0] + zbuf[65535];
+            double gbs_zero = (65536.0 * ZERO_ITERS) / (double)dt_zero;
+
+            /* 23f. mat4_mul_vec4_batch (4096 vec4 = 64 KB R + 64 KB W = 128 KB) */
+            const size_t VEC_N = N / 4;
+            const int MAT_ITERS = 8000;
+            for (int w = 0; w < 32; w++) mf_asm_mat4_mul_vec4_batch(mat, a, c, VEC_N);
+            uint64_t t5 = mf_time_now_ns();
+            for (int it = 0; it < MAT_ITERS; it++) {
+                mf_asm_mat4_mul_vec4_batch(mat, a, c, VEC_N);
+            }
+            uint64_t dt_mat = mf_time_now_ns() - t5;
+            g_sink_f32 += c[0] + c[N - 1];
+            double gbs_mat = ((double)VEC_N * 8.0 * sizeof(float) * MAT_ITERS) / (double)dt_mat;
+
+            printf("[23] ARM64 ASM 19-Kernel : mix_add %5.1f GB/s | fft_bfly %5.1f GB/s | lerp %5.1f GB/s | newlines %4.1f GB/s | zero128 %5.1f GB/s | mat4x4v %5.1f GB/s\n",
+                   gbs_mix, gbs_fft, gbs_lerp, gbs_nl, gbs_zero, gbs_mat);
+        }
+        free(a);
+        free(b);
+        free(c);
+        free(d);
+        free(txt);
+        free(nl_out);
+        free(zbuf);
+    }
+#endif
+
     return (g_sink_u64 == 0 && g_sink_f32 == 123456.0f) ? 1 : 0;
 }

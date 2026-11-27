@@ -1,5 +1,18 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const math = std.math;
+
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+const arm64_asm = struct {
+    extern "c" fn mf_asm_fft_butterfly_f32(
+        re: ?[*]f32,
+        im: ?[*]f32,
+        wr: ?[*]const f32,
+        wi: ?[*]const f32,
+        half_len: usize,
+    ) void;
+};
 
 pub const MAX_TICKS: usize = 32;
 pub const MAX_FFT_SIZE: usize = 1024;
@@ -607,30 +620,45 @@ pub fn fftRealMagnitude(
         }
     }
 
-    // Remaining Cooley-Tukey DIT stages (half_len >= 4) using 4-wide NEON SIMD & contiguous stage twiddles!
+    // Remaining Cooley-Tukey DIT stages (half_len >= 4) using inline 4-wide NEON at half_len == 4
+    // and 8-wide dual-pipe ARM64 NEON ASM (`mf_asm_fft_butterfly_f32`) for half_len >= 8!
     const Vec4 = @Vector(4, f32);
     var half_len: usize = 4;
     while (half_len < m) : (half_len <<= 1) {
         const full_len = half_len << 1;
         var start: usize = 0;
-        while (start < m) : (start += full_len) {
-            var k: usize = 0;
-            while (k < half_len) : (k += 4) {
-                const tw_off = half_len + k;
-                const wr: Vec4 = FFT_STAGE_COS[tw_off..][0..4].*;
-                const wi: Vec4 = FFT_STAGE_SIN[tw_off..][0..4].*;
-                const u = start + k;
-                const v = u + half_len;
-                const ur: Vec4 = re[u..][0..4].*;
-                const ui: Vec4 = im[u..][0..4].*;
-                const vr: Vec4 = re[v..][0..4].*;
-                const vi: Vec4 = im[v..][0..4].*;
-                const tr = wr * vr - wi * vi;
-                const ti = wr * vi + wi * vr;
-                re[u..][0..4].* = ur + tr;
-                im[u..][0..4].* = ui + ti;
-                re[v..][0..4].* = ur - tr;
-                im[v..][0..4].* = ui - ti;
+        if (use_arm64_asm and half_len >= 8) {
+            const wr_ptr: [*]const f32 = FFT_STAGE_COS[half_len..].ptr;
+            const wi_ptr: [*]const f32 = FFT_STAGE_SIN[half_len..].ptr;
+            while (start < m) : (start += full_len) {
+                arm64_asm.mf_asm_fft_butterfly_f32(
+                    re[start..].ptr,
+                    im[start..].ptr,
+                    wr_ptr,
+                    wi_ptr,
+                    half_len,
+                );
+            }
+        } else {
+            while (start < m) : (start += full_len) {
+                var k: usize = 0;
+                while (k < half_len) : (k += 4) {
+                    const tw_off = half_len + k;
+                    const wr: Vec4 = FFT_STAGE_COS[tw_off..][0..4].*;
+                    const wi: Vec4 = FFT_STAGE_SIN[tw_off..][0..4].*;
+                    const u = start + k;
+                    const v = u + half_len;
+                    const ur: Vec4 = re[u..][0..4].*;
+                    const ui: Vec4 = im[u..][0..4].*;
+                    const vr: Vec4 = re[v..][0..4].*;
+                    const vi: Vec4 = im[v..][0..4].*;
+                    const tr = wr * vr - wi * vi;
+                    const ti = wr * vi + wi * vr;
+                    re[u..][0..4].* = ur + tr;
+                    im[u..][0..4].* = ui + ti;
+                    re[v..][0..4].* = ur - tr;
+                    im[v..][0..4].* = ui - ti;
+                }
             }
         }
     }

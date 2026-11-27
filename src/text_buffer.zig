@@ -2,6 +2,18 @@ const std = @import("std");
 const builtin = @import("builtin");
 const utf8 = @import("utf8.zig");
 
+const use_arm64_asm = builtin.cpu.arch == .aarch64 and builtin.os.tag == .macos;
+
+const arm64_asm = struct {
+    extern "c" fn mf_asm_find_newlines(
+        ptr: ?[*]const u8,
+        len: usize,
+        base_offset: u32,
+        out_offsets: ?[*]u32,
+        max_out: usize,
+    ) usize;
+};
+
 comptime {
     // Ensure utf8.zig C-ABI symbols are available if this file is built standalone.
     _ = utf8;
@@ -470,6 +482,53 @@ pub const TextBuffer = struct {
     }
 
     fn scanNewlinesSimd(self: *TextBuffer, slice: []const u8, base_logical: usize) void {
+        if (slice.len == 0) return;
+
+        if (comptime use_arm64_asm) {
+            const avail: usize = if (self.line_starts.len > self.line_count)
+                self.line_starts.len - self.line_count
+            else
+                0;
+            const out_ptr: ?[*]u32 = if (avail > 0) self.line_starts.ptr + self.line_count else null;
+            const found = arm64_asm.mf_asm_find_newlines(
+                slice.ptr,
+                slice.len,
+                @intCast(base_logical + 1),
+                out_ptr,
+                avail,
+            );
+            if (found <= avail) {
+                self.line_count += @intCast(found);
+                return;
+            }
+            self.line_count += @intCast(avail);
+            if (!self.owns_memory) return;
+            const needed = @as(usize, self.line_count) + (found - avail);
+            const new_cap = @max(self.line_starts.len * 2, @max(needed, 1024));
+            const new_buf = std.heap.page_allocator.alloc(u32, new_cap) catch return;
+            @memcpy(new_buf[0..self.line_count], self.line_starts[0..self.line_count]);
+            std.heap.page_allocator.free(self.line_starts);
+            self.line_starts = new_buf;
+
+            const resume_off: usize = if (avail > 0)
+                @as(usize, self.line_starts[self.line_count - 1]) - base_logical
+            else
+                0;
+            if (resume_off < slice.len) {
+                const rem = slice[resume_off..];
+                const rem_avail = self.line_starts.len - self.line_count;
+                const rem_found = arm64_asm.mf_asm_find_newlines(
+                    rem.ptr,
+                    rem.len,
+                    @intCast(base_logical + resume_off + 1),
+                    self.line_starts.ptr + self.line_count,
+                    rem_avail,
+                );
+                self.line_count += @intCast(@min(rem_found, rem_avail));
+            }
+            return;
+        }
+
         const nl_vec: Vec16 = @splat('\n');
         var i: usize = 0;
         // 64-byte unrolled NEON newline scan (skips 64 non-newline bytes in ~3 cycles)
