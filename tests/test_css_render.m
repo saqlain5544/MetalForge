@@ -362,9 +362,19 @@ int main(void) {
         CHECK(st.drawCalls >= 15);
         CHECK(st.unbalancedClipPops == 0);
         CHECK(gfx.gpuBufferBytes > 0 && gfx.gpuBufferBytes < 2u * 1024u * 1024u);
-        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms CPU encode, %.1f KB GPU bufs, %.1f KB CSS text cache)\n",
+        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms cold CPU encode, %.1f KB GPU bufs, %.1f KB CSS text cache)\n",
                outPng.UTF8String, (unsigned long)pngData.length, st.drawCalls, st.lastCpuEncodeMs,
                (double)gfx.gpuBufferBytes / 1024.0, (double)css.textCacheBytes / 1024.0);
+
+        /* Warm steady-state Metal encode check (buffers & Kawase targets already resident) */
+        NSString *warmPng = @"/tmp/mf_test_css_warm.png";
+        CHECK([gfx renderSnapshotToPng:warmPng width:1100 height:720 dt:(1.0f / 60.0f) time:0.52]);
+        MFMetalStats stWarm = mf_metal_get_stats(gfx);
+        CHECK(stWarm.drawCalls == st.drawCalls);
+        CHECK(stWarm.unbalancedClipPops == 0);
+        printf("  [gpu] Warm steady-state CSS Metal encode: %.3f ms (%u draw calls)\n",
+               stWarm.lastCpuEncodeMs, stWarm.drawCalls);
+        [[NSFileManager defaultManager] removeItemAtPath:warmPng error:nil];
 
         /* Verify projective 3D hit-testing on the rendered tilted card */
         MfCssLayoutResult l3d = mf_css_tree_get_layout(tree, scene.tiltedCardId);
