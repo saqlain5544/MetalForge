@@ -34,7 +34,7 @@ pub const PathResult = extern struct {
     valid: bool = false,
 };
 
-pub const ShapeKind = enum(u32) {
+pub const ShapeKind = enum(u8) {
     path = 0,
     rect = 1,
     circle = 2,
@@ -45,16 +45,17 @@ pub const ShapeKind = enum(u32) {
 };
 
 pub const Shape = extern struct {
-    kind: u32 = 0,
     fill: Color4 = .{ .r = 0, .g = 0, .b = 0, .a = 1 },
     stroke: Color4 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
     stroke_width: f32 = 1.0,
     opacity: f32 = 1.0,
     params: [6]f32 = @splat(0.0),
-    data_offset: u32 = 0,
-    data_len: u32 = 0,
+    data_offset: u16 = 0,
+    data_len: u16 = 0,
+    kind: u8 = 0,
     has_fill: bool = true,
     has_stroke: bool = false,
+    _pad: u8 = 0,
 };
 
 pub const SvgDoc = extern struct {
@@ -68,9 +69,15 @@ pub const SvgDoc = extern struct {
     path_data_len: u32 = 0,
     has_viewbox: bool = false,
     truncated: bool = false,
+    _pad: [2]u8 = .{ 0, 0 },
     shapes: [MAX_SHAPES]Shape = @splat(.{}),
     path_data: [PATH_BUF_CAP]u8 = @splat(0),
 };
+
+comptime {
+    if (@sizeOf(Shape) != 72) @compileError("Shape must be tightly packed 72 bytes");
+    if (@sizeOf(SvgDoc) != 12836) @compileError("SvgDoc size mismatch");
+}
 
 pub const LineJoin = enum(u32) {
     miter = 0,
@@ -328,13 +335,15 @@ const Scanner = struct {
                 self.pos += 1;
             }
             if (has_exp_digits) {
-                const eff_exp = exp_sign * exp_val;
-                if (eff_exp > 38) {
-                    val = if (val >= 0) 1e20 else -1e20;
-                } else if (eff_exp < -38) {
-                    val = 0.0;
-                } else {
-                    val *= math.pow(f64, 10.0, @as(f64, @floatFromInt(eff_exp)));
+                if (val != 0.0) {
+                    const eff_exp = exp_sign * exp_val;
+                    if (eff_exp > 308) {
+                        val = if (val > 0.0) 1e20 else -1e20;
+                    } else if (eff_exp < -308) {
+                        val = 0.0;
+                    } else {
+                        val *= math.pow(f64, 10.0, @as(f64, @floatFromInt(eff_exp)));
+                    }
                 }
             } else {
                 self.pos = exp_save;
@@ -422,6 +431,12 @@ const PathBuilder = struct {
         if (!self.in_subpath or self.subpath_count == 0) return;
         self.out_subpaths[self.subpath_count - 1].closed = true;
         self.in_subpath = false;
+    }
+
+    inline fn ensureSubpath(self: *PathBuilder, x: f32, y: f32) void {
+        if (!self.in_subpath) {
+            self.beginSubpath(x, y);
+        }
     }
 
     fn pushPoint(self: *PathBuilder, x: f32, y: f32) void {
@@ -698,6 +713,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 if (rel) {
                     cur_x += x;
                     cur_y += y;
@@ -715,6 +731,7 @@ pub fn parsePath(
                     if (sc.pos == iter_start) sc.pos += 1;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 cur_x = if (rel) cur_x + x else x;
                 builder.pushPoint(cur_x, cur_y);
                 prev_cmd = cmd;
@@ -726,6 +743,7 @@ pub fn parsePath(
                     if (sc.pos == iter_start) sc.pos += 1;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 cur_y = if (rel) cur_y + y else y;
                 builder.pushPoint(cur_x, cur_y);
                 prev_cmd = cmd;
@@ -757,6 +775,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 const p0 = Point{ .x = cur_x, .y = cur_y };
                 const p1 = Point{ .x = if (rel) cur_x + x1 else x1, .y = if (rel) cur_y + y1 else y1 };
                 const p2 = Point{ .x = if (rel) cur_x + x2 else x2, .y = if (rel) cur_y + y2 else y2 };
@@ -787,6 +806,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 const p0 = Point{ .x = cur_x, .y = cur_y };
                 const reflect = (prev_cmd == 'C' or prev_cmd == 'c' or prev_cmd == 'S' or prev_cmd == 's');
                 const p1 = if (reflect)
@@ -821,6 +841,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 const p0 = Point{ .x = cur_x, .y = cur_y };
                 const p1 = Point{ .x = if (rel) cur_x + x1 else x1, .y = if (rel) cur_y + y1 else y1 };
                 const p2 = Point{ .x = if (rel) cur_x + x else x, .y = if (rel) cur_y + y else y };
@@ -842,6 +863,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 const p0 = Point{ .x = cur_x, .y = cur_y };
                 const reflect = (prev_cmd == 'Q' or prev_cmd == 'q' or prev_cmd == 'T' or prev_cmd == 't');
                 const p1 = if (reflect)
@@ -887,6 +909,7 @@ pub fn parsePath(
                     cmd = 0;
                     continue;
                 };
+                builder.ensureSubpath(cur_x, cur_y);
                 const ex = if (rel) cur_x + x else x;
                 const ey = if (rel) cur_y + y else y;
                 builder.flattenArc(cur_x, cur_y, rx, ry, rot, large, sweep, ex, ey);
@@ -998,10 +1021,14 @@ fn parseSvgColor(raw: []const u8) ParsedColor {
             b_norm = bv / 100.0;
             sc.pos += 1;
         }
-        // Optional '/' before alpha in CSS4 rgb()
+        // Optional '/' before alpha in CSS4 rgb() + optional percentage alpha
         sc.skipWsComma();
         if (sc.pos < sc.src.len and sc.src[sc.pos] == '/') sc.pos += 1;
-        const av = sc.parseNumber() orelse 1.0;
+        var av = sc.parseNumber() orelse 1.0;
+        if (sc.pos < sc.src.len and sc.src[sc.pos] == '%') {
+            av /= 100.0;
+            sc.pos += 1;
+        }
         return .{
             .color = .{
                 .r = @max(0.0, @min(1.0, r_norm)),
@@ -1067,7 +1094,24 @@ fn parseFirstFloat(s: []const u8) ?f32 {
     return sc.parseNumber();
 }
 
-fn applyStyleAttr(shape: *Shape, style_str: []const u8) void {
+const GroupStyle = struct {
+    fill: Color4 = .{ .r = 0, .g = 0, .b = 0, .a = 1 },
+    stroke: Color4 = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+    stroke_width: f32 = 1.0,
+    opacity: f32 = 1.0,
+    fill_opacity: f32 = 1.0,
+    stroke_opacity: f32 = 1.0,
+    has_fill: bool = true,
+    has_stroke: bool = false,
+};
+
+const OpacityAccum = struct {
+    local_opacity: f32 = 1.0,
+    fill_opacity: f32 = 1.0,
+    stroke_opacity: f32 = 1.0,
+};
+
+fn applyStyleAttr(shape: *Shape, style_str: []const u8, op_acc: *OpacityAccum) void {
     var it = std.mem.splitScalar(u8, style_str, ';');
     while (it.next()) |decl| {
         const colon = std.mem.indexOfScalar(u8, decl, ':') orelse continue;
@@ -1088,21 +1132,77 @@ fn applyStyleAttr(shape: *Shape, style_str: []const u8) void {
         } else if (eqlIgnoreCase(key, "stroke-width")) {
             if (parseFirstFloat(val)) |sw| shape.stroke_width = @max(0.0, sw);
         } else if (eqlIgnoreCase(key, "opacity")) {
-            if (parseFirstFloat(val)) |op| shape.opacity = @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(val)) |op| op_acc.local_opacity = @max(0.0, @min(1.0, op));
         } else if (eqlIgnoreCase(key, "fill-opacity")) {
-            if (parseFirstFloat(val)) |op| shape.fill.a *= @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(val)) |op| op_acc.fill_opacity = @max(0.0, @min(1.0, op));
         } else if (eqlIgnoreCase(key, "stroke-opacity")) {
-            if (parseFirstFloat(val)) |op| shape.stroke.a *= @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(val)) |op| op_acc.stroke_opacity = @max(0.0, @min(1.0, op));
         }
     }
 }
 
-fn appendDocData(doc: *SvgDoc, data: []const u8) struct { off: u32, len: u32 } {
-    if (data.len == 0) return .{ .off = doc.path_data_len, .len = 0 };
+fn applyGroupAttrs(gs: *GroupStyle, attrs: []const u8) void {
+    var tmp_shape = Shape{
+        .fill = gs.fill,
+        .stroke = gs.stroke,
+        .stroke_width = gs.stroke_width,
+        .opacity = gs.opacity,
+        .has_fill = gs.has_fill,
+        .has_stroke = gs.has_stroke,
+    };
+    var op_acc = OpacityAccum{
+        .local_opacity = 1.0,
+        .fill_opacity = gs.fill_opacity,
+        .stroke_opacity = gs.stroke_opacity,
+    };
+    var it = AttrIter{ .src = attrs };
+    while (it.next()) |a| {
+        if (eqlIgnoreCase(a.name, "fill")) {
+            const pc = parseSvgColor(a.value);
+            if (pc.valid) {
+                tmp_shape.has_fill = !pc.is_none;
+                if (!pc.is_none) tmp_shape.fill = pc.color;
+            }
+        } else if (eqlIgnoreCase(a.name, "stroke")) {
+            const pc = parseSvgColor(a.value);
+            if (pc.valid) {
+                tmp_shape.has_stroke = !pc.is_none;
+                if (!pc.is_none) tmp_shape.stroke = pc.color;
+            }
+        } else if (eqlIgnoreCase(a.name, "stroke-width")) {
+            if (parseFirstFloat(a.value)) |sw| tmp_shape.stroke_width = @max(0.0, sw);
+        } else if (eqlIgnoreCase(a.name, "opacity")) {
+            if (parseFirstFloat(a.value)) |op| op_acc.local_opacity = @max(0.0, @min(1.0, op));
+        } else if (eqlIgnoreCase(a.name, "fill-opacity")) {
+            if (parseFirstFloat(a.value)) |op| op_acc.fill_opacity = @max(0.0, @min(1.0, op));
+        } else if (eqlIgnoreCase(a.name, "stroke-opacity")) {
+            if (parseFirstFloat(a.value)) |op| op_acc.stroke_opacity = @max(0.0, @min(1.0, op));
+        } else if (eqlIgnoreCase(a.name, "style")) {
+            applyStyleAttr(&tmp_shape, a.value, &op_acc);
+        }
+    }
+    gs.fill = tmp_shape.fill;
+    gs.stroke = tmp_shape.stroke;
+    gs.stroke_width = tmp_shape.stroke_width;
+    gs.opacity = @max(0.0, @min(1.0, gs.opacity * op_acc.local_opacity));
+    gs.fill_opacity = op_acc.fill_opacity;
+    gs.stroke_opacity = op_acc.stroke_opacity;
+    gs.has_fill = tmp_shape.has_fill;
+    gs.has_stroke = tmp_shape.has_stroke;
+}
+
+fn isSelfClosingAttrs(attrs: []const u8) bool {
+    var end = attrs.len;
+    while (end > 0 and isWs(attrs[end - 1])) : (end -= 1) {}
+    return end > 0 and attrs[end - 1] == '/';
+}
+
+fn appendDocData(doc: *SvgDoc, data: []const u8) struct { off: u16, len: u16 } {
+    if (data.len == 0) return .{ .off = @intCast(doc.path_data_len), .len = 0 };
     const avail = if (doc.path_data_len < PATH_BUF_CAP) PATH_BUF_CAP - doc.path_data_len else 0;
     if (avail <= 1) {
         doc.truncated = true;
-        return .{ .off = doc.path_data_len, .len = 0 };
+        return .{ .off = @intCast(@min(doc.path_data_len, PATH_BUF_CAP)), .len = 0 };
     }
     const copy_len = @min(data.len, avail - 1);
     if (copy_len < data.len) doc.truncated = true;
@@ -1110,7 +1210,7 @@ fn appendDocData(doc: *SvgDoc, data: []const u8) struct { off: u32, len: u32 } {
     @memcpy(doc.path_data[off .. off + copy_len], data[0..copy_len]);
     doc.path_data[off + copy_len] = 0;
     doc.path_data_len = @intCast(off + copy_len + 1);
-    return .{ .off = off, .len = @intCast(copy_len) };
+    return .{ .off = @intCast(off), .len = @intCast(copy_len) };
 }
 
 pub fn parseDoc(xml: []const u8, out_doc: *SvgDoc) bool {
@@ -1118,6 +1218,11 @@ pub fn parseDoc(xml: []const u8, out_doc: *SvgDoc) bool {
     if (xml.len == 0) return false;
 
     var found_svg = false;
+    var g_stack: [8]GroupStyle = undefined;
+    g_stack[0] = .{};
+    var g_depth: usize = 0;
+    var g_overflow: usize = 0;
+
     var i: usize = 0;
     while (i < xml.len) {
         const lt = std.mem.indexOfScalarPos(u8, xml, i, '<') orelse break;
@@ -1130,8 +1235,28 @@ pub fn parseDoc(xml: []const u8, out_doc: *SvgDoc) bool {
             i = end_c + 3;
             continue;
         }
-        // Skip <?xml ...?>, <!DOCTYPE ...>, closing tags </...>
-        if (xml[i] == '?' or xml[i] == '!' or xml[i] == '/') {
+        // Skip CDATA sections <![CDATA[ ... ]]>
+        if (i + 8 <= xml.len and std.mem.eql(u8, xml[i .. i + 8], "![CDATA[")) {
+            const end_cd = std.mem.indexOfPos(u8, xml, i + 8, "]]>") orelse break;
+            i = end_cd + 3;
+            continue;
+        }
+        // Handle closing tags </...> (pop <g> style stack on </g>)
+        if (xml[i] == '/') {
+            const gt = std.mem.indexOfScalarPos(u8, xml, i, '>') orelse break;
+            const close_tag = std.mem.trim(u8, xml[i + 1 .. gt], " \t\r\n");
+            if (eqlIgnoreCase(close_tag, "g")) {
+                if (g_overflow > 0) {
+                    g_overflow -= 1;
+                } else if (g_depth > 0) {
+                    g_depth -= 1;
+                }
+            }
+            i = gt + 1;
+            continue;
+        }
+        // Skip <?xml ...?>, <!DOCTYPE ...>
+        if (xml[i] == '?' or xml[i] == '!') {
             const gt = std.mem.indexOfScalarPos(u8, xml, i, '>') orelse break;
             i = gt + 1;
             continue;
@@ -1167,6 +1292,20 @@ pub fn parseDoc(xml: []const u8, out_doc: *SvgDoc) bool {
             continue;
         }
 
+        if (eqlIgnoreCase(tag, "g")) {
+            if (!isSelfClosingAttrs(attrs)) {
+                if (g_depth + 1 < g_stack.len) {
+                    var child_gs = g_stack[g_depth];
+                    applyGroupAttrs(&child_gs, attrs);
+                    g_depth += 1;
+                    g_stack[g_depth] = child_gs;
+                } else {
+                    g_overflow += 1;
+                }
+            }
+            continue;
+        }
+
         const kind_opt: ?ShapeKind = if (eqlIgnoreCase(tag, "path"))
             .path
         else if (eqlIgnoreCase(tag, "rect"))
@@ -1189,13 +1328,18 @@ pub fn parseDoc(xml: []const u8, out_doc: *SvgDoc) bool {
                 out_doc.truncated = true;
                 continue;
             }
+            const cur_g = g_stack[g_depth];
             var shape = Shape{
+                .fill = cur_g.fill,
+                .stroke = cur_g.stroke,
+                .stroke_width = cur_g.stroke_width,
+                .opacity = cur_g.opacity,
                 .kind = @intFromEnum(kind),
-                // Line & polyline default to no fill unless explicitly specified
-                .has_fill = (kind != .line),
-                .has_stroke = false,
+                // Line defaults to no fill unless explicitly specified
+                .has_fill = if (kind == .line) false else cur_g.has_fill,
+                .has_stroke = cur_g.has_stroke,
             };
-            parseShapeAttrs(out_doc, &shape, kind, attrs);
+            parseShapeAttrs(out_doc, &shape, kind, attrs, cur_g.fill_opacity, cur_g.stroke_opacity);
             out_doc.shapes[out_doc.shape_count] = shape;
             out_doc.shape_count += 1;
         }
@@ -1274,10 +1418,15 @@ fn parseSvgRootAttrs(doc: *SvgDoc, attrs: []const u8) void {
     }
 }
 
-fn parseShapeAttrs(doc: *SvgDoc, shape: *Shape, kind: ShapeKind, attrs: []const u8) void {
+fn parseShapeAttrs(doc: *SvgDoc, shape: *Shape, kind: ShapeKind, attrs: []const u8, inherited_fill_op: f32, inherited_stroke_op: f32) void {
     var it = AttrIter{ .src = attrs };
     var rx_set = false;
     var ry_set = false;
+    var op_acc = OpacityAccum{
+        .local_opacity = 1.0,
+        .fill_opacity = inherited_fill_op,
+        .stroke_opacity = inherited_stroke_op,
+    };
     while (it.next()) |a| {
         if (eqlIgnoreCase(a.name, "fill")) {
             const pc = parseSvgColor(a.value);
@@ -1294,13 +1443,13 @@ fn parseShapeAttrs(doc: *SvgDoc, shape: *Shape, kind: ShapeKind, attrs: []const 
         } else if (eqlIgnoreCase(a.name, "stroke-width")) {
             if (parseFirstFloat(a.value)) |sw| shape.stroke_width = @max(0.0, sw);
         } else if (eqlIgnoreCase(a.name, "opacity")) {
-            if (parseFirstFloat(a.value)) |op| shape.opacity = @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(a.value)) |op| op_acc.local_opacity = @max(0.0, @min(1.0, op));
         } else if (eqlIgnoreCase(a.name, "fill-opacity")) {
-            if (parseFirstFloat(a.value)) |op| shape.fill.a *= @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(a.value)) |op| op_acc.fill_opacity = @max(0.0, @min(1.0, op));
         } else if (eqlIgnoreCase(a.name, "stroke-opacity")) {
-            if (parseFirstFloat(a.value)) |op| shape.stroke.a *= @max(0.0, @min(1.0, op));
+            if (parseFirstFloat(a.value)) |op| op_acc.stroke_opacity = @max(0.0, @min(1.0, op));
         } else if (eqlIgnoreCase(a.name, "style")) {
-            applyStyleAttr(shape, a.value);
+            applyStyleAttr(shape, a.value, &op_acc);
         } else if (kind == .path and eqlIgnoreCase(a.name, "d")) {
             const loc = appendDocData(doc, a.value);
             shape.data_offset = loc.off;
@@ -1363,6 +1512,9 @@ fn parseShapeAttrs(doc: *SvgDoc, shape: *Shape, kind: ShapeKind, attrs: []const 
         if (rx_set and !ry_set) shape.params[5] = shape.params[4];
         if (ry_set and !rx_set) shape.params[4] = shape.params[5];
     }
+    shape.opacity = @max(0.0, @min(1.0, shape.opacity * op_acc.local_opacity));
+    shape.fill.a = @max(0.0, @min(1.0, shape.fill.a * op_acc.fill_opacity));
+    shape.stroke.a = @max(0.0, @min(1.0, shape.stroke.a * op_acc.stroke_opacity));
 }
 
 /// Flattens any shape from a parsed `SvgDoc` into vertex & subpath buffers.
@@ -1493,8 +1645,8 @@ inline fn ptsNearlyEqual(a: Point, b: Point) bool {
 pub fn triangulate(verts: []const Point, out_indices: []u32) u32 {
     if (verts.len < 3 or out_indices.len < 3) return 0;
 
-    // Filter finite & consecutive duplicate vertices into stack ring buffer
-    var ring: [MAX_TRIANGULATE_VERTS]u32 = undefined;
+    // Filter finite & consecutive duplicate vertices into compact u16 stack ring buffer (2 KiB)
+    var ring: [MAX_TRIANGULATE_VERTS]u16 = undefined;
     var n: usize = 0;
     const scan_len = @min(verts.len, MAX_TRIANGULATE_VERTS);
     for (0..scan_len) |i| {
@@ -1583,28 +1735,41 @@ pub fn triangulate(verts: []const Point, out_indices: []u32) u32 {
 
         if (!ear_found) {
             // Fallback for collinear / degenerate / self-intersecting polygons:
-            // Drop the vertex with smallest |cross| (most collinear), or clip best positive ear
-            var best_drop: usize = 0;
-            var best_abs: f64 = math.inf(f64);
+            // First drop any collinear vertex without emitting a triangle; otherwise clip a convex (CCW) ear.
+            var min_abs_idx: usize = 0;
+            var min_abs_cr: f64 = math.inf(f64);
+            var best_pos_idx: ?usize = null;
+            var best_pos_cr: f64 = 0.0;
             for (0..n) |i| {
                 const prev_i = if (i == 0) n - 1 else i - 1;
                 const next_i = if (i + 1 == n) 0 else i + 1;
-                const cr = @abs(cross2D(verts[ring[prev_i]], verts[ring[i]], verts[ring[next_i]]));
-                if (cr < best_abs) {
-                    best_abs = cr;
-                    best_drop = i;
+                const cr = cross2D(verts[ring[prev_i]], verts[ring[i]], verts[ring[next_i]]);
+                const acr = @abs(cr);
+                if (acr < min_abs_cr) {
+                    min_abs_cr = acr;
+                    min_abs_idx = i;
+                }
+                if (cr > 1e-7 and cr > best_pos_cr) {
+                    best_pos_cr = cr;
+                    best_pos_idx = i;
                 }
             }
-            // If non-degenerate, emit triangle before dropping so self-intersecting shapes still fill
-            if (best_abs > 1e-7 and out_count + 3 <= out_indices.len) {
-                const prev_i = if (best_drop == 0) n - 1 else best_drop - 1;
-                const next_i = if (best_drop + 1 == n) 0 else best_drop + 1;
-                out_indices[out_count] = ring[prev_i];
-                out_indices[out_count + 1] = ring[best_drop];
-                out_indices[out_count + 2] = ring[next_i];
-                out_count += 3;
+
+            var drop_idx: usize = min_abs_idx;
+            if (min_abs_cr > 1e-7) {
+                if (best_pos_idx) |pos_idx| {
+                    drop_idx = pos_idx;
+                    if (out_count + 3 <= out_indices.len) {
+                        const prev_i = if (pos_idx == 0) n - 1 else pos_idx - 1;
+                        const next_i = if (pos_idx + 1 == n) 0 else pos_idx + 1;
+                        out_indices[out_count] = ring[prev_i];
+                        out_indices[out_count + 1] = ring[pos_idx];
+                        out_indices[out_count + 2] = ring[next_i];
+                        out_count += 3;
+                    }
+                }
             }
-            var k = best_drop;
+            var k = drop_idx;
             while (k + 1 < n) : (k += 1) {
                 ring[k] = ring[k + 1];
             }
@@ -1613,7 +1778,7 @@ pub fn triangulate(verts: []const Point, out_indices: []u32) u32 {
     }
 
     if (n == 3 and out_count + 3 <= out_indices.len) {
-        const cr = @abs(cross2D(verts[ring[0]], verts[ring[1]], verts[ring[2]]));
+        const cr = cross2D(verts[ring[0]], verts[ring[1]], verts[ring[2]]);
         if (cr > 1e-10) {
             out_indices[out_count] = ring[0];
             out_indices[out_count + 1] = ring[1];
@@ -1915,15 +2080,16 @@ pub fn tessellateStroke(
             anchor_set = true;
             continue;
         }
-        const dx = p.x - prev_p.x;
-        const dy = p.y - prev_p.y;
-        const seg_len = @sqrt(dx * dx + dy * dy);
-        if (seg_len < 1e-5) continue;
+        const dx64: f64 = @as(f64, p.x) - @as(f64, prev_p.x);
+        const dy64: f64 = @as(f64, p.y) - @as(f64, prev_p.y);
+        const seg_len64 = @sqrt(dx64 * dx64 + dy64 * dy64);
+        if (!math.isFinite(seg_len64) or seg_len64 < 1e-5) continue;
 
-        const tx = dx / seg_len;
-        const ty = dy / seg_len;
+        const tx: f32 = @floatCast(dx64 / seg_len64);
+        const ty: f32 = @floatCast(dy64 / seg_len64);
         const nx = -ty;
         const ny = tx;
+        const seg_len: f32 = if (seg_len64 <= math.floatMax(f32)) @floatCast(seg_len64) else math.floatMax(f32);
 
         if (!has_first_seg) {
             has_first_seg = true;
@@ -1951,27 +2117,30 @@ pub fn tessellateStroke(
 
     if (!has_first_seg) return .{};
 
-    if (closed) {
-        const dx = anchor_pt.x - prev_p.x;
-        const dy = anchor_pt.y - prev_p.y;
-        const seg_len = @sqrt(dx * dx + dy * dy);
-        if (seg_len >= 1e-5) {
-            const tx = dx / seg_len;
-            const ty = dy / seg_len;
-            const nx = -ty;
-            const ny = tx;
-            sb.emitJoin(prev_p, prev_nx, prev_ny, nx, ny, hw, feather, join_style, miter_limit, cum_dist);
-            const next_dist = cum_dist + seg_len;
-            sb.emitSegment(prev_p, anchor_pt, nx, ny, hw, feather, cum_dist, next_dist);
-            sb.emitJoin(anchor_pt, nx, ny, first_nx, first_ny, hw, feather, join_style, miter_limit, next_dist);
+    if (!sb.truncated) {
+        if (closed) {
+            const dx64: f64 = @as(f64, anchor_pt.x) - @as(f64, prev_p.x);
+            const dy64: f64 = @as(f64, anchor_pt.y) - @as(f64, prev_p.y);
+            const seg_len64 = @sqrt(dx64 * dx64 + dy64 * dy64);
+            if (math.isFinite(seg_len64) and seg_len64 >= 1e-5) {
+                const tx: f32 = @floatCast(dx64 / seg_len64);
+                const ty: f32 = @floatCast(dy64 / seg_len64);
+                const nx = -ty;
+                const ny = tx;
+                const seg_len: f32 = if (seg_len64 <= math.floatMax(f32)) @floatCast(seg_len64) else math.floatMax(f32);
+                sb.emitJoin(prev_p, prev_nx, prev_ny, nx, ny, hw, feather, join_style, miter_limit, cum_dist);
+                const next_dist = cum_dist + seg_len;
+                sb.emitSegment(prev_p, anchor_pt, nx, ny, hw, feather, cum_dist, next_dist);
+                sb.emitJoin(anchor_pt, nx, ny, first_nx, first_ny, hw, feather, join_style, miter_limit, next_dist);
+            } else {
+                sb.emitJoin(anchor_pt, prev_nx, prev_ny, first_nx, first_ny, hw, feather, join_style, miter_limit, cum_dist);
+            }
         } else {
-            sb.emitJoin(anchor_pt, prev_nx, prev_ny, first_nx, first_ny, hw, feather, join_style, miter_limit, cum_dist);
+            // Start cap (outward direction is -first_t)
+            sb.emitCap(first_p0, -first_tx, -first_ty, first_nx, first_ny, hw, feather, cap_style, 0.0);
+            // End cap (outward direction is +prev_t)
+            sb.emitCap(prev_p, prev_tx, prev_ty, prev_nx, prev_ny, hw, feather, cap_style, cum_dist);
         }
-    } else {
-        // Start cap (outward direction is -first_t)
-        sb.emitCap(first_p0, -first_tx, -first_ty, first_nx, first_ny, hw, feather, cap_style, 0.0);
-        // End cap (outward direction is +prev_t)
-        sb.emitCap(prev_p, prev_tx, prev_ty, prev_nx, prev_ny, hw, feather, cap_style, cum_dist);
     }
 
     return .{
@@ -2070,6 +2239,10 @@ export fn mf_svg_tessellate_stroke(
 export fn mf_svg_builtin_icon(icon_id: u32) ?[*:0]const u8 {
     const s = builtinIcon(icon_id) orelse return null;
     return s.ptr;
+}
+
+export fn mf_svg_doc_struct_size() usize {
+    return @sizeOf(SvgDoc);
 }
 
 // =========================================================================
@@ -2260,4 +2433,97 @@ test "All 32 built-in 24x24 UI vector icons parse cleanly within [0, 24] bounds"
     }
     try std.testing.expect(builtinIcon(ICON_COUNT) == null);
     try std.testing.expect(builtinIcon(9999) == null);
+}
+
+test "Regression: post-Z commands, 0e50, attr order, <g> inheritance, CDATA, CSS4 alpha & CCW fallback" {
+    var verts: [256]Point = undefined;
+    var sps: [8]Subpath = undefined;
+
+    // 1. Command after Z starts new subpath at (start_x, start_y) without dropping origin
+    const post_z = parsePath("M0 0 L10 0 L10 10 Z L20 20", 0.25, &verts, &sps);
+    try std.testing.expect(post_z.valid);
+    try std.testing.expectEqual(@as(u32, 2), post_z.subpath_count);
+    try std.testing.expect(sps[0].closed);
+    try std.testing.expect(!sps[1].closed);
+    try std.testing.expectEqual(@as(u32, 2), sps[1].vertex_count);
+    const sp1 = verts[sps[1].vertex_offset .. sps[1].vertex_offset + sps[1].vertex_count];
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sp1[0].x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), sp1[0].y, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), sp1[1].x, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), sp1[1].y, 1e-4);
+
+    // 2. 0e50 must evaluate to 0.0 (not 1e20!)
+    const zero_exp = parsePath("M0e50 -0e100 L1e-40 10000000000000000000000000000000000000000e-40", 0.25, &verts, &sps);
+    try std.testing.expect(zero_exp.valid and zero_exp.vertex_count == 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), verts[0].x, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), verts[0].y, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), verts[1].y, 1e-4);
+
+    // 3. fill-opacity before fill, CSS4 % alpha, CDATA skipping, and <g> style inheritance
+    const xml =
+        \\<svg viewBox="0 0 100 100">
+        \\  <![CDATA[<rect x="0" y="0" width="99" height="99"/>]]>
+        \\  <g opacity="0.5" stroke="#00ff00" stroke-width="3">
+        \\    <g opacity="0.5"/>
+        \\    <rect x="0" y="0" width="10" height="10" fill-opacity="0.4" fill="#ff0000"/>
+        \\  </g>
+        \\  <circle cx="50" cy="50" r="10" fill="rgba(255, 0, 0, 50%)"/>
+        \\</svg>
+    ;
+    var doc: SvgDoc = undefined;
+    try std.testing.expect(parseDoc(xml, &doc));
+    try std.testing.expectEqual(@as(u32, 2), doc.shape_count); // CDATA rect skipped!
+    // Shape 0: inherited <g opacity="0.5"> + stroke, unaffected by self-closing <g/>, fill-opacity before fill
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), doc.shapes[0].opacity, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), doc.shapes[0].fill.a, 1e-4);
+    try std.testing.expect(doc.shapes[0].has_stroke and doc.shapes[0].stroke.g > 0.99);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), doc.shapes[0].stroke_width, 1e-4);
+    // Shape 1: outside </g> (opacity back to 1.0) and CSS4 50% alpha
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), doc.shapes[1].opacity, 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), doc.shapes[1].fill.a, 1e-4);
+
+    // 4. Triangulator with collinear midpoint & degenerate fallback emits strictly positive-area CCW triangles
+    const poly_col = [_]Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 5, .y = 0 },
+        .{ .x = 10, .y = 0 },
+        .{ .x = 10, .y = 10 },
+        .{ .x = 0, .y = 10 },
+    };
+    var idx: [32]u32 = undefined;
+    const tn = triangulate(&poly_col, &idx);
+    try std.testing.expectEqual(@as(u32, 9), tn);
+    var ti: usize = 0;
+    var area_sum: f64 = 0.0;
+    while (ti < tn) : (ti += 3) {
+        const cr = cross2D(poly_col[idx[ti]], poly_col[idx[ti + 1]], poly_col[idx[ti + 2]]);
+        try std.testing.expect(cr > 0.0);
+        area_sum += cr * 0.5;
+    }
+    try std.testing.expectApproxEqAbs(@as(f64, 100.0), area_sum, 1e-4);
+
+    // Self-intersecting star/pinch fallback also emits only positive-area CCW triangles
+    const pinch = [_]Point{
+        .{ .x = 0, .y = 0 },
+        .{ .x = 10, .y = 0 },
+        .{ .x = 2, .y = 2 },
+        .{ .x = 10, .y = 10 },
+        .{ .x = 0, .y = 10 },
+        .{ .x = 8, .y = 2 },
+    };
+    const pn = triangulate(&pinch, &idx);
+    var pi: usize = 0;
+    while (pi < pn) : (pi += 3) {
+        try std.testing.expect(cross2D(pinch[idx[pi]], pinch[idx[pi + 1]], pinch[idx[pi + 2]]) > 0.0);
+    }
+
+    // 5. Huge finite coordinates in tessellateStroke never overflow dx*dx+dy*dy to +inf/NaN
+    const huge = [_]Point{ .{ .x = 0, .y = 0 }, .{ .x = 1e20, .y = 1e20 } };
+    var sv: [64]StrokeVertex = undefined;
+    var si: [128]u32 = undefined;
+    const sr = tessellateStroke(&huge, false, 4.0, @intFromEnum(LineJoin.miter), @intFromEnum(LineCap.butt), 4.0, 1.0, &sv, &si);
+    try std.testing.expect(sr.vertex_count >= 4 and sr.index_count >= 6);
+    for (0..sr.vertex_count) |k| {
+        try std.testing.expect(math.isFinite(sv[k].x) and math.isFinite(sv[k].y));
+    }
 }

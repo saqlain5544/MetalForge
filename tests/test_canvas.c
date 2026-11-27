@@ -22,12 +22,15 @@ static double now_ms(void) {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-/* Compile-time ABI parity guarantees matching MetalForge's 32-byte MfVecVertex */
+/* Compile-time ABI parity guarantees matching MetalForge's 32-byte MfVecVertex & compact storage structs */
 _Static_assert(sizeof(MfCanvasVert) == 32, "MfCanvasVert must be exactly 32 bytes");
 _Static_assert(offsetof(MfCanvasVert, pos) == 0, "MfCanvasVert.pos offset must be 0");
 _Static_assert(offsetof(MfCanvasVert, edge_aa) == 8, "MfCanvasVert.edge_aa offset must be 8");
 _Static_assert(offsetof(MfCanvasVert, _pad) == 12, "MfCanvasVert._pad offset must be 12");
 _Static_assert(offsetof(MfCanvasVert, color) == 16, "MfCanvasVert.color offset must be 16");
+_Static_assert(sizeof(MfCanvasPoint) == 12, "MfCanvasPoint must be tightly packed 12 bytes");
+_Static_assert(sizeof(MfCanvasStroke) == 40, "MfCanvasStroke must be tightly packed 40 bytes");
+_Static_assert(sizeof(MfCanvasUndoOp) == 16, "MfCanvasUndoOp must be tightly packed 16 bytes");
 
 int main(void) {
     /* 1. Exact C <-> Zig ABI struct size & lifecycle safety */
@@ -251,6 +254,36 @@ int main(void) {
     size_t tiny_len = 0;
     CHECK(!mf_canvas_export_svg(c, tiny_svg, sizeof(tiny_svg), &tiny_len), "tiny SVG buffer cleanly reports overflow");
     CHECK(tiny_len < sizeof(tiny_svg) && tiny_svg[tiny_len] == '\0', "overflowed SVG buffer still NUL-terminated");
+
+    /* 9b. Regression: SVG dry-run size query, inline helpers, locked layer non-mutation & atomic eraser drag */
+    size_t dry_len = 0;
+    CHECK(!mf_canvas_export_svg(c, NULL, 0, &dry_len), "SVG dry-run returns false");
+    CHECK(dry_len == svg_len, "SVG dry-run required length matches actual exported length");
+    MfCanvasCamera def_cam = mf_canvas_camera_default();
+    CHECK(fabsf(def_cam.zoom - 1.0f) < 1e-6f && def_cam.pan_x == 0.0f, "mf_canvas_camera_default helper");
+    MfCanvasBrush col_b = mf_canvas_brush_with_color(pen, 0.25f, 0.5f, 0.75f, 0.9f);
+    CHECK(fabsf(col_b.color[2] - 0.75f) < 1e-6f, "mf_canvas_brush_with_color helper");
+
+    mf_canvas_init(c);
+    CHECK(mf_canvas_layer_set(c, 5, "Locked5", true, true, 1.0f), "lock layer 5");
+    CHECK(mf_canvas_layer_get(c, 5, &linfo) && !mf_canvas_layer_is_editable(&linfo), "layer_is_editable false on locked");
+    c->layer_count = 3;
+    c->active_layer = 0;
+    MfCanvasBrush locked_b = mf_canvas_default_brush(MF_CANVAS_TOOL_PEN);
+    locked_b.layer_idx = 5;
+    CHECK(!mf_canvas_stroke_begin(c, 0, 0, 1.0f, locked_b), "locked layer rejects stroke_begin");
+    CHECK(mf_canvas_layer_count(c) == 3 && mf_canvas_get_active_layer(c) == 0, "locked layer did not mutate layer_count/active_layer");
+
+    mf_canvas_init(c);
+    CHECK(mf_canvas_stroke_begin(c, 0, 0, 1.0f, line_b) && mf_canvas_stroke_point(c, 100, 0, 1.0f, false) && mf_canvas_stroke_end(c), "line A");
+    CHECK(mf_canvas_stroke_begin(c, 0, 50, 1.0f, line_b) && mf_canvas_stroke_point(c, 100, 50, 1.0f, false) && mf_canvas_stroke_end(c), "line B");
+    MfCanvasBrush er = mf_canvas_default_brush(MF_CANVAS_TOOL_ERASER);
+    er.size = 20.0f;
+    CHECK(mf_canvas_stroke_begin(c, 50, 0, 1.0f, er), "eraser drag begin hits A");
+    CHECK(mf_canvas_stroke_point(c, 50, 50, 1.0f, false), "eraser drag point hits B");
+    CHECK(mf_canvas_stroke_end(c), "eraser drag end");
+    CHECK(mf_canvas_stroke_count(c) == 0, "eraser drag erased both lines");
+    CHECK(mf_canvas_undo(c) && mf_canvas_stroke_count(c) == 2, "single undo restores entire eraser drag");
 
     /* 10. NaN / Inf / NULL / capacity-overflow safety */
     MfCanvasBrush bad = mf_canvas_default_brush(999);

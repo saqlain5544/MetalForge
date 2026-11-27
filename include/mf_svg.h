@@ -53,32 +53,34 @@ typedef enum {
 } MfSvgShapeKind;
 
 typedef struct {
-    uint32_t kind;          /* MfSvgShapeKind */
     MfColor4 fill;
     MfColor4 stroke;
-    float stroke_width;
-    float opacity;
+    float    stroke_width;
+    float    opacity;
     /* rect: [x,y,w,h,rx,ry]; circle: [cx,cy,r]; ellipse: [cx,cy,rx,ry]; line: [x1,y1,x2,y2] */
-    float params[6];
-    uint32_t data_offset;   /* offset into MfSvgDoc.path_data for path/polyline/polygon */
-    uint32_t data_len;
-    bool has_fill;
-    bool has_stroke;
+    float    params[6];
+    uint16_t data_offset;   /* offset into MfSvgDoc.path_data for path/polyline/polygon */
+    uint16_t data_len;
+    uint8_t  kind;          /* MfSvgShapeKind */
+    bool     has_fill;
+    bool     has_stroke;
+    uint8_t  _pad;
 } MfSvgShape;
 
 typedef struct {
-    float viewbox_x;
-    float viewbox_y;
-    float viewbox_w;
-    float viewbox_h;
-    float width;
-    float height;
-    uint32_t shape_count;
-    uint32_t path_data_len;
-    bool has_viewbox;
-    bool truncated;
+    float      viewbox_x;
+    float      viewbox_y;
+    float      viewbox_w;
+    float      viewbox_h;
+    float      width;
+    float      height;
+    uint32_t   shape_count;
+    uint32_t   path_data_len;
+    bool       has_viewbox;
+    bool       truncated;
+    uint8_t    _pad[2];
     MfSvgShape shapes[MF_SVG_MAX_SHAPES];
-    char path_data[MF_SVG_PATH_BUF_CAP];
+    char       path_data[MF_SVG_PATH_BUF_CAP];
 } MfSvgDoc;
 
 typedef enum {
@@ -182,6 +184,21 @@ MfSvgStrokeResult mf_svg_tessellate_stroke(
 
 /* Returns null-terminated 24x24 SVG path string for built-in UI icon, or NULL if invalid. */
 const char *mf_svg_builtin_icon(uint32_t icon_id);
+
+/* Returns exact sizeof(MfSvgDoc) from Zig side for C-ABI verification. */
+size_t mf_svg_doc_struct_size(void);
+
+/* Ergonomic inline C helpers (zero ABI impact) */
+static inline MfSvgPoint mf_svg_point(float x, float y) {
+    MfSvgPoint p = { x, y };
+    return p;
+}
+
+static inline bool mf_svg_shape_is_visible(const MfSvgShape *shape) {
+    return shape != NULL && shape->opacity > 0.0f &&
+           ((shape->has_fill && shape->fill.a > 0.0f) ||
+            (shape->has_stroke && shape->stroke.a > 0.0f && shape->stroke_width > 0.0f));
+}
 
 #ifdef __cplusplus
 }

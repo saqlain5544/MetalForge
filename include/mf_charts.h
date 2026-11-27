@@ -122,28 +122,30 @@ typedef enum {
 } MfPortDir;
 
 typedef struct {
-    uint32_t id;
-    float x, y, w, h;
+    uint16_t id;
+    bool     alive;
+    bool     selected;
+    float    x, y, w, h;
     uint32_t user_tag;
-    bool alive;
-    bool selected;
 } MfGraphNode;
 
 typedef struct {
-    uint32_t id;
-    uint32_t node_id;
-    uint32_t dir;       /* MfPortDir */
+    uint16_t id;
+    uint16_t node_id;
+    uint8_t  dir;       /* MfPortDir */
+    bool     alive;
+    uint8_t  _pad[2];
     uint32_t type_id;   /* 0 = wildcard, >0 = strict matching type */
-    float local_x;      /* relative to node (x, y) */
-    float local_y;
-    bool alive;
+    float    local_x;   /* relative to node (x, y) */
+    float    local_y;
 } MfGraphPort;
 
 typedef struct {
-    uint32_t id;
-    uint32_t from_port;
-    uint32_t to_port;
-    bool alive;
+    uint16_t id;
+    uint16_t from_port;
+    uint16_t to_port;
+    bool     alive;
+    uint8_t  _pad;
 } MfGraphEdge;
 
 typedef struct {
@@ -172,6 +174,24 @@ uint32_t mf_graph_sample_wire(float x0, float y0, float x1, float y1, float curv
 int32_t  mf_graph_hit_port(const MfNodeGraph *g, float px, float py, float radius);
 /* Hit-tests nodes (topmost / highest id wins). Returns node id or -1. */
 int32_t  mf_graph_hit_node(const MfNodeGraph *g, float px, float py);
+/* Returns exact sizeof(MfNodeGraph) from Zig side for C-ABI verification. */
+size_t   mf_graph_struct_size(void);
+
+/* Ergonomic inline C helpers (zero ABI impact) */
+static inline bool mf_ohlc_is_bullish(const MfOhlcBar *bar) {
+    return bar != NULL && bar->close >= bar->open;
+}
+
+static inline bool mf_graph_port_world_pos(const MfNodeGraph *g, uint32_t port_id, float *out_x, float *out_y) {
+    if (!g || port_id >= MF_GRAPH_MAX_PORTS) return false;
+    const MfGraphPort *p = &g->ports[port_id];
+    if (!p->alive || p->node_id >= MF_GRAPH_MAX_NODES) return false;
+    const MfGraphNode *n = &g->nodes[p->node_id];
+    if (!n->alive) return false;
+    if (out_x) *out_x = n->x + p->local_x;
+    if (out_y) *out_y = n->y + p->local_y;
+    return true;
+}
 
 #ifdef __cplusplus
 }

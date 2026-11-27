@@ -76,7 +76,6 @@ pub const Point = extern struct {
     x: f32 = 0.0,
     y: f32 = 0.0,
     width: f32 = 4.0,
-    pressure: f32 = 0.5,
 };
 
 pub const Layer = extern struct {
@@ -90,19 +89,14 @@ pub const Layer = extern struct {
 pub const Stroke = extern struct {
     point_offset: u32 = 0,
     point_count: u32 = 0,
-    tool: u32 = @intFromEnum(Tool.pen),
     color: [4]f32 = .{ 1.0, 1.0, 1.0, 1.0 },
     size: f32 = 4.0,
     opacity: f32 = 1.0,
-    min_x: f32 = 0.0,
-    min_y: f32 = 0.0,
-    max_x: f32 = 0.0,
-    max_y: f32 = 0.0,
     hidden_by_op: u32 = 0,
+    tool: u8 = @intFromEnum(Tool.pen),
     layer_idx: u8 = 0,
     filled: bool = false,
     visible: bool = false,
-    _pad: u8 = 0,
 };
 
 const UndoKind = enum(u8) {
@@ -112,14 +106,20 @@ const UndoKind = enum(u8) {
 };
 
 pub const UndoOp = extern struct {
-    stroke_idx: u32 = 0,
     group_id: u32 = 0,
     op_id: u32 = 0,
-    watermark: u32 = 0,
+    stroke_idx: u16 = 0,
+    watermark: u16 = 0,
     kind: u8 = 0,
     layer_mask: u8 = 0,
     _pad: [2]u8 = .{ 0, 0 },
 };
+
+comptime {
+    if (@sizeOf(Point) != 12) @compileError("Point must be tightly packed 12 bytes");
+    if (@sizeOf(Stroke) != 40) @compileError("Stroke must be tightly packed 40 bytes");
+    if (@sizeOf(UndoOp) != 16) @compileError("UndoOp must be tightly packed 16 bytes");
+}
 
 pub const Canvas = extern struct {
     revision: u64 = 1,
@@ -134,6 +134,7 @@ pub const Canvas = extern struct {
     undo_len: u32 = 0,
     next_op_id: u32 = 1,
     next_group_id: u32 = 1,
+    active_eraser_group: u32 = 0,
     active_point_count: u32 = 0,
     active_brush: Brush = .{},
     stab_x: f32 = 0.0,
@@ -241,6 +242,7 @@ pub fn init(canvas: *Canvas) void {
     canvas.undo_len = 0;
     canvas.next_op_id = 1;
     canvas.next_group_id = 1;
+    canvas.active_eraser_group = 0;
     canvas.active_point_count = 0;
     canvas.active_brush = defaultBrush(@intFromEnum(Tool.pen));
     canvas.stab_x = 0.0;
@@ -462,7 +464,7 @@ fn pushUndoOp(canvas: *Canvas, op: UndoOp) void {
             idx -= 1;
             const dead = canvas.undo_ops[idx];
             if (dead.kind == @intFromEnum(UndoKind.add_stroke) and
-                dead.stroke_idx + 1 == canvas.stroke_count and
+                @as(u32, dead.stroke_idx) + 1 == canvas.stroke_count and
                 !canvas.strokes[dead.stroke_idx].visible)
             {
                 const s = canvas.strokes[dead.stroke_idx];
@@ -476,7 +478,7 @@ fn pushUndoOp(canvas: *Canvas, op: UndoOp) void {
     }
 
     if (canvas.undo_len >= MAX_UNDO) {
-        // Shift left by 1 (bounded 256 * 20B = 5 KiB, rare once full)
+        // Shift left by 1 (bounded 256 * 16B = 4 KiB, rare once full)
         std.mem.copyForwards(UndoOp, canvas.undo_ops[0 .. MAX_UNDO - 1], canvas.undo_ops[1..MAX_UNDO]);
         canvas.undo_len = MAX_UNDO - 1;
         canvas.undo_cursor = canvas.undo_len;
@@ -489,6 +491,7 @@ fn pushUndoOp(canvas: *Canvas, op: UndoOp) void {
 
 pub fn undo(canvas: *Canvas) bool {
     if (!isValidCanvas(canvas) or canvas.undo_cursor == 0) return false;
+    canvas.active_eraser_group = 0;
 
     const first_op = canvas.undo_ops[canvas.undo_cursor - 1];
     const target_group = first_op.group_id;
@@ -511,7 +514,7 @@ pub fn undo(canvas: *Canvas) bool {
                 }
             },
             @intFromEnum(UndoKind.clear_batch) => {
-                const limit = @min(op.watermark, canvas.stroke_count);
+                const limit = @min(@as(u32, op.watermark), canvas.stroke_count);
                 for (0..limit) |i| {
                     if (canvas.strokes[i].hidden_by_op == op.op_id) {
                         canvas.strokes[i].visible = true;
@@ -529,6 +532,7 @@ pub fn undo(canvas: *Canvas) bool {
 
 pub fn redo(canvas: *Canvas) bool {
     if (!isValidCanvas(canvas) or canvas.undo_cursor >= canvas.undo_len) return false;
+    canvas.active_eraser_group = 0;
 
     const first_op = canvas.undo_ops[canvas.undo_cursor];
     const target_group = first_op.group_id;
@@ -552,10 +556,10 @@ pub fn redo(canvas: *Canvas) bool {
                 }
             },
             @intFromEnum(UndoKind.clear_batch) => {
-                const limit = @min(op.watermark, canvas.stroke_count);
+                const limit = @min(@as(u32, op.watermark), canvas.stroke_count);
                 for (0..limit) |i| {
                     const s = &canvas.strokes[i];
-                    if (s.visible and ((op.layer_mask & (@as(u8, 1) << @intCast(s.layer_idx))) != 0)) {
+                    if (s.visible and s.layer_idx < MAX_LAYERS and ((op.layer_mask & (@as(u8, 1) << @intCast(s.layer_idx))) != 0)) {
                         s.visible = false;
                         s.hidden_by_op = op.op_id;
                     }
@@ -573,6 +577,7 @@ pub fn clearCanvas(canvas: *Canvas) void {
     if (!isValidCanvas(canvas)) return;
     canvas.has_active = false;
     canvas.active_erasing = false;
+    canvas.active_eraser_group = 0;
     canvas.active_point_count = 0;
 
     var any_visible = false;
@@ -600,7 +605,7 @@ pub fn clearCanvas(canvas: *Canvas) void {
         .stroke_idx = 0,
         .group_id = group_id,
         .op_id = op_id,
-        .watermark = canvas.stroke_count,
+        .watermark = @intCast(canvas.stroke_count),
         .kind = @intFromEnum(UndoKind.clear_batch),
         .layer_mask = 0xFF,
     });
@@ -664,7 +669,7 @@ pub fn layerClear(canvas: *Canvas, idx: u32) bool {
         .stroke_idx = 0,
         .group_id = group_id,
         .op_id = op_id,
-        .watermark = canvas.stroke_count,
+        .watermark = @intCast(canvas.stroke_count),
         .kind = @intFromEnum(UndoKind.clear_batch),
         .layer_mask = mask,
     });
@@ -690,24 +695,25 @@ pub fn strokeBegin(
     if (brush.tool == @intFromEnum(Tool.pan)) return false;
 
     const layer_idx = brush.layer_idx;
+    if (canvas.layers[layer_idx].locked) return false;
+
     if (layer_idx + 1 > canvas.layer_count) {
         canvas.layer_count = layer_idx + 1;
     }
     canvas.active_layer = layer_idx;
 
-    if (canvas.layers[layer_idx].locked) return false;
+    // Commit any lingering active stroke so nothing is dropped (even when switching to eraser)
+    if (canvas.has_active) {
+        _ = strokeEnd(canvas);
+    }
 
     if (brush.tool == @intFromEnum(Tool.eraser)) {
         canvas.active_brush = brush;
         canvas.active_erasing = true;
+        canvas.active_eraser_group = 0;
         canvas.has_active = false;
-        _ = eraseAt(canvas, world_x, world_y, @max(1.0, brush.size * 0.5));
+        _ = eraseAtWithGroup(canvas, world_x, world_y, @max(1.0, brush.size * 0.5), &canvas.active_eraser_group);
         return true;
-    }
-
-    // Commit any lingering active stroke so nothing is dropped
-    if (canvas.has_active) {
-        _ = strokeEnd(canvas);
     }
 
     const p0: f32 = if (math.isFinite(pressure_in) and pressure_in > 0.0)
@@ -721,7 +727,6 @@ pub fn strokeBegin(
         .x = world_x,
         .y = world_y,
         .width = w0,
-        .pressure = p0,
     };
     canvas.active_point_count = 1;
     canvas.stab_x = world_x;
@@ -731,6 +736,7 @@ pub fn strokeBegin(
     canvas.smooth_pressure = p0;
     canvas.has_active = true;
     canvas.active_erasing = false;
+    canvas.active_eraser_group = 0;
     canvas.revision += 1;
     return true;
 }
@@ -746,7 +752,7 @@ pub fn strokePoint(
     if (!math.isFinite(world_x) or !math.isFinite(world_y)) return false;
 
     if (canvas.active_erasing) {
-        _ = eraseAt(canvas, world_x, world_y, @max(1.0, canvas.active_brush.size * 0.5));
+        _ = eraseAtWithGroup(canvas, world_x, world_y, @max(1.0, canvas.active_brush.size * 0.5), &canvas.active_eraser_group);
         return true;
     }
 
@@ -784,7 +790,6 @@ pub fn strokePoint(
             .x = ex,
             .y = ey,
             .width = brush.size,
-            .pressure = 1.0,
         };
         canvas.active_point_count = 2;
         canvas.last_raw_x = ex;
@@ -834,7 +839,6 @@ pub fn strokePoint(
         .x = canvas.stab_x,
         .y = canvas.stab_y,
         .width = w,
-        .pressure = canvas.smooth_pressure,
     };
     canvas.active_point_count += 1;
     canvas.revision += 1;
@@ -872,6 +876,7 @@ pub fn strokeEnd(canvas: *Canvas) bool {
 
     if (canvas.active_erasing) {
         canvas.active_erasing = false;
+        canvas.active_eraser_group = 0;
         return true;
     }
 
@@ -893,7 +898,6 @@ pub fn strokeEnd(canvas: *Canvas) bool {
                 .x = lerpF32(last.x, canvas.last_raw_x, 0.7),
                 .y = lerpF32(last.y, canvas.last_raw_y, 0.7),
                 .width = last.width,
-                .pressure = last.pressure,
             };
             canvas.active_point_count += 1;
         }
@@ -906,7 +910,7 @@ pub fn strokeEnd(canvas: *Canvas) bool {
             idx -= 1;
             const dead = canvas.undo_ops[idx];
             if (dead.kind == @intFromEnum(UndoKind.add_stroke) and
-                dead.stroke_idx + 1 == canvas.stroke_count and
+                @as(u32, dead.stroke_idx) + 1 == canvas.stroke_count and
                 !canvas.strokes[dead.stroke_idx].visible)
             {
                 const s = canvas.strokes[dead.stroke_idx];
@@ -946,15 +950,11 @@ pub fn strokeEnd(canvas: *Canvas) bool {
     canvas.strokes[sidx] = .{
         .point_offset = pt_offset,
         .point_count = copy_n,
-        .tool = brush.tool,
         .color = brush.color,
         .size = brush.size,
         .opacity = brush.opacity,
-        .min_x = aabb[0],
-        .min_y = aabb[1],
-        .max_x = aabb[2],
-        .max_y = aabb[3],
         .hidden_by_op = 0,
+        .tool = @intCast(brush.tool),
         .layer_idx = brush.layer_idx,
         .filled = brush.filled,
         .visible = true,
@@ -971,10 +971,10 @@ pub fn strokeEnd(canvas: *Canvas) bool {
     canvas.next_group_id += 1;
 
     pushUndoOp(canvas, .{
-        .stroke_idx = sidx,
+        .stroke_idx = @intCast(sidx),
         .group_id = group_id,
         .op_id = op_id,
-        .watermark = canvas.stroke_count,
+        .watermark = @intCast(canvas.stroke_count),
         .kind = @intFromEnum(UndoKind.add_stroke),
         .layer_mask = @as(u8, 1) << @intCast(brush.layer_idx),
     });
@@ -1002,10 +1002,11 @@ fn distSqPointToSegment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) f3
     return dx * dx + dy * dy;
 }
 
-fn hitTestStroke(canvas: *const Canvas, s: *const Stroke, wx: f32, wy: f32, radius: f32) bool {
-    // Fast world-space AABB reject
-    if (wx + radius < s.min_x or wx - radius > s.max_x or
-        wy + radius < s.min_y or wy - radius > s.max_y)
+fn hitTestStroke(canvas: *const Canvas, stroke_idx: usize, wx: f32, wy: f32, radius: f32) bool {
+    const s = &canvas.strokes[stroke_idx];
+    // Fast world-space AABB reject using SoA AABB arrays
+    if (wx + radius < canvas.aabb_min_x[stroke_idx] or wx - radius > canvas.aabb_max_x[stroke_idx] or
+        wy + radius < canvas.aabb_min_y[stroke_idx] or wy - radius > canvas.aabb_max_y[stroke_idx])
     {
         return false;
     }
@@ -1020,7 +1021,7 @@ fn hitTestStroke(canvas: *const Canvas, s: *const Stroke, wx: f32, wy: f32, radi
         return dx * dx + dy * dy <= r * r;
     }
 
-    if (s.tool == @intFromEnum(Tool.rect)) {
+    if (@as(u32, s.tool) == @intFromEnum(Tool.rect)) {
         const x0 = @min(pts[0].x, pts[1].x);
         const y0 = @min(pts[0].y, pts[1].y);
         const x1 = @max(pts[0].x, pts[1].x);
@@ -1036,7 +1037,7 @@ fn hitTestStroke(canvas: *const Canvas, s: *const Stroke, wx: f32, wy: f32, radi
             distSqPointToSegment(wx, wy, x0, y1, x0, y0) <= thr2;
     }
 
-    if (s.tool == @intFromEnum(Tool.ellipse)) {
+    if (@as(u32, s.tool) == @intFromEnum(Tool.ellipse)) {
         const cx = (pts[0].x + pts[1].x) * 0.5;
         const cy = (pts[0].y + pts[1].y) * 0.5;
         const rx = @abs(pts[1].x - pts[0].x) * 0.5;
@@ -1071,7 +1072,7 @@ fn hitTestStroke(canvas: *const Canvas, s: *const Stroke, wx: f32, wy: f32, radi
     return false;
 }
 
-pub fn eraseAt(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32) u32 {
+fn eraseAtWithGroup(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32, group_id_ptr: *u32) u32 {
     if (!isValidCanvas(canvas)) return 0;
     if (!math.isFinite(world_x) or !math.isFinite(world_y)) return 0;
     const radius = clampF32(finiteOr(radius_in, 8.0), 0.5, 512.0);
@@ -1080,15 +1081,14 @@ pub fn eraseAt(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32) u32 
     if (canvas.layers[active].locked or !canvas.layers[active].visible) return 0;
 
     var erased: u32 = 0;
-    var group_id: u32 = 0;
 
     for (0..canvas.stroke_count) |i| {
         var s = &canvas.strokes[i];
         if (!s.visible or s.layer_idx != active) continue;
-        if (!hitTestStroke(canvas, s, world_x, world_y, radius)) continue;
+        if (!hitTestStroke(canvas, i, world_x, world_y, radius)) continue;
 
-        if (group_id == 0) {
-            group_id = canvas.next_group_id;
+        if (group_id_ptr.* == 0) {
+            group_id_ptr.* = canvas.next_group_id;
             canvas.next_group_id += 1;
         }
         const op_id = canvas.next_op_id;
@@ -1098,9 +1098,9 @@ pub fn eraseAt(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32) u32 
         s.hidden_by_op = op_id;
         pushUndoOp(canvas, .{
             .stroke_idx = @intCast(i),
-            .group_id = group_id,
+            .group_id = group_id_ptr.*,
             .op_id = op_id,
-            .watermark = canvas.stroke_count,
+            .watermark = @intCast(canvas.stroke_count),
             .kind = @intFromEnum(UndoKind.erase_stroke),
             .layer_mask = @as(u8, 1) << @intCast(active),
         });
@@ -1111,6 +1111,11 @@ pub fn eraseAt(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32) u32 
         canvas.revision += 1;
     }
     return erased;
+}
+
+pub fn eraseAt(canvas: *Canvas, world_x: f32, world_y: f32, radius_in: f32) u32 {
+    var group_id: u32 = 0;
+    return eraseAtWithGroup(canvas, world_x, world_y, radius_in, &group_id);
 }
 
 // =========================================================================
@@ -1243,132 +1248,161 @@ const MeshBuilder = struct {
         }
     }
 
+    /// Streaming 3-point sliding-window antialiased ribbon builder (O(1) stack, unlimited subdivided points).
+    const RibbonStreamer = struct {
+        mb: *MeshBuilder,
+        feather: f32,
+        col: [4]f32,
+        p0: ScreenPt = undefined,
+        p1: ScreenPt = undefined,
+        last_pushed: ScreenPt = undefined,
+        has_p0: bool = false,
+        has_p1: bool = false,
+        prev_ol: u32 = 0,
+        prev_il: u32 = 0,
+        prev_ir: u32 = 0,
+        prev_or: u32 = 0,
+        has_prev_ring: bool = false,
+        end_tx: f32 = 1.0,
+        end_ty: f32 = 0.0,
+        end_nx: f32 = 0.0,
+        end_ny: f32 = 1.0,
+
+        fn emitRing(self: *RibbonStreamer, p: ScreenPt, tx: f32, ty: f32, miter_scale: f32) void {
+            const nx = -ty;
+            const ny = tx;
+            self.end_tx = tx;
+            self.end_ty = ty;
+            self.end_nx = nx;
+            self.end_ny = ny;
+
+            const hw_in = @max(0.35, p.hw) * miter_scale;
+            const hw_out = hw_in + self.feather * miter_scale;
+
+            const ol = self.mb.addVert(p.x + nx * hw_out, p.y + ny * hw_out, 0.0, self.col) orelse return;
+            const il = self.mb.addVert(p.x + nx * hw_in, p.y + ny * hw_in, 1.0, self.col) orelse return;
+            const ir = self.mb.addVert(p.x - nx * hw_in, p.y - ny * hw_in, 1.0, self.col) orelse return;
+            const or_ = self.mb.addVert(p.x - nx * hw_out, p.y - ny * hw_out, 0.0, self.col) orelse return;
+
+            if (self.has_prev_ring) {
+                self.mb.addQuad(self.prev_ol, self.prev_il, il, ol);
+                self.mb.addQuad(self.prev_il, self.prev_ir, ir, il);
+                self.mb.addQuad(self.prev_ir, self.prev_or, or_, ir);
+            }
+            self.prev_ol = ol;
+            self.prev_il = il;
+            self.prev_ir = ir;
+            self.prev_or = or_;
+            self.has_prev_ring = true;
+        }
+
+        fn push(self: *RibbonStreamer, pt: ScreenPt, force: bool) void {
+            if (self.mb.truncated) return;
+            if (!self.has_p0) {
+                self.p0 = pt;
+                self.last_pushed = pt;
+                self.has_p0 = true;
+                return;
+            }
+            const dx_last = pt.x - self.last_pushed.x;
+            const dy_last = pt.y - self.last_pushed.y;
+            const d2_last = dx_last * dx_last + dy_last * dy_last;
+            if (!force and d2_last < 0.04) return;
+            if (d2_last <= 1e-8) {
+                if (self.has_p1) self.p1.hw = pt.hw;
+                return;
+            }
+            self.last_pushed = pt;
+
+            if (!self.has_p1) {
+                const dx = pt.x - self.p0.x;
+                const dy = pt.y - self.p0.y;
+                const d = @sqrt(dx * dx + dy * dy);
+                if (d <= 1e-4) return;
+                const stx = dx / d;
+                const sty = dy / d;
+                const snx = -sty;
+                const sny = stx;
+                self.mb.emitHalfCap(self.p0.x, self.p0.y, snx, sny, -stx, -sty, self.p0.hw, self.feather, self.col);
+                if (self.mb.truncated) return;
+                self.emitRing(self.p0, stx, sty, 1.0);
+                self.p1 = pt;
+                self.has_p1 = true;
+                return;
+            }
+
+            // Emit interior join ring at self.p1 using (self.p0, self.p1, pt)
+            const dx0 = self.p1.x - self.p0.x;
+            const dy0 = self.p1.y - self.p0.y;
+            const l0 = @sqrt(dx0 * dx0 + dy0 * dy0);
+            const dx1 = pt.x - self.p1.x;
+            const dy1 = pt.y - self.p1.y;
+            const l1 = @sqrt(dx1 * dx1 + dy1 * dy1);
+
+            var tx = self.end_tx;
+            var ty = self.end_ty;
+            var miter_scale: f32 = 1.0;
+            if (l0 > 1e-4 and l1 > 1e-4) {
+                const t0x = dx0 / l0;
+                const t0y = dy0 / l0;
+                const t1x = dx1 / l1;
+                const t1y = dy1 / l1;
+                const bx = t0x + t1x;
+                const by = t0y + t1y;
+                const bl = @sqrt(bx * bx + by * by);
+                if (bl > 1e-3) {
+                    tx = bx / bl;
+                    ty = by / bl;
+                    const dot = clampF32(t0x * tx + t0y * ty, 0.45, 1.0);
+                    miter_scale = @min(1.65, 1.0 / dot);
+                } else {
+                    tx = t1x;
+                    ty = t1y;
+                }
+            } else if (l1 > 1e-4) {
+                tx = dx1 / l1;
+                ty = dy1 / l1;
+            } else if (l0 > 1e-4) {
+                tx = dx0 / l0;
+                ty = dy0 / l0;
+            }
+
+            self.emitRing(self.p1, tx, ty, miter_scale);
+            self.p0 = self.p1;
+            self.p1 = pt;
+        }
+
+        fn finish(self: *RibbonStreamer) void {
+            if (!self.has_p0 or self.mb.truncated) return;
+            if (!self.has_p1) {
+                self.mb.emitDisc(self.p0.x, self.p0.y, self.p0.hw, self.feather, self.col);
+                return;
+            }
+            const dx = self.p1.x - self.p0.x;
+            const dy = self.p1.y - self.p0.y;
+            const d = @sqrt(dx * dx + dy * dy);
+            var tx = self.end_tx;
+            var ty = self.end_ty;
+            if (d > 1e-4) {
+                tx = dx / d;
+                ty = dy / d;
+            }
+            self.emitRing(self.p1, tx, ty, 1.0);
+            if (!self.mb.truncated) {
+                self.mb.emitHalfCap(self.p1.x, self.p1.y, self.end_nx, self.end_ny, self.end_tx, self.end_ty, self.p1.hw, self.feather, self.col);
+            }
+        }
+    };
+
     /// Emits a zero-overdraw continuous variable-width antialiased triangle ribbon with round caps.
     fn emitRibbon(self: *MeshBuilder, spine: []const ScreenPt, feather: f32, col: [4]f32) void {
         if (spine.len == 0) return;
-        if (spine.len == 1) {
-            self.emitDisc(spine[0].x, spine[0].y, spine[0].hw, feather, col);
-            return;
-        }
-
-        // First segment tangent for start cap
-        var start_tx: f32 = 1.0;
-        var start_ty: f32 = 0.0;
-        var start_nx: f32 = 0.0;
-        var start_ny: f32 = 1.0;
-        var found_dir = false;
-        for (0..spine.len - 1) |i| {
-            const dx = spine[i + 1].x - spine[i].x;
-            const dy = spine[i + 1].y - spine[i].y;
-            const d = @sqrt(dx * dx + dy * dy);
-            if (d > 1e-4) {
-                start_tx = dx / d;
-                start_ty = dy / d;
-                start_nx = -start_ty;
-                start_ny = start_tx;
-                found_dir = true;
-                break;
-            }
-        }
-        if (!found_dir) {
-            self.emitDisc(spine[0].x, spine[0].y, spine[0].hw, feather, col);
-            return;
-        }
-
-        self.emitHalfCap(spine[0].x, spine[0].y, start_nx, start_ny, -start_tx, -start_ty, spine[0].hw, feather, col);
-
-        var prev_ol: u32 = 0;
-        var prev_il: u32 = 0;
-        var prev_ir: u32 = 0;
-        var prev_or: u32 = 0;
-        var has_prev = false;
-
-        var end_tx = start_tx;
-        var end_ty = start_ty;
-        var end_nx = start_nx;
-        var end_ny = start_ny;
-
-        for (0..spine.len) |i| {
-            const p = spine[i];
-            var tx: f32 = end_tx;
-            var ty: f32 = end_ty;
-            var miter_scale: f32 = 1.0;
-
-            if (i == 0) {
-                tx = start_tx;
-                ty = start_ty;
-            } else if (i + 1 == spine.len) {
-                const dx = p.x - spine[i - 1].x;
-                const dy = p.y - spine[i - 1].y;
-                const d = @sqrt(dx * dx + dy * dy);
-                if (d > 1e-4) {
-                    tx = dx / d;
-                    ty = dy / d;
-                }
-            } else {
-                const dx0 = p.x - spine[i - 1].x;
-                const dy0 = p.y - spine[i - 1].y;
-                const l0 = @sqrt(dx0 * dx0 + dy0 * dy0);
-                const dx1 = spine[i + 1].x - p.x;
-                const dy1 = spine[i + 1].y - p.y;
-                const l1 = @sqrt(dx1 * dx1 + dy1 * dy1);
-
-                if (l0 > 1e-4 and l1 > 1e-4) {
-                    const t0x = dx0 / l0;
-                    const t0y = dy0 / l0;
-                    const t1x = dx1 / l1;
-                    const t1y = dy1 / l1;
-                    const bx = t0x + t1x;
-                    const by = t0y + t1y;
-                    const bl = @sqrt(bx * bx + by * by);
-                    if (bl > 1e-3) {
-                        tx = bx / bl;
-                        ty = by / bl;
-                        const dot = clampF32(t0x * tx + t0y * ty, 0.45, 1.0);
-                        miter_scale = @min(1.65, 1.0 / dot);
-                    } else {
-                        tx = t1x;
-                        ty = t1y;
-                    }
-                } else if (l1 > 1e-4) {
-                    tx = dx1 / l1;
-                    ty = dy1 / l1;
-                } else if (l0 > 1e-4) {
-                    tx = dx0 / l0;
-                    ty = dy0 / l0;
-                }
-            }
-
-            const nx = -ty;
-            const ny = tx;
-            end_tx = tx;
-            end_ty = ty;
-            end_nx = nx;
-            end_ny = ny;
-
-            const hw_in = @max(0.35, p.hw) * miter_scale;
-            const hw_out = hw_in + feather * miter_scale;
-
-            const ol = self.addVert(p.x + nx * hw_out, p.y + ny * hw_out, 0.0, col) orelse return;
-            const il = self.addVert(p.x + nx * hw_in, p.y + ny * hw_in, 1.0, col) orelse return;
-            const ir = self.addVert(p.x - nx * hw_in, p.y - ny * hw_in, 1.0, col) orelse return;
-            const or_ = self.addVert(p.x - nx * hw_out, p.y - ny * hw_out, 0.0, col) orelse return;
-
-            if (has_prev) {
-                self.addQuad(prev_ol, prev_il, il, ol);
-                self.addQuad(prev_il, prev_ir, ir, il);
-                self.addQuad(prev_ir, prev_or, or_, ir);
-            }
-            prev_ol = ol;
-            prev_il = il;
-            prev_ir = ir;
-            prev_or = or_;
-            has_prev = true;
+        var rs = RibbonStreamer{ .mb = self, .feather = feather, .col = col };
+        for (spine, 0..) |pt, i| {
+            rs.push(pt, i + 1 == spine.len);
             if (self.truncated) return;
         }
-
-        const last = spine[spine.len - 1];
-        self.emitHalfCap(last.x, last.y, end_nx, end_ny, end_tx, end_ty, last.hw, feather, col);
+        rs.finish();
     }
 
     fn emitFilledRect(self: *MeshBuilder, x0: f32, y0: f32, x1: f32, y1: f32, feather: f32, col: [4]f32) void {
@@ -1606,7 +1640,6 @@ fn tessellateStrokeGeometry(
     cam: Camera,
     vp_cx: f32,
     vp_cy: f32,
-    spine_buf: []ScreenPt,
 ) void {
     if (pts.len == 0 or mb.truncated) return;
 
@@ -1681,18 +1714,28 @@ fn tessellateStrokeGeometry(
         return;
     }
 
-    // Freehand Catmull-Rom spline smoothing into stack scratch buffer (0 heap!)
-    var out_n: usize = 0;
+    // Freehand Catmull-Rom spline smoothing streamed directly to GPU ribbon vertices (0 heap, O(1) stack!)
     const is_glow = (tool == @intFromEnum(Tool.glow_brush));
     const core_mul: f32 = if (is_glow) 0.62 else 1.0;
+    const n = pts.len;
 
-    if (out_n < spine_buf.len) {
-        spine_buf[out_n] = .{ .x = p0x, .y = p0y, .hw = @max(0.45, hw0 * core_mul) };
-        out_n += 1;
+    var ribbon_feather: f32 = feather;
+    if (is_glow) {
+        var hw_sum: f32 = 0.0;
+        for (pts) |pt| {
+            hw_sum += pt.width * 0.5 * zoom;
+        }
+        const avg_hw = hw_sum / @as(f32, @floatFromInt(n));
+        ribbon_feather = @max(3.5, avg_hw * 1.45);
     }
 
-    var hw_sum: f32 = hw0;
-    const n = pts.len;
+    var rs = MeshBuilder.RibbonStreamer{
+        .mb = mb,
+        .feather = ribbon_feather,
+        .col = col,
+    };
+    rs.push(.{ .x = p0x, .y = p0y, .hw = @max(0.45, hw0 * core_mul) }, true);
+
     for (0..n - 1) |i| {
         const a = pts[if (i == 0) 0 else i - 1];
         const b = pts[i];
@@ -1710,7 +1753,6 @@ fn tessellateStrokeGeometry(
 
         const hw_b = @max(0.45, b.width * 0.5 * zoom * core_mul);
         const hw_c = @max(0.45, c.width * 0.5 * zoom * core_mul);
-        hw_sum += c.width * 0.5 * zoom;
 
         const seg_len = @sqrt((cx_ - bx) * (cx_ - bx) + (cy_ - by) * (cy_ - by));
         if (seg_len < 0.25 and i + 2 < n) continue;
@@ -1721,25 +1763,17 @@ fn tessellateStrokeGeometry(
             1;
 
         for (1..subs + 1) |s_step| {
-            if (out_n >= spine_buf.len) break;
             const t = @as(f32, @floatFromInt(s_step)) / @as(f32, @floatFromInt(subs));
             const sx = if (subs == 1) cx_ else catmullRom(ax, bx, cx_, dx_, t);
             const sy = if (subs == 1) cy_ else catmullRom(ay, by, cy_, dy_, t);
             const shw = lerpF32(hw_b, hw_c, t);
-            const prev = spine_buf[out_n - 1];
-            const ddx = sx - prev.x;
-            const ddy = sy - prev.y;
-            if (ddx * ddx + ddy * ddy >= 0.04 or (i + 2 == n and s_step == subs)) {
-                spine_buf[out_n] = .{ .x = sx, .y = sy, .hw = shw };
-                out_n += 1;
-            }
+            const is_final = (i + 2 == n and s_step == subs);
+            rs.push(.{ .x = sx, .y = sy, .hw = shw }, is_final);
+            if (mb.truncated) return;
         }
-        if (out_n >= spine_buf.len) break;
     }
 
-    const avg_hw = hw_sum / @as(f32, @floatFromInt(n));
-    const ribbon_feather: f32 = if (is_glow) @max(3.5, avg_hw * 1.45) else feather;
-    mb.emitRibbon(spine_buf[0..out_n], ribbon_feather, col);
+    rs.finish();
 }
 
 pub const TessellateResult = struct {
@@ -1769,11 +1803,13 @@ pub fn tessellateVisible(
     const vp_cy = vp_y + vp_h * 0.5;
     const half_world_w = (vp_w * 0.5) / zoom;
     const half_world_h = (vp_h * 0.5) / zoom;
+    // Account for screen-space AA feather / arrowhead margin at low zoom
+    const margin_world = 4.0 / zoom;
 
-    const vp_min_x = cam.pan_x - half_world_w;
-    const vp_max_x = cam.pan_x + half_world_w;
-    const vp_min_y = cam.pan_y - half_world_h;
-    const vp_max_y = cam.pan_y + half_world_h;
+    const vp_min_x = cam.pan_x - half_world_w - margin_world;
+    const vp_max_x = cam.pan_x + half_world_w + margin_world;
+    const vp_min_y = cam.pan_y - half_world_h - margin_world;
+    const vp_max_y = cam.pan_y + half_world_h + margin_world;
 
     // 4-wide NEON SIMD AABB frustum culling across all stored strokes
     var in_frustum: [MAX_STROKES]u8 = @splat(0);
@@ -1814,7 +1850,6 @@ pub fn tessellateVisible(
         .indices = out_indices,
     };
 
-    var spine_buf: [ACTIVE_MAX_POINTS]ScreenPt = undefined;
     var culled: u32 = 0;
 
     // Render layers back-to-front (0 .. MAX_LAYERS-1)
@@ -1833,7 +1868,7 @@ pub fn tessellateVisible(
             const pts = canvas.points[s.point_offset .. s.point_offset + s.point_count];
             tessellateStrokeGeometry(
                 &mb,
-                s.tool,
+                @as(u32, s.tool),
                 s.color,
                 s.opacity,
                 layer.opacity,
@@ -1843,7 +1878,6 @@ pub fn tessellateVisible(
                 cam,
                 vp_cx,
                 vp_cy,
-                &spine_buf,
             );
             if (mb.truncated) break;
         }
@@ -1869,7 +1903,6 @@ pub fn tessellateVisible(
                 cam,
                 vp_cx,
                 vp_cy,
-                &spine_buf,
             );
         }
     }
@@ -1890,8 +1923,13 @@ const SvgWriter = struct {
     buf: []u8,
     pos: usize = 0,
     overflow: bool = false,
+    count_only: bool = false,
 
     fn writeBytes(self: *SvgWriter, s: []const u8) void {
+        if (self.count_only) {
+            self.pos += s.len;
+            return;
+        }
         if (self.overflow or self.buf.len == 0) return;
         const max_usable = self.buf.len - 1; // keep 1 byte for NUL terminator
         if (self.pos + s.len > max_usable) {
@@ -1967,6 +2005,7 @@ const SvgWriter = struct {
     }
 
     fn finish(self: *SvgWriter) bool {
+        if (self.count_only) return false;
         if (self.buf.len > 0) {
             self.buf[@min(self.pos, self.buf.len - 1)] = 0;
         }
@@ -1974,10 +2013,10 @@ const SvgWriter = struct {
     }
 };
 
-pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
+fn exportSvgInternal(canvas: *const Canvas, out_buf: []u8, count_only: bool, out_len: ?*usize) bool {
     if (out_len) |ol| ol.* = 0;
-    if (!isValidCanvas(canvas) or out_buf.len < 2) {
-        if (out_buf.len > 0) out_buf[0] = 0;
+    if (!isValidCanvas(canvas) or (!count_only and out_buf.len < 2)) {
+        if (!count_only and out_buf.len > 0) out_buf[0] = 0;
         return false;
     }
 
@@ -1991,13 +2030,17 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
     const sc = @min(@as(usize, canvas.stroke_count), MAX_STROKES);
     for (0..sc) |i| {
         const s = &canvas.strokes[i];
-        if (!s.visible) continue;
+        if (!s.visible or s.layer_idx >= MAX_LAYERS) continue;
         if (!canvas.layers[s.layer_idx].visible) continue;
         any = true;
-        if (s.min_x < min_x) min_x = s.min_x;
-        if (s.min_y < min_y) min_y = s.min_y;
-        if (s.max_x > max_x) max_x = s.max_x;
-        if (s.max_y > max_y) max_y = s.max_y;
+        const s_min_x = canvas.aabb_min_x[i];
+        const s_min_y = canvas.aabb_min_y[i];
+        const s_max_x = canvas.aabb_max_x[i];
+        const s_max_y = canvas.aabb_max_y[i];
+        if (s_min_x < min_x) min_x = s_min_x;
+        if (s_min_y < min_y) min_y = s_min_y;
+        if (s_max_x > max_x) max_x = s_max_x;
+        if (s_max_y > max_y) max_y = s_max_y;
     }
 
     const vb_x: f32 = if (any) min_x - 24.0 else 0.0;
@@ -2005,7 +2048,7 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
     const vb_w: f32 = if (any) @max(64.0, (max_x - min_x) + 48.0) else 800.0;
     const vb_h: f32 = if (any) @max(64.0, (max_y - min_y) + 48.0) else 600.0;
 
-    var w = SvgWriter{ .buf = out_buf };
+    var w = SvgWriter{ .buf = out_buf, .count_only = count_only };
     w.writeBytes("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"");
     w.writeFloat2(vb_x);
     w.writeByte(' ');
@@ -2063,7 +2106,7 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
                 continue;
             }
 
-            switch (s.tool) {
+            switch (@as(u32, s.tool)) {
                 @intFromEnum(Tool.line) => {
                     w.writeBytes("    <line x1=\"");
                     w.writeFloat2(pts[0].x);
@@ -2143,14 +2186,27 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
                     const dx = pts[1].x - pts[0].x;
                     const dy = pts[1].y - pts[0].y;
                     const len = @sqrt(dx * dx + dy * dy);
+                    var shaft_x2 = pts[1].x;
+                    var shaft_y2 = pts[1].y;
+                    var tx: f32 = 1.0;
+                    var ty: f32 = 0.0;
+                    var hl: f32 = 0.0;
+                    if (len > 1.0) {
+                        tx = dx / len;
+                        ty = dy / len;
+                        hl = @min(len * 0.45, @max(10.0, s.size * 2.6));
+                        // Pull shaft end slightly back inside the arrowhead so round cap doesn't poke past the tip
+                        shaft_x2 = pts[1].x - tx * (hl * 0.72);
+                        shaft_y2 = pts[1].y - ty * (hl * 0.72);
+                    }
                     w.writeBytes("    <line x1=\"");
                     w.writeFloat2(pts[0].x);
                     w.writeBytes("\" y1=\"");
                     w.writeFloat2(pts[0].y);
                     w.writeBytes("\" x2=\"");
-                    w.writeFloat2(pts[1].x);
+                    w.writeFloat2(shaft_x2);
                     w.writeBytes("\" y2=\"");
-                    w.writeFloat2(pts[1].y);
+                    w.writeFloat2(shaft_y2);
                     w.writeBytes("\" stroke=\"");
                     w.writeHexColor(s.color);
                     w.writeBytes("\" stroke-width=\"");
@@ -2159,11 +2215,8 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
                     w.writeFloat2(op);
                     w.writeBytes("\" stroke-linecap=\"round\"/>\n");
                     if (len > 1.0) {
-                        const tx = dx / len;
-                        const ty = dy / len;
                         const nx = -ty;
                         const ny = tx;
-                        const hl = @min(len * 0.45, @max(10.0, s.size * 2.6));
                         const hhw = @max(s.size * 1.2, hl * 0.52);
                         const bx = pts[1].x - tx * hl;
                         const by = pts[1].y - ty * hl;
@@ -2235,6 +2288,16 @@ pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
     const ok = w.finish();
     if (out_len) |ol| ol.* = w.pos;
     return ok;
+}
+
+pub fn exportSvg(canvas: *const Canvas, out_buf: []u8, out_len: ?*usize) bool {
+    return exportSvgInternal(canvas, out_buf, false, out_len);
+}
+
+pub fn exportSvgSize(canvas: *const Canvas) usize {
+    var req: usize = 0;
+    _ = exportSvgInternal(canvas, &.{}, true, &req);
+    return req;
 }
 
 // =========================================================================
@@ -2650,7 +2713,11 @@ export fn mf_canvas_export_svg(
 ) bool {
     if (out_len) |ol| ol.* = 0;
     const c = canvas orelse return false;
-    const bp = out_buf orelse return false;
+    if (out_buf == null) {
+        if (out_len) |ol| ol.* = exportSvgSize(c);
+        return false;
+    }
+    const bp = out_buf.?;
     if (cap == 0) return false;
     return exportSvg(c, bp[0..cap], out_len);
 }
@@ -3083,4 +3150,88 @@ test "500-stroke tessellation benchmark" {
         last_res.index_count / 3,
         last_res.culled_strokes,
     });
+}
+
+test "Regression: locked-layer immutability, atomic eraser drag undo, streaming ribbon >4096 pts & SVG dry-run" {
+    const c = create() orelse return error.OutOfMemory;
+    defer destroy(c);
+
+    // 1. Compact memory layout verification
+    try std.testing.expectEqual(@as(usize, 12), @sizeOf(Point));
+    try std.testing.expectEqual(@as(usize, 40), @sizeOf(Stroke));
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(UndoOp));
+
+    // 2. Locked layer rejects strokeBegin BEFORE mutating layer_count or active_layer
+    try std.testing.expect(layerSet(c, 5, "Locked5", true, true, 1.0));
+    c.layer_count = 3;
+    c.active_layer = 1;
+    var lb = defaultBrush(@intFromEnum(Tool.pen));
+    lb.layer_idx = 5;
+    try std.testing.expect(!strokeBegin(c, 0, 0, 1.0, lb));
+    try std.testing.expectEqual(@as(u32, 3), c.layer_count);
+    try std.testing.expectEqual(@as(u32, 1), c.active_layer);
+
+    // 3. Switching from active stroke directly to eraser commits lingering stroke,
+    //    and a multi-point eraser drag undoes atomically in ONE undo step!
+    init(c);
+    const line_b = defaultBrush(@intFromEnum(Tool.line));
+    try std.testing.expect(strokeBegin(c, 0, 0, 1.0, line_b));
+    try std.testing.expect(strokePoint(c, 100, 0, 1.0, false));
+    try std.testing.expect(strokeEnd(c));
+    try std.testing.expect(strokeBegin(c, 0, 60, 1.0, line_b));
+    try std.testing.expect(strokePoint(c, 100, 60, 1.0, false));
+    try std.testing.expect(strokeEnd(c));
+    // Start a third stroke WITHOUT calling strokeEnd, then switch to eraser
+    try std.testing.expect(strokeBegin(c, 0, 120, 1.0, line_b));
+    try std.testing.expect(strokePoint(c, 100, 120, 1.0, false));
+    var er_b = defaultBrush(@intFromEnum(Tool.eraser));
+    er_b.size = 20.0;
+    try std.testing.expect(strokeBegin(c, 50, 0, 1.0, er_b)); // commits line 3, erases line 1
+    try std.testing.expect(strokePoint(c, 50, 60, 1.0, false)); // erases line 2 in same group
+    try std.testing.expect(strokeEnd(c));
+    try std.testing.expectEqual(@as(u32, 1), visibleStrokeCount(c)); // line 3 survived!
+    try std.testing.expect(undo(c)); // restores BOTH line 1 and line 2 in one shot!
+    try std.testing.expectEqual(@as(u32, 3), visibleStrokeCount(c));
+
+    // 4. Long freehand stroke (> 4096 subdivided spine points) streams without truncating at 4096
+    init(c);
+    var pen = defaultBrush(@intFromEnum(Tool.pen));
+    pen.smoothing = 0.0;
+    try std.testing.expect(strokeBegin(c, 0, 0, 0.8, pen));
+    for (1..1200) |k| {
+        const fk = @as(f32, @floatFromInt(k));
+        _ = strokePoint(c, fk * 18.0, @sin(fk * 0.25) * 40.0, 0.8, false);
+    }
+    try std.testing.expect(strokeEnd(c));
+    const big_v = try std.heap.page_allocator.alloc(CanvasVert, 65536);
+    defer std.heap.page_allocator.free(big_v);
+    const big_i = try std.heap.page_allocator.alloc(u32, 131072);
+    defer std.heap.page_allocator.free(big_i);
+    const tr_long = tessellateVisible(c, 0, 0, 40000, 1000, big_v, big_i);
+    try std.testing.expect(tr_long.valid);
+    // 1199 segments * ~3 subdivisions * 4 verts/ring > 14,000 verts (old 4096 spine cap would stall near ~16,400)
+    // Verify last vertex reaches near the tail of the stroke (~21,500 px right of start)
+    var max_vx: f32 = -1e9;
+    for (0..tr_long.vert_count) |vi| {
+        if (big_v[vi].pos[0] > max_vx) max_vx = big_v[vi].pos[0];
+    }
+    try std.testing.expect(max_vx > 40000.0); // vp_cx=20000 + 21500 = ~41500
+
+    // 5. SVG dry-run size query & arrow shaft pullback
+    init(c);
+    const arr_b = defaultBrush(@intFromEnum(Tool.arrow));
+    try std.testing.expect(strokeBegin(c, 0, 0, 1.0, arr_b));
+    try std.testing.expect(strokePoint(c, 100, 0, 1.0, false));
+    try std.testing.expect(strokeEnd(c));
+    var req_len: usize = 0;
+    try std.testing.expect(!mf_canvas_export_svg(c, null, 0, &req_len));
+    try std.testing.expect(req_len > 100);
+    var svg_buf: [4096]u8 = undefined;
+    var actual_len: usize = 0;
+    try std.testing.expect(mf_canvas_export_svg(c, &svg_buf, req_len + 1, &actual_len));
+    try std.testing.expectEqual(req_len, actual_len);
+    const svg_str = svg_buf[0..actual_len];
+    // Arrow shaft x2 must NOT be "100" (pulled back inside arrowhead)
+    try std.testing.expect(std.mem.indexOf(u8, svg_str, "x2=\"100\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, svg_str, "<polygon points=\"100,0 ") != null);
 }

@@ -79,12 +79,17 @@ pub const Diagnostic = extern struct {
 };
 
 pub const BracketMatch = extern struct {
-    found: bool = false,
     open_byte: u32 = 0,
     close_byte: u32 = 0,
     open_char: u8 = 0,
     close_char: u8 = 0,
+    found: bool = false,
+    _pad: u8 = 0,
 };
+
+comptime {
+    if (@sizeOf(BracketMatch) != 12) @compileError("BracketMatch must be tightly packed 12 bytes");
+}
 
 pub const TextBufferState = extern struct {
     byte_len: usize = 0,
@@ -110,17 +115,58 @@ const UndoKind = enum(u8) {
 };
 
 const UndoOp = struct {
-    kind: UndoKind = .insert,
     pos: u32 = 0,
-    len: u32 = 0,
-    data_start: u64 = 0,
-    data_end: u64 = 0,
+    len_and_kind: u32 = 0, // bit 31 = UndoKind (0=insert, 1=delete); bits 0..30 = len
     cursor_before: u32 = 0,
     anchor_before: u32 = 0,
-    cursor_after: u32 = 0,
-    anchor_after: u32 = 0,
     group_id: u32 = 0,
+    data_start_lo: u32 = 0,
+    data_start_hi: u32 = 0,
+
+    const KIND_DELETE_BIT: u32 = 0x8000_0000;
+    const LEN_MASK: u32 = 0x7FFF_FFFF;
+
+    inline fn init(kind_in: UndoKind, pos_in: u32, len_in: u32, ds: u64, cb: u32, ab: u32, gid: u32) UndoOp {
+        return .{
+            .pos = pos_in,
+            .len_and_kind = (len_in & LEN_MASK) | (if (kind_in == .delete) KIND_DELETE_BIT else 0),
+            .cursor_before = cb,
+            .anchor_before = ab,
+            .group_id = gid,
+            .data_start_lo = @truncate(ds),
+            .data_start_hi = @truncate(ds >> 32),
+        };
+    }
+
+    inline fn kind(self: UndoOp) UndoKind {
+        return if ((self.len_and_kind & KIND_DELETE_BIT) != 0) .delete else .insert;
+    }
+
+    inline fn len(self: UndoOp) u32 {
+        return self.len_and_kind & LEN_MASK;
+    }
+
+    inline fn addLen(self: *UndoOp, extra: u32) void {
+        const new_len = (self.len_and_kind & LEN_MASK) + extra;
+        self.len_and_kind = (self.len_and_kind & KIND_DELETE_BIT) | (new_len & LEN_MASK);
+    }
+
+    inline fn dataStart(self: UndoOp) u64 {
+        return @as(u64, self.data_start_lo) | (@as(u64, self.data_start_hi) << 32);
+    }
+
+    inline fn dataEnd(self: UndoOp) u64 {
+        return self.dataStart() + @as(u64, self.len());
+    }
+
+    inline fn cursorAfter(self: UndoOp) u32 {
+        return if (self.kind() == .insert) self.pos + self.len() else self.pos;
+    }
 };
+
+comptime {
+    if (@sizeOf(UndoOp) != 28) @compileError("UndoOp must be tightly packed 28 bytes");
+}
 
 // =========================================================================
 // High-Performance Multi-Line UTF-8 Gap Buffer (`TextBuffer`)
@@ -197,10 +243,8 @@ pub const TextBuffer = struct {
     pub fn create(capacity_bytes: usize) ?*TextBuffer {
         if (capacity_bytes == 0 or capacity_bytes > std.math.maxInt(u32) / 2) return null;
 
-        const initial_lines: usize = if (capacity_bytes <= 262_144)
-            capacity_bytes + 1
-        else
-            @min(capacity_bytes + 1, @max(@as(usize, 262_144), capacity_bytes / 8 + 64));
+        // Start compact (16 KiB = 4096 line offsets = 1 Apple Silicon VM page); grows on demand via pushLineStart.
+        const initial_lines: usize = @min(capacity_bytes + 1, @as(usize, 4096));
 
         const self = std.heap.page_allocator.create(TextBuffer) catch return null;
         const data = std.heap.page_allocator.alloc(u8, capacity_bytes) catch {
@@ -376,6 +420,7 @@ pub const TextBuffer = struct {
     }
 
     inline fn lineStartClean(self: *const TextBuffer, idx: u32) usize {
+        if (idx >= self.line_starts.len) return 0;
         const base: i64 = @intCast(self.line_starts[idx]);
         const adj: i64 = if (idx >= self.shift_from_line) self.shift_delta else 0;
         return @intCast(base + adj);
@@ -645,7 +690,7 @@ pub const TextBuffer = struct {
         }
 
         var win_start: usize = if (byte_offset > CLUSTER_WINDOW / 2) byte_offset - CLUSTER_WINDOW / 2 else 0;
-        while (win_start > 0 and win_start < doc_len and (self.byteAt(win_start) & 0xC0) == 0x80) {
+        while (win_start > 0 and win_start < byte_offset and (self.byteAt(win_start) & 0xC0) == 0x80) {
             win_start += 1;
         }
         var win_buf: [CLUSTER_WINDOW]u8 = undefined;
@@ -756,7 +801,7 @@ pub const TextBuffer = struct {
         if (self.undo_base >= self.undo_head) {
             self.undo_data_tail = self.undo_data_head;
         } else {
-            self.undo_data_tail = self.undo_ops[@intCast(self.undo_base % UNDO_MAX_OPS)].data_start;
+            self.undo_data_tail = self.undo_ops[@intCast(self.undo_base % UNDO_MAX_OPS)].dataStart();
         }
         if (self.undo_pos < self.undo_base) self.undo_pos = self.undo_base;
     }
@@ -767,7 +812,7 @@ pub const TextBuffer = struct {
         if (self.undo_pos == self.undo_base) {
             self.undo_data_head = self.undo_data_tail;
         } else {
-            self.undo_data_head = self.undo_ops[@intCast((self.undo_pos - 1) % UNDO_MAX_OPS)].data_end;
+            self.undo_data_head = self.undo_ops[@intCast((self.undo_pos - 1) % UNDO_MAX_OPS)].dataEnd();
         }
     }
 
@@ -777,8 +822,6 @@ pub const TextBuffer = struct {
         bytes: []const u8,
         cursor_before: usize,
         anchor_before: usize,
-        cursor_after: usize,
-        anchor_after: usize,
         group_id: u32,
         try_coalesce: bool,
     ) void {
@@ -791,10 +834,10 @@ pub const TextBuffer = struct {
         if (try_coalesce and self.coalesce_open and self.undo_pos == self.undo_head and self.undo_head > self.undo_base) {
             const top_idx: usize = @intCast((self.undo_head - 1) % UNDO_MAX_OPS);
             var top = &self.undo_ops[top_idx];
-            if (top.kind == .insert and
-                @as(usize, top.pos) + @as(usize, top.len) == pos and
-                self.undo_data_head == top.data_end and
-                @as(usize, top.len) + bytes.len <= 1024)
+            if (top.kind() == .insert and
+                @as(usize, top.pos) + @as(usize, top.len()) == pos and
+                self.undo_data_head == top.dataEnd() and
+                @as(usize, top.len()) + bytes.len <= 1024)
             {
                 while ((self.undo_data_head - self.undo_data_tail) + bytes.len > UNDO_DATA_CAP) {
                     // Never evict `top` itself
@@ -806,10 +849,7 @@ pub const TextBuffer = struct {
                 if ((self.undo_data_head - self.undo_data_tail) + bytes.len <= UNDO_DATA_CAP) {
                     self.writeUndoBytes(self.undo_data_head, bytes);
                     self.undo_data_head += bytes.len;
-                    top.data_end = self.undo_data_head;
-                    top.len += @intCast(bytes.len);
-                    top.cursor_after = @intCast(cursor_after);
-                    top.anchor_after = @intCast(anchor_after);
+                    top.addLen(@intCast(bytes.len));
                     return;
                 }
             }
@@ -827,18 +867,15 @@ pub const TextBuffer = struct {
         self.writeUndoBytes(start_seq, bytes);
         self.undo_data_head += bytes.len;
 
-        self.undo_ops[@intCast(self.undo_head % UNDO_MAX_OPS)] = .{
-            .kind = .insert,
-            .pos = @intCast(pos),
-            .len = @intCast(bytes.len),
-            .data_start = start_seq,
-            .data_end = self.undo_data_head,
-            .cursor_before = @intCast(cursor_before),
-            .anchor_before = @intCast(anchor_before),
-            .cursor_after = @intCast(cursor_after),
-            .anchor_after = @intCast(anchor_after),
-            .group_id = group_id,
-        };
+        self.undo_ops[@intCast(self.undo_head % UNDO_MAX_OPS)] = UndoOp.init(
+            .insert,
+            @intCast(pos),
+            @intCast(bytes.len),
+            start_seq,
+            @intCast(cursor_before),
+            @intCast(anchor_before),
+            group_id,
+        );
         self.undo_head += 1;
         self.undo_pos = self.undo_head;
     }
@@ -849,8 +886,6 @@ pub const TextBuffer = struct {
         del_len: usize,
         cursor_before: usize,
         anchor_before: usize,
-        cursor_after: usize,
-        anchor_after: usize,
         group_id: u32,
     ) void {
         if (del_len > UNDO_DATA_CAP) {
@@ -870,18 +905,15 @@ pub const TextBuffer = struct {
         self.writeUndoFromDocRange(start_seq, pos, del_len);
         self.undo_data_head += del_len;
 
-        self.undo_ops[@intCast(self.undo_head % UNDO_MAX_OPS)] = .{
-            .kind = .delete,
-            .pos = @intCast(pos),
-            .len = @intCast(del_len),
-            .data_start = start_seq,
-            .data_end = self.undo_data_head,
-            .cursor_before = @intCast(cursor_before),
-            .anchor_before = @intCast(anchor_before),
-            .cursor_after = @intCast(cursor_after),
-            .anchor_after = @intCast(anchor_after),
-            .group_id = group_id,
-        };
+        self.undo_ops[@intCast(self.undo_head % UNDO_MAX_OPS)] = UndoOp.init(
+            .delete,
+            @intCast(pos),
+            @intCast(del_len),
+            start_seq,
+            @intCast(cursor_before),
+            @intCast(anchor_before),
+            group_id,
+        );
         self.undo_head += 1;
         self.undo_pos = self.undo_head;
     }
@@ -890,15 +922,30 @@ pub const TextBuffer = struct {
         if (self.undo_pos <= self.undo_base) return false;
         const target_group = self.undo_ops[@intCast((self.undo_pos - 1) % UNDO_MAX_OPS)].group_id;
 
+        // Atomic capacity pre-check across the entire target group before mutating any state
+        var sim_gap: i64 = @intCast(self.gapSize());
+        var scan_pos = self.undo_pos;
+        while (scan_pos > self.undo_base) {
+            const op = self.undo_ops[@intCast((scan_pos - 1) % UNDO_MAX_OPS)];
+            if (op.group_id != target_group) break;
+            scan_pos -= 1;
+            switch (op.kind()) {
+                .insert => sim_gap += @as(i64, op.len()),
+                .delete => {
+                    sim_gap -= @as(i64, op.len());
+                    if (sim_gap < 0) return false;
+                },
+            }
+        }
+
         while (self.undo_pos > self.undo_base) {
             const op = self.undo_ops[@intCast((self.undo_pos - 1) % UNDO_MAX_OPS)];
             if (op.group_id != target_group) break;
-            if (op.kind == .delete and op.len > self.gapSize()) return false;
             self.undo_pos -= 1;
 
-            switch (op.kind) {
-                .insert => self.rawDelete(op.pos, op.len),
-                .delete => _ = self.insertFromUndoRing(op.pos, op.data_start, op.len),
+            switch (op.kind()) {
+                .insert => self.rawDelete(op.pos, op.len()),
+                .delete => _ = self.insertFromUndoRing(op.pos, op.dataStart(), op.len()),
             }
             self.cursor_byte = @min(@as(usize, op.cursor_before), self.len());
             self.anchor_byte = @min(@as(usize, op.anchor_before), self.len());
@@ -912,18 +959,34 @@ pub const TextBuffer = struct {
         if (self.undo_pos >= self.undo_head) return false;
         const target_group = self.undo_ops[@intCast(self.undo_pos % UNDO_MAX_OPS)].group_id;
 
+        // Atomic capacity pre-check across the entire target group before mutating any state
+        var sim_gap: i64 = @intCast(self.gapSize());
+        var scan_pos = self.undo_pos;
+        while (scan_pos < self.undo_head) {
+            const op = self.undo_ops[@intCast(scan_pos % UNDO_MAX_OPS)];
+            if (op.group_id != target_group) break;
+            scan_pos += 1;
+            switch (op.kind()) {
+                .insert => {
+                    sim_gap -= @as(i64, op.len());
+                    if (sim_gap < 0) return false;
+                },
+                .delete => sim_gap += @as(i64, op.len()),
+            }
+        }
+
         while (self.undo_pos < self.undo_head) {
             const op = self.undo_ops[@intCast(self.undo_pos % UNDO_MAX_OPS)];
             if (op.group_id != target_group) break;
-            if (op.kind == .insert and op.len > self.gapSize()) return false;
             self.undo_pos += 1;
 
-            switch (op.kind) {
-                .insert => _ = self.insertFromUndoRing(op.pos, op.data_start, op.len),
-                .delete => self.rawDelete(op.pos, op.len),
+            switch (op.kind()) {
+                .insert => _ = self.insertFromUndoRing(op.pos, op.dataStart(), op.len()),
+                .delete => self.rawDelete(op.pos, op.len()),
             }
-            self.cursor_byte = @min(@as(usize, op.cursor_after), self.len());
-            self.anchor_byte = @min(@as(usize, op.anchor_after), self.len());
+            const after = @min(@as(usize, op.cursorAfter()), self.len());
+            self.cursor_byte = after;
+            self.anchor_byte = after;
         }
         self.coalesce_open = false;
         self.updatePreferredCol();
@@ -982,7 +1045,7 @@ pub const TextBuffer = struct {
         const gid = self.next_group_id;
         self.next_group_id +%= 1;
 
-        self.pushUndoDelete(sel.start, del_len, self.cursor_byte, self.anchor_byte, sel.start, sel.start, gid);
+        self.pushUndoDelete(sel.start, del_len, self.cursor_byte, self.anchor_byte, gid);
         self.rawDelete(sel.start, del_len);
         self.cursor_byte = sel.start;
         self.anchor_byte = sel.start;
@@ -1002,11 +1065,17 @@ pub const TextBuffer = struct {
 
         if (!had_sel and bytes.len == 0) return true;
 
+        // If a paired selection-replace exceeds UNDO_DATA_CAP, execute cleanly and clear undo
+        // so the insert half can never evict its own paired delete half.
+        const undo_overflow = (had_sel and sel_len + bytes.len > UNDO_DATA_CAP) or (bytes.len > UNDO_DATA_CAP);
+
         const gid = self.next_group_id;
         self.next_group_id +%= 1;
 
         if (had_sel) {
-            self.pushUndoDelete(sel.start, sel_len, self.cursor_byte, self.anchor_byte, sel.start, sel.start, gid);
+            if (!undo_overflow) {
+                self.pushUndoDelete(sel.start, sel_len, self.cursor_byte, self.anchor_byte, gid);
+            }
             self.rawDelete(sel.start, sel_len);
             self.cursor_byte = sel.start;
             self.anchor_byte = sel.start;
@@ -1029,8 +1098,14 @@ pub const TextBuffer = struct {
             self.cursor_byte = new_pos;
             self.anchor_byte = new_pos;
 
-            self.pushUndoInsert(pos, bytes, cur_before, anc_before, new_pos, new_pos, gid, is_single_typing);
-            self.coalesce_open = is_single_typing;
+            if (!undo_overflow) {
+                self.pushUndoInsert(pos, bytes, cur_before, anc_before, gid, is_single_typing);
+                self.coalesce_open = is_single_typing;
+            }
+        }
+
+        if (undo_overflow) {
+            self.clearUndo();
         }
 
         self.updatePreferredCol();
@@ -1048,7 +1123,7 @@ pub const TextBuffer = struct {
 
         const gid = self.next_group_id;
         self.next_group_id +%= 1;
-        self.pushUndoDelete(prev, del_len, self.cursor_byte, self.anchor_byte, prev, prev, gid);
+        self.pushUndoDelete(prev, del_len, self.cursor_byte, self.anchor_byte, gid);
         self.rawDelete(prev, del_len);
         self.cursor_byte = prev;
         self.anchor_byte = prev;
@@ -1069,7 +1144,7 @@ pub const TextBuffer = struct {
 
         const gid = self.next_group_id;
         self.next_group_id +%= 1;
-        self.pushUndoDelete(self.cursor_byte, del_len, self.cursor_byte, self.anchor_byte, self.cursor_byte, self.cursor_byte, gid);
+        self.pushUndoDelete(self.cursor_byte, del_len, self.cursor_byte, self.anchor_byte, gid);
         self.rawDelete(self.cursor_byte, del_len);
         self.anchor_byte = self.cursor_byte;
         self.coalesce_open = false;
@@ -1281,29 +1356,9 @@ pub const TextBuffer = struct {
         };
     }
 
-    pub fn matchBracket(self: *const TextBuffer, byte_offset: usize) BracketMatch {
+    fn matchBracketAt(self: *const TextBuffer, pos: usize) BracketMatch {
         const doc_len = self.len();
-        if (doc_len == 0) return .{};
-
-        // Check at `byte_offset`, or if not a bracket, check `byte_offset - 1`
-        var pos: usize = 0;
-        var found_anchor = false;
-        if (byte_offset < doc_len) {
-            const c = self.byteAt(byte_offset);
-            if (isOpenBracket(c) != null or isCloseBracket(c) != null) {
-                pos = byte_offset;
-                found_anchor = true;
-            }
-        }
-        if (!found_anchor and byte_offset > 0 and byte_offset <= doc_len) {
-            const c = self.byteAt(byte_offset - 1);
-            if (isOpenBracket(c) != null or isCloseBracket(c) != null) {
-                pos = byte_offset - 1;
-                found_anchor = true;
-            }
-        }
-        if (!found_anchor) return .{};
-
+        if (pos >= doc_len) return .{};
         const ch = self.byteAt(pos);
         if (isOpenBracket(ch)) |close_ch| {
             var depth: u32 = 1;
@@ -1316,11 +1371,11 @@ pub const TextBuffer = struct {
                     depth -= 1;
                     if (depth == 0) {
                         return .{
-                            .found = true,
                             .open_byte = @intCast(pos),
                             .close_byte = @intCast(i),
                             .open_char = ch,
                             .close_char = close_ch,
+                            .found = true,
                         };
                     }
                 }
@@ -1337,15 +1392,31 @@ pub const TextBuffer = struct {
                     depth -= 1;
                     if (depth == 0) {
                         return .{
-                            .found = true,
                             .open_byte = @intCast(i),
                             .close_byte = @intCast(pos),
                             .open_char = open_ch,
                             .close_char = ch,
+                            .found = true,
                         };
                     }
                 }
             }
+        }
+        return .{};
+    }
+
+    pub fn matchBracket(self: *const TextBuffer, byte_offset: usize) BracketMatch {
+        const doc_len = self.len();
+        if (doc_len == 0) return .{};
+
+        // Check at `byte_offset`, and if unmatched (or not a bracket), fall back to `byte_offset - 1`
+        if (byte_offset < doc_len) {
+            const m = self.matchBracketAt(byte_offset);
+            if (m.found) return m;
+        }
+        if (byte_offset > 0 and byte_offset <= doc_len) {
+            const m = self.matchBracketAt(byte_offset - 1);
+            if (m.found) return m;
         }
         return .{};
     }
@@ -1689,13 +1760,22 @@ fn tokenizeZig(line: []const u8, em: *TokenEmitter) void {
             i = end;
             continue;
         }
-        // Zig @builtin (e.g. @import, @Vector, @intCast)
-        if (b == '@' and i + 1 < line.len and isIdentStart(line[i + 1])) {
-            var j = i + 2;
-            while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-            em.emit(i, j - i, .preproc);
-            i = j;
-            continue;
+        // Zig @"escaped" identifier or @builtin (e.g. @import, @Vector, @intCast)
+        if (b == '@' and i + 1 < line.len) {
+            if (line[i + 1] == '"') {
+                const end = scanQuoted(line, i + 1, '"');
+                const kind: TokenKind = if (followedByLParen(line, end)) .function else .plain;
+                em.emit(i, end - i, kind);
+                i = end;
+                continue;
+            }
+            if (isIdentStart(line[i + 1])) {
+                var j = i + 2;
+                while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
+                em.emit(i, j - i, .preproc);
+                i = j;
+                continue;
+            }
         }
         // Number
         if (isDigit(b)) {
@@ -1747,6 +1827,7 @@ fn tokenizeZig(line: []const u8, em: *TokenEmitter) void {
 fn tokenizeCObjC(line: []const u8, in_block_comment: bool, em: *TokenEmitter) bool {
     var i: usize = 0;
     var in_bc = in_block_comment;
+    var seen_code = false;
 
     if (in_bc) {
         if (std.mem.indexOf(u8, line, "*/")) |close_pos| {
@@ -1756,26 +1837,6 @@ fn tokenizeCObjC(line: []const u8, in_block_comment: bool, em: *TokenEmitter) bo
         } else {
             em.emit(0, line.len, .comment);
             return true;
-        }
-    }
-
-    // Check leading `#directive` (only if not resumed from block comment)
-    var first_non_space = i;
-    while (first_non_space < line.len and isSpace(line[first_non_space])) : (first_non_space += 1) {}
-    if (i == 0 and first_non_space < line.len and line[first_non_space] == '#') {
-        var j = first_non_space + 1;
-        while (j < line.len and isSpace(line[j])) : (j += 1) {}
-        while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
-        em.emit(first_non_space, j - first_non_space, .preproc);
-        i = j;
-        // Handle `#include <header.h>` angle-bracket include as STRING
-        var k = i;
-        while (k < line.len and isSpace(line[k])) : (k += 1) {}
-        if (k < line.len and line[k] == '<') {
-            if (std.mem.indexOfScalarPos(u8, line, k + 1, '>')) |gt| {
-                em.emit(k, gt - k + 1, .string);
-                i = gt + 1;
-            }
         }
     }
 
@@ -1801,6 +1862,33 @@ fn tokenizeCObjC(line: []const u8, in_block_comment: bool, em: *TokenEmitter) bo
                 return true;
             }
         }
+        // Preprocessor `#directive` allowed at start of line or after leading /* ... */ comments
+        if (!seen_code and b == '#') {
+            seen_code = true;
+            var j = i + 1;
+            while (j < line.len and isSpace(line[j])) : (j += 1) {}
+            const dir_start = j;
+            while (j < line.len and isIdentCont(line[j])) : (j += 1) {}
+            const dir_name = line[dir_start..j];
+            em.emit(i, j - i, .preproc);
+            i = j;
+            // Only highlight `<header.h>` angle-bracket strings for #include / #import / #include_next
+            if (std.mem.eql(u8, dir_name, "include") or
+                std.mem.eql(u8, dir_name, "import") or
+                std.mem.eql(u8, dir_name, "include_next"))
+            {
+                var k = i;
+                while (k < line.len and isSpace(line[k])) : (k += 1) {}
+                if (k < line.len and line[k] == '<') {
+                    if (std.mem.indexOfScalarPos(u8, line, k + 1, '>')) |gt| {
+                        em.emit(k, gt - k + 1, .string);
+                        i = gt + 1;
+                    }
+                }
+            }
+            continue;
+        }
+        seen_code = true;
         // Objective-C `@"..."` NSString literal or `@interface` / `@property` / `@end`
         if (b == '@') {
             if (i + 1 < line.len and line[i + 1] == '"') {
@@ -1918,8 +2006,12 @@ fn tokenizeJson(line: []const u8, em: *TokenEmitter) void {
             i += 1;
             continue;
         }
-        em.emit(i, 1, .plain);
-        i += 1;
+        var j = i + 1;
+        if (b >= 0x80) {
+            while (j < line.len and line[j] >= 0x80) : (j += 1) {}
+        }
+        em.emit(i, j - i, .plain);
+        i = j;
     }
 }
 
@@ -1981,30 +2073,40 @@ fn tokenizeMarkdown(line: []const u8, in_code_fence: bool, em: *TokenEmitter) bo
             }
             continue;
         }
-        // Bold `**...**` or `__...__`
-        if ((b == '*' or b == '_') and i + 1 < line.len and line[i + 1] == b) {
-            const delim = line[i .. i + 2];
-            if (std.mem.indexOfPos(u8, line, i + 2, delim)) |close| {
-                if (plain_start) |ps| {
-                    em.emit(ps, i - ps, .plain);
-                    plain_start = null;
+        // Bold `**...**` or `__...__` (word-boundary guarded for `_`, non-empty content required)
+        if ((b == '*' or b == '_') and i + 2 < line.len and line[i + 1] == b and !isSpace(line[i + 2])) {
+            const left_ok = (b == '*') or (i == 0 or !isIdentCont(line[i - 1]));
+            if (left_ok) {
+                const delim = line[i .. i + 2];
+                if (std.mem.indexOfPos(u8, line, i + 2, delim)) |close| {
+                    const right_ok = (b == '*') or (close + 2 >= line.len or !isIdentCont(line[close + 2]));
+                    if (close > i + 2 and right_ok and !isSpace(line[close - 1])) {
+                        if (plain_start) |ps| {
+                            em.emit(ps, i - ps, .plain);
+                            plain_start = null;
+                        }
+                        em.emit(i, close + 2 - i, .emphasis);
+                        i = close + 2;
+                        continue;
+                    }
                 }
-                em.emit(i, close + 2 - i, .emphasis);
-                i = close + 2;
-                continue;
             }
         }
-        // Italic `*...*` or `_..._`
+        // Italic `*...*` or `_..._` (word-boundary guarded for `_` so snake_case stays plain)
         if ((b == '*' or b == '_') and i + 1 < line.len and !isSpace(line[i + 1])) {
-            if (std.mem.indexOfScalarPos(u8, line, i + 1, b)) |close| {
-                if (close > i + 1 and !isSpace(line[close - 1])) {
-                    if (plain_start) |ps| {
-                        em.emit(ps, i - ps, .plain);
-                        plain_start = null;
+            const left_ok = (b == '*') or (i == 0 or !isIdentCont(line[i - 1]));
+            if (left_ok) {
+                if (std.mem.indexOfScalarPos(u8, line, i + 1, b)) |close| {
+                    const right_ok = (b == '*') or (close + 1 >= line.len or !isIdentCont(line[close + 1]));
+                    if (close > i + 1 and right_ok and !isSpace(line[close - 1])) {
+                        if (plain_start) |ps| {
+                            em.emit(ps, i - ps, .plain);
+                            plain_start = null;
+                        }
+                        em.emit(i, close + 1 - i, .emphasis);
+                        i = close + 1;
+                        continue;
                     }
-                    em.emit(i, close + 1 - i, .emphasis);
-                    i = close + 1;
-                    continue;
                 }
             }
         }
@@ -2084,6 +2186,10 @@ export fn mf_textbuf_len(buf: ?*const TextBuffer) usize {
 
 export fn mf_textbuf_capacity(buf: ?*const TextBuffer) usize {
     return if (buf) |b| b.capacity() else 0;
+}
+
+export fn mf_textbuf_struct_size() usize {
+    return @sizeOf(TextBuffer);
 }
 
 export fn mf_textbuf_copy_all(buf: ?*const TextBuffer, out_buf: ?[*]u8, out_cap: usize) usize {
@@ -2301,7 +2407,8 @@ export fn mf_syntax_tokenize_line(
         @enumFromInt(lang_raw)
     else
         .plain;
-    const line: []const u8 = if (line_len > 0 and line_utf8 != null) line_utf8.?[0..line_len] else "";
+    const safe_len = @min(line_len, std.math.maxInt(u32));
+    const line: []const u8 = if (safe_len > 0 and line_utf8 != null) line_utf8.?[0..safe_len] else "";
     const out: []SyntaxToken = if (max_tokens > 0 and out_tokens != null) out_tokens.?[0..max_tokens] else &.{};
     return tokenizeLine(lang, line, in_block_comment, out, out_block_comment);
 }
@@ -2714,4 +2821,101 @@ test "10,000-line document edit, line-index lookup & syntax tokenize latency" {
     try std.testing.expect(total_tokens > num_lines * 10);
     // Sanity bounds (generous even for Debug mode; ReleaseFast is sub-millisecond!)
     try std.testing.expect(edit_us >= 0.0 and tok_ms >= 0.0);
+}
+
+test "Regression: invalid UTF-8 snap, atomic full-buffer undo/redo, bracket fallback & highlighter edge cases" {
+    // 1. snapToClusterBoundary never underflows on long run of invalid UTF-8 continuation bytes
+    var storage: [512]u8 = undefined;
+    var lines: [16]u32 = undefined;
+    var tb = TextBuffer.initFixed(&storage, &lines);
+    var bad_utf8: [300]u8 = @splat(0x80);
+    bad_utf8[0] = 'A';
+    try std.testing.expect(tb.setText(&bad_utf8));
+    tb.setCursor(200, false);
+    try std.testing.expect(tb.cursor_byte <= 200);
+
+    // Empty line_starts_buf safety
+    var tb_empty_lines = TextBuffer.initFixed(&storage, &.{});
+    try std.testing.expect(tb_empty_lines.setText("abc"));
+    _ = tb_empty_lines.lineRange(0);
+
+    // 2. Atomic undo/redo on full tiny buffer: never leaves multi-op group half-applied!
+    const tiny = TextBuffer.create(10).?;
+    defer tiny.destroy();
+    try std.testing.expect(tiny.insert("0123456789")); // 10/10 full
+    tiny.setCursor(0, false);
+    tiny.setCursor(8, true); // select "01234567" (8B)
+    try std.testing.expect(tiny.insert("AB")); // replace 8B -> 2B: "AB89" (len 4, gap 6)
+    try std.testing.expect(tiny.insert("123456")); // fill to 10/10: "AB12345689" (gap 0)
+    // Undo of "123456" succeeds -> "AB89" (len 4, gap 6) -> undo of replace succeeds!
+    // Instead test failing undo: fill buffer so restoring 8B fails even after deleting 2B (net +6 > gap 4)
+    tiny.clear();
+    try std.testing.expect(tiny.insert("0123456789"));
+    tiny.setCursor(0, false);
+    tiny.setCursor(8, true);
+    try std.testing.expect(tiny.insert("AB")); // group: [del 8, ins 2], doc = "AB89" (4B)
+    tiny.breakUndoGroup();
+    try std.testing.expect(tiny.rawInsert(4, "ZZZZ")); // bypass undo to simulate gap=2 (need net +6 to undo group!)
+    var out: [32]u8 = undefined;
+    const before_len = tiny.copyAllC(&out);
+    try std.testing.expectEqualStrings("AB89ZZZZ", out[0..before_len]);
+    try std.testing.expect(!tiny.undo()); // must fail atomically!
+    const after_len = tiny.copyAllC(&out);
+    try std.testing.expectEqualStrings("AB89ZZZZ", out[0..after_len]); // unchanged!
+
+    // 3. Large selection-replace exceeding UNDO_DATA_CAP clears undo cleanly
+    const big_tb = TextBuffer.create(160_000).?;
+    defer big_tb.destroy();
+    const chunk_a = try std.testing.allocator.alloc(u8, 40_000);
+    defer std.testing.allocator.free(chunk_a);
+    @memset(chunk_a, 'a');
+    try std.testing.expect(big_tb.setText(chunk_a));
+    big_tb.navigate(.select_all, false);
+    try std.testing.expect(big_tb.insert(chunk_a)); // 40k + 40k = 80k > 64 KiB UNDO_DATA_CAP
+    try std.testing.expect(!big_tb.canUndo());
+    try std.testing.expectEqual(@as(usize, 40_000), big_tb.len());
+
+    // 4. Bracket match fallback from unmatched '(' at cursor to matching ')' before cursor
+    try std.testing.expect(tb.setText("(ab)("));
+    const bm = tb.matchBracket(4); // byte 4 is unmatched '(', byte 3 is ')' matching 0
+    try std.testing.expect(bm.found);
+    try std.testing.expectEqual(@as(u32, 0), bm.open_byte);
+    try std.testing.expectEqual(@as(u32, 3), bm.close_byte);
+
+    // 5. Syntax highlighter fixes
+    var toks: [32]SyntaxToken = undefined;
+    var bc = false;
+
+    // C_OBJC: #define after closed block comment, and `#if a < b && c > d` angle brackets NOT a string
+    const n_c1 = tokenizeLine(.c_objc, "end */ #define X 1", true, &toks, &bc);
+    try std.testing.expect(!bc and n_c1 >= 4);
+    try std.testing.expectEqual(@intFromEnum(TokenKind.comment), toks[0].kind);
+    try std.testing.expectEqual(@intFromEnum(TokenKind.preproc), toks[1].kind);
+
+    const n_c2 = tokenizeLine(.c_objc, "#if a < b && c > d", false, &toks, &bc);
+    try std.testing.expect(n_c2 >= 4);
+    for (toks[0..n_c2]) |t| {
+        try std.testing.expect(t.kind != @intFromEnum(TokenKind.string));
+    }
+
+    // Markdown: snake_case stays plain, empty **** stays plain, _italic_ & __bold__ are emphasis
+    const n_m1 = tokenizeLine(.markdown, "foo_bar_baz ****", false, &toks, &bc);
+    for (toks[0..n_m1]) |t| {
+        try std.testing.expect(t.kind == @intFromEnum(TokenKind.plain));
+    }
+    const n_m2 = tokenizeLine(.markdown, "hello _world_ and __bold__", false, &toks, &bc);
+    var em_cnt: usize = 0;
+    for (toks[0..n_m2]) |t| {
+        if (t.kind == @intFromEnum(TokenKind.emphasis)) em_cnt += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), em_cnt);
+
+    // Zig: @"escaped ident"()
+    const n_z = tokenizeLine(.zig, "const v = @\"my fn\"();", false, &toks, &bc);
+    var saw_escaped_fn = false;
+    for (toks[0..n_z]) |t| {
+        if (t.kind == @intFromEnum(TokenKind.function)) saw_escaped_fn = true;
+        try std.testing.expect(t.kind != @intFromEnum(TokenKind.string));
+    }
+    try std.testing.expect(saw_escaped_fn);
 }

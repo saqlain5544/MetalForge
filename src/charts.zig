@@ -133,17 +133,17 @@ pub fn lttb(
     var out_idx: u32 = 1;
 
     if (in_x_opt) |xp| {
+        const base64: u64 = @as(u64, first_idx) + 1;
+        const last64: u64 = last_idx;
         var bucket: u32 = 0;
         while (bucket < target_count - 2) : (bucket += 1) {
             const b_f = @as(f64, @floatFromInt(bucket));
-            const range_offs = first_idx + 1 + @as(u32, @intFromFloat(@floor(b_f * every)));
-            var range_to = first_idx + 1 + @as(u32, @intFromFloat(@floor((b_f + 1.0) * every)));
-            if (range_to > last_idx) range_to = last_idx;
+            const range_offs: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor(b_f * every))), last64));
+            var range_to: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor((b_f + 1.0) * every))), last64));
             if (range_to <= range_offs) range_to = @min(range_offs + 1, last_idx);
 
             var avg_start = range_to;
-            var avg_end = first_idx + 1 + @as(u32, @intFromFloat(@floor((b_f + 2.0) * every)));
-            if (avg_end > last_idx + 1) avg_end = last_idx + 1;
+            var avg_end: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor((b_f + 2.0) * every))), last64 + 1));
             if (avg_start >= avg_end) {
                 avg_start = last_idx;
                 avg_end = last_idx + 1;
@@ -201,17 +201,17 @@ pub fn lttb(
         }
     } else {
         // Fast specialized branch for implicit X = 0, 1, 2, ...
+        const base64: u64 = @as(u64, first_idx) + 1;
+        const last64: u64 = last_idx;
         var bucket: u32 = 0;
         while (bucket < target_count - 2) : (bucket += 1) {
             const b_f = @as(f64, @floatFromInt(bucket));
-            const range_offs = first_idx + 1 + @as(u32, @intFromFloat(@floor(b_f * every)));
-            var range_to = first_idx + 1 + @as(u32, @intFromFloat(@floor((b_f + 1.0) * every)));
-            if (range_to > last_idx) range_to = last_idx;
+            const range_offs: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor(b_f * every))), last64));
+            var range_to: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor((b_f + 1.0) * every))), last64));
             if (range_to <= range_offs) range_to = @min(range_offs + 1, last_idx);
 
             var avg_start = range_to;
-            var avg_end = first_idx + 1 + @as(u32, @intFromFloat(@floor((b_f + 2.0) * every)));
-            if (avg_end > last_idx + 1) avg_end = last_idx + 1;
+            var avg_end: u32 = @intCast(@min(base64 + @as(u64, @intFromFloat(@floor((b_f + 2.0) * every))), last64 + 1));
             if (avg_start >= avg_end) {
                 avg_start = last_idx;
                 avg_end = last_idx + 1;
@@ -307,7 +307,7 @@ pub fn niceTicks(min_in: f32, max_in: f32, desired_in: u32) NiceTicks {
             lo = 0.0;
             hi = 1.0;
         } else {
-            const pad = @max(@abs(lo) * 0.1, 1.0);
+            const pad = @max(@abs(lo) * 0.1, 1e-6);
             lo -= pad;
             hi += pad;
         }
@@ -315,16 +315,25 @@ pub fn niceTicks(min_in: f32, max_in: f32, desired_in: u32) NiceTicks {
 
     const nice_range = niceNum(hi - lo, false);
     var step = niceNum(nice_range / @as(f64, @floatFromInt(desired - 1)), true);
-    if (!math.isFinite(step) or step <= 0.0) step = 1.0;
+    if (!math.isFinite(step) or step <= 0.0) return .{};
 
     var nice_min = @floor(lo / step) * step;
     var nice_max = @ceil(hi / step) * step;
 
-    // Ensure tick count fits in MAX_TICKS
+    // Ensure tick count fits in MAX_TICKS (guard against overflow near f64 limits)
     while (((nice_max - nice_min) / step) + 1.5 > @as(f64, MAX_TICKS)) {
-        step *= 2.0;
+        const next_step = step * 2.0;
+        if (!math.isFinite(next_step)) return .{};
+        step = next_step;
         nice_min = @floor(lo / step) * step;
         nice_max = @ceil(hi / step) * step;
+    }
+
+    const f32_max: f64 = math.floatMax(f32);
+    if (!math.isFinite(nice_min) or !math.isFinite(nice_max) or
+        step > f32_max or @abs(nice_min) > f32_max or @abs(nice_max) > f32_max)
+    {
+        return .{};
     }
 
     var res = NiceTicks{
@@ -339,13 +348,16 @@ pub fn niceTicks(min_in: f32, max_in: f32, desired_in: u32) NiceTicks {
     var v = nice_min;
     while (v <= nice_max + eps and count < MAX_TICKS) : (v += step) {
         const snapped = if (@abs(v) < eps) 0.0 else v;
-        res.ticks[count] = @floatCast(snapped);
+        const clamped = @max(-f32_max, @min(f32_max, snapped));
+        res.ticks[count] = @floatCast(clamped);
         count += 1;
     }
     res.tick_count = count;
     if (count > 0) {
         res.nice_min = res.ticks[0];
         res.nice_max = res.ticks[count - 1];
+    } else {
+        res.valid = false;
     }
     return res;
 }
@@ -400,7 +412,7 @@ pub fn fftRealMagnitude(
     const rev_shift: u4 = 10 - log2_n;
 
     var re: [MAX_FFT_SIZE]f32 = undefined;
-    var im: [MAX_FFT_SIZE]f32 = @splat(0.0);
+    var im: [MAX_FFT_SIZE]f32 = undefined;
 
     // Bit-reversed input load + optional Hann windowing + NaN/Inf sanitization
     for (0..n) |i| {
@@ -411,8 +423,18 @@ pub fn fftRealMagnitude(
         re[j] = val;
     }
 
-    // Iterative Cooley-Tukey Radix-2 DIT butterflies using comptime twiddles
-    var half_len: usize = 1;
+    // Specialized Stage 1 (half_len == 1, twiddle == (1, 0), im == 0): real-only add/sub
+    var s1: usize = 0;
+    while (s1 < n) : (s1 += 2) {
+        const a = re[s1];
+        const b = re[s1 + 1];
+        re[s1] = a + b;
+        re[s1 + 1] = a - b;
+    }
+    @memset(im[0..n], 0.0);
+
+    // Remaining Cooley-Tukey Radix-2 DIT stages using comptime twiddles
+    var half_len: usize = 2;
     while (half_len < n) : (half_len <<= 1) {
         const full_len = half_len << 1;
         const tw_step = MAX_FFT_SIZE / full_len;
@@ -439,14 +461,18 @@ pub fn fftRealMagnitude(
     }
 
     const bins = (n / 2) + 1;
-    const win_gain: f32 = if (apply_hann_window) 0.5 else 1.0;
-    const dc_scale: f32 = 1.0 / (@as(f32, @floatFromInt(n)) * win_gain);
-    const ac_scale: f32 = 2.0 * dc_scale;
+    const win_gain: f64 = if (apply_hann_window) 0.5 else 1.0;
+    const dc_scale: f64 = 1.0 / (@as(f64, @floatFromInt(n)) * win_gain);
+    const ac_scale: f64 = 2.0 * dc_scale;
+    const f32_max: f64 = math.floatMax(f32);
 
     for (0..bins) |k| {
-        const mag_raw = @sqrt(re[k] * re[k] + im[k] * im[k]);
+        const rk: f64 = re[k];
+        const ik: f64 = im[k];
+        const mag_raw = @sqrt(rk * rk + ik * ik);
         const scale = if (k == 0 or k == n / 2) dc_scale else ac_scale;
-        const lin = mag_raw * scale;
+        const lin64 = mag_raw * scale;
+        const lin: f32 = if (math.isFinite(lin64)) @floatCast(@min(lin64, f32_max)) else f32_max;
         if (out_linear) |ol| {
             if (k < ol.len) ol[k] = lin;
         }
@@ -565,15 +591,16 @@ pub fn ohlcBounds(bars: []const OhlcBar) OhlcBounds {
 pub fn hitSeries(points: []const ChartPoint, qx: f32, qy: f32, max_dist: f32) ChartHit {
     if (points.len == 0 or !math.isFinite(qx) or !math.isFinite(qy)) return .{};
 
-    const use_limit = math.isFinite(max_dist) and max_dist > 0.0;
-    var best_d2: f32 = if (use_limit) max_dist * max_dist else math.inf(f32);
+    const use_limit = math.isFinite(max_dist) and max_dist >= 0.0;
+    const max_d64: f64 = if (use_limit) @as(f64, max_dist) else math.inf(f64);
+    var best_d2: f64 = if (use_limit) max_d64 * max_d64 else math.inf(f64);
     var best_idx: i32 = -1;
     var best_pt = ChartPoint{};
 
     for (points, 0..) |p, idx| {
         if (!math.isFinite(p.x) or !math.isFinite(p.y)) continue;
-        const dx = p.x - qx;
-        const dy = p.y - qy;
+        const dx: f64 = @as(f64, p.x) - @as(f64, qx);
+        const dy: f64 = @as(f64, p.y) - @as(f64, qy);
         const d2 = dx * dx + dy * dy;
         if (d2 <= best_d2) {
             best_d2 = d2;
@@ -583,9 +610,10 @@ pub fn hitSeries(points: []const ChartPoint, qx: f32, qy: f32, max_dist: f32) Ch
     }
 
     if (best_idx < 0) return .{};
+    const dist64 = @sqrt(best_d2);
     return .{
         .index = best_idx,
-        .distance = @sqrt(best_d2),
+        .distance = if (dist64 <= math.floatMax(f32)) @floatCast(dist64) else math.floatMax(f32),
         .point_x = best_pt.x,
         .point_y = best_pt.y,
     };
@@ -594,38 +622,47 @@ pub fn hitSeries(points: []const ChartPoint, qx: f32, qy: f32, max_dist: f32) Ch
 // =========================================================================
 // 5. Bounded Interactive Node-Graph (128 nodes, 256 ports, 256 edges, Zero Heap)
 // =========================================================================
-pub const PortDir = enum(u32) {
+pub const PortDir = enum(u8) {
     input = 0,
     output = 1,
 };
 
 pub const GraphNode = extern struct {
-    id: u32 = 0,
+    id: u16 = 0,
+    alive: bool = false,
+    selected: bool = false,
     x: f32 = 0.0,
     y: f32 = 0.0,
     w: f32 = 0.0,
     h: f32 = 0.0,
     user_tag: u32 = 0,
-    alive: bool = false,
-    selected: bool = false,
 };
 
 pub const GraphPort = extern struct {
-    id: u32 = 0,
-    node_id: u32 = 0,
-    dir: u32 = 0,
+    id: u16 = 0,
+    node_id: u16 = 0,
+    dir: u8 = 0,
+    alive: bool = false,
+    _pad: [2]u8 = .{ 0, 0 },
     type_id: u32 = 0,
     local_x: f32 = 0.0,
     local_y: f32 = 0.0,
-    alive: bool = false,
 };
 
 pub const GraphEdge = extern struct {
-    id: u32 = 0,
-    from_port: u32 = 0,
-    to_port: u32 = 0,
+    id: u16 = 0,
+    from_port: u16 = 0,
+    to_port: u16 = 0,
     alive: bool = false,
+    _pad: u8 = 0,
 };
+
+comptime {
+    if (@sizeOf(GraphNode) != 24) @compileError("GraphNode must be tightly packed 24 bytes");
+    if (@sizeOf(GraphPort) != 20) @compileError("GraphPort must be tightly packed 20 bytes");
+    if (@sizeOf(GraphEdge) != 8) @compileError("GraphEdge must be tightly packed 8 bytes");
+    if (@sizeOf(NodeGraph) != 10252) @compileError("NodeGraph size mismatch");
+}
 
 pub const NodeGraph = extern struct {
     nodes: [GRAPH_MAX_NODES]GraphNode = @splat(.{}),
@@ -642,18 +679,18 @@ pub fn graphInit(g: *NodeGraph) void {
 
 pub fn graphAddNode(g: *NodeGraph, x: f32, y: f32, w: f32, h: f32, user_tag: u32) i32 {
     if (!math.isFinite(x) or !math.isFinite(y) or !math.isFinite(w) or !math.isFinite(h)) return -1;
-    if (w <= 0.0 or h <= 0.0) return -1;
+    if (w <= 0.0 or h <= 0.0 or !math.isFinite(x + w) or !math.isFinite(y + h)) return -1;
     for (0..GRAPH_MAX_NODES) |i| {
         if (!g.nodes[i].alive) {
             g.nodes[i] = .{
                 .id = @intCast(i),
+                .alive = true,
+                .selected = false,
                 .x = x,
                 .y = y,
                 .w = w,
                 .h = h,
                 .user_tag = user_tag,
-                .alive = true,
-                .selected = false,
             };
             g.node_count += 1;
             return @intCast(i);
@@ -665,12 +702,13 @@ pub fn graphAddNode(g: *NodeGraph, x: f32, y: f32, w: f32, h: f32, user_tag: u32
 pub fn graphRemoveNode(g: *NodeGraph, node_id: u32) bool {
     if (node_id >= GRAPH_MAX_NODES or !g.nodes[node_id].alive) return false;
     g.nodes[node_id].alive = false;
+    g.nodes[node_id].selected = false;
     if (g.node_count > 0) g.node_count -= 1;
 
     // Remove ports owned by node and any edges touching those ports
     for (0..GRAPH_MAX_PORTS) |pi| {
         if (g.ports[pi].alive and g.ports[pi].node_id == node_id) {
-            const pid: u32 = @intCast(pi);
+            const pid: u16 = @intCast(pi);
             for (0..GRAPH_MAX_EDGES) |ei| {
                 if (g.edges[ei].alive and (g.edges[ei].from_port == pid or g.edges[ei].to_port == pid)) {
                     g.edges[ei].alive = false;
@@ -692,12 +730,12 @@ pub fn graphAddPort(g: *NodeGraph, node_id: u32, dir: u32, type_id: u32, local_x
         if (!g.ports[i].alive) {
             g.ports[i] = .{
                 .id = @intCast(i),
-                .node_id = node_id,
-                .dir = dir,
+                .node_id = @intCast(node_id),
+                .dir = @intCast(dir),
+                .alive = true,
                 .type_id = type_id,
                 .local_x = local_x,
                 .local_y = local_y,
-                .alive = true,
             };
             g.port_count += 1;
             return @intCast(i);
@@ -707,20 +745,21 @@ pub fn graphAddPort(g: *NodeGraph, node_id: u32, dir: u32, type_id: u32, local_x
 }
 
 fn canReachNode(g: *const NodeGraph, start_node: u32, target_node: u32) bool {
+    if (start_node >= GRAPH_MAX_NODES) return false;
     if (start_node == target_node) return true;
     var visited: [GRAPH_MAX_NODES]bool = @splat(false);
-    var stack: [GRAPH_MAX_NODES]u32 = undefined;
+    var stack: [GRAPH_MAX_NODES]u16 = undefined;
     var top: usize = 0;
 
     visited[start_node] = true;
-    stack[top] = start_node;
+    stack[top] = @intCast(start_node);
     top += 1;
 
     while (top > 0) {
         top -= 1;
         const cur = stack[top];
         for (g.edges) |e| {
-            if (!e.alive) continue;
+            if (!e.alive or e.from_port >= GRAPH_MAX_PORTS or e.to_port >= GRAPH_MAX_PORTS) continue;
             const fp = g.ports[e.from_port];
             const tp = g.ports[e.to_port];
             if (!fp.alive or !tp.alive) continue;
@@ -763,8 +802,8 @@ pub fn graphConnect(g: *NodeGraph, from_port: u32, to_port: u32) i32 {
         if (!g.edges[i].alive) {
             g.edges[i] = .{
                 .id = @intCast(i),
-                .from_port = from_port,
-                .to_port = to_port,
+                .from_port = @intCast(from_port),
+                .to_port = @intCast(to_port),
                 .alive = true,
             };
             g.edge_count += 1;
@@ -785,9 +824,9 @@ pub fn graphDisconnect(g: *NodeGraph, edge_id: u32) bool {
 pub fn graphTopoSort(g: *const NodeGraph, out_node_ids: []u32) u32 {
     if (out_node_ids.len == 0) return 0;
 
-    var in_deg: [GRAPH_MAX_NODES]u32 = @splat(0);
+    var in_deg: [GRAPH_MAX_NODES]u16 = @splat(0);
     for (g.edges) |e| {
-        if (!e.alive) continue;
+        if (!e.alive or e.from_port >= GRAPH_MAX_PORTS or e.to_port >= GRAPH_MAX_PORTS) continue;
         const fp = g.ports[e.from_port];
         const tp = g.ports[e.to_port];
         if (!fp.alive or !tp.alive) continue;
@@ -798,7 +837,7 @@ pub fn graphTopoSort(g: *const NodeGraph, out_node_ids: []u32) u32 {
         }
     }
 
-    var queue: [GRAPH_MAX_NODES]u32 = undefined;
+    var queue: [GRAPH_MAX_NODES]u16 = undefined;
     var q_head: usize = 0;
     var q_tail: usize = 0;
     for (0..GRAPH_MAX_NODES) |i| {
@@ -817,14 +856,14 @@ pub fn graphTopoSort(g: *const NodeGraph, out_node_ids: []u32) u32 {
             out_count += 1;
         }
         for (g.edges) |e| {
-            if (!e.alive) continue;
+            if (!e.alive or e.from_port >= GRAPH_MAX_PORTS or e.to_port >= GRAPH_MAX_PORTS) continue;
             const fp = g.ports[e.from_port];
             const tp = g.ports[e.to_port];
             if (!fp.alive or !tp.alive) continue;
             if (fp.node_id == cur and tp.node_id < GRAPH_MAX_NODES and g.nodes[tp.node_id].alive) {
                 if (in_deg[tp.node_id] > 0) {
                     in_deg[tp.node_id] -= 1;
-                    if (in_deg[tp.node_id] == 0) {
+                    if (in_deg[tp.node_id] == 0 and q_tail < GRAPH_MAX_NODES) {
                         queue[q_tail] = tp.node_id;
                         q_tail += 1;
                     }
@@ -880,7 +919,8 @@ pub fn graphSampleWire(
 
 pub fn graphHitPort(g: *const NodeGraph, px: f32, py: f32, radius: f32) i32 {
     if (!math.isFinite(px) or !math.isFinite(py) or !math.isFinite(radius) or radius <= 0.0) return -1;
-    var best_d2 = radius * radius;
+    const r64: f64 = radius;
+    var best_d2: f64 = r64 * r64;
     var best_id: i32 = -1;
 
     for (0..GRAPH_MAX_PORTS) |i| {
@@ -888,10 +928,10 @@ pub fn graphHitPort(g: *const NodeGraph, px: f32, py: f32, radius: f32) i32 {
         if (!p.alive or p.node_id >= GRAPH_MAX_NODES) continue;
         const node = g.nodes[p.node_id];
         if (!node.alive) continue;
-        const wx = node.x + p.local_x;
-        const wy = node.y + p.local_y;
-        const dx = wx - px;
-        const dy = wy - py;
+        const wx: f64 = @as(f64, node.x) + @as(f64, p.local_x);
+        const wy: f64 = @as(f64, node.y) + @as(f64, p.local_y);
+        const dx = wx - @as(f64, px);
+        const dy = wy - @as(f64, py);
         const d2 = dx * dx + dy * dy;
         if (d2 <= best_d2) {
             best_d2 = d2;
@@ -1042,6 +1082,10 @@ export fn mf_graph_hit_port(g: ?*const NodeGraph, px: f32, py: f32, radius: f32)
 export fn mf_graph_hit_node(g: ?*const NodeGraph, px: f32, py: f32) i32 {
     const gp = g orelse return -1;
     return graphHitNode(gp, px, py);
+}
+
+export fn mf_graph_struct_size() usize {
+    return @sizeOf(NodeGraph);
 }
 
 // =========================================================================
@@ -1207,4 +1251,56 @@ test "NodeGraph cycle rejection, typed ports, Kahn topo sort, wire sampling & hi
     try std.testing.expectApproxEqAbs(@as(f32, 120.0), wire[0].x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 200.0), wire[16].x, 1e-4);
     try std.testing.expectApproxEqAbs(@as(f32, 160.0), wire[8].x, 1e-3);
+}
+
+test "Regression: niceTicks small/extreme, FFT large-scale, hitSeries exact & NodeGraph OOB safety" {
+    // 1. Small constant range uses relative padding (not +/- 1.0)
+    const small_eq = niceTicks(0.05, 0.05, 5);
+    try std.testing.expect(small_eq.valid);
+    try std.testing.expect(small_eq.nice_min <= 0.05 and small_eq.nice_max >= 0.05);
+    try std.testing.expect((small_eq.nice_max - small_eq.nice_min) < 0.1);
+
+    // 2. Extreme FLT_MAX range never emits non-finite ticks
+    const extreme = niceTicks(-math.floatMax(f32), math.floatMax(f32), 5);
+    if (extreme.valid) {
+        try std.testing.expect(math.isFinite(extreme.nice_min) and math.isFinite(extreme.nice_max) and math.isFinite(extreme.step));
+        for (0..extreme.tick_count) |k| {
+            try std.testing.expect(math.isFinite(extreme.ticks[k]));
+        }
+    }
+
+    // 3. Large-amplitude FFT stays finite & accurate (f64 magnitude avoids f32 squaring overflow)
+    var big_sig: [64]f32 = undefined;
+    for (0..64) |i| {
+        const phase = 2.0 * math.pi * 4.0 * @as(f32, @floatFromInt(i)) / 64.0;
+        big_sig[i] = 1e20 * @sin(phase);
+    }
+    var lin: [33]f32 = undefined;
+    var db: [33]f32 = undefined;
+    try std.testing.expectEqual(@as(u32, 33), fftRealMagnitude(&big_sig, false, &lin, &db));
+    try std.testing.expect(math.isFinite(lin[4]) and lin[4] > 0.9e20 and lin[4] < 1.1e20);
+
+    // 4. hitSeries max_dist == 0.0 exact hit & huge coordinates
+    const pts = [_]ChartPoint{ .{ .x = 1e20, .y = 1e20 }, .{ .x = 5.0, .y = 5.0 } };
+    try std.testing.expectEqual(@as(i32, 1), hitSeries(&pts, 5.0, 5.0, 0.0).index);
+    try std.testing.expectEqual(@as(i32, -1), hitSeries(&pts, 5.1, 5.0, 0.0).index);
+    const far_hit = hitSeries(&pts, 1e20, 1e20, 10.0);
+    try std.testing.expectEqual(@as(i32, 0), far_hit.index);
+    try std.testing.expect(math.isFinite(far_hit.distance));
+
+    // 5. NodeGraph: removeNode clears selected, addNode rejects x+w overflow, corrupt edges never panic
+    var g: NodeGraph = undefined;
+    graphInit(&g);
+    try std.testing.expectEqual(@as(i32, -1), graphAddNode(&g, math.floatMax(f32), 0, math.floatMax(f32), 10, 0));
+    const n0 = graphAddNode(&g, 0, 0, 50, 50, 1);
+    try std.testing.expectEqual(@as(i32, 0), n0);
+    g.nodes[0].selected = true;
+    try std.testing.expect(graphRemoveNode(&g, 0));
+    try std.testing.expect(!g.nodes[0].selected);
+
+    // Corrupt OOB edge indices safely ignored by graphTopoSort
+    _ = graphAddNode(&g, 0, 0, 50, 50, 1);
+    g.edges[0] = .{ .id = 0, .from_port = 999, .to_port = 999, .alive = true };
+    var order: [4]u32 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), graphTopoSort(&g, &order));
 }

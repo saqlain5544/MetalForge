@@ -69,7 +69,6 @@ typedef struct {
     float x;
     float y;
     float width;
-    float pressure;
 } MfCanvasPoint;
 
 typedef struct {
@@ -83,26 +82,21 @@ typedef struct {
 typedef struct {
     uint32_t point_offset;
     uint32_t point_count;
-    uint32_t tool;
     float    color[4];
     float    size;
     float    opacity;
-    float    min_x;
-    float    min_y;
-    float    max_x;
-    float    max_y;
     uint32_t hidden_by_op;
+    uint8_t  tool;         /* MfCanvasTool */
     uint8_t  layer_idx;
     bool     filled;
     bool     visible;
-    uint8_t  _pad;
 } MfCanvasStroke;
 
 typedef struct {
-    uint32_t stroke_idx;
     uint32_t group_id;
     uint32_t op_id;
-    uint32_t watermark;
+    uint16_t stroke_idx;
+    uint16_t watermark;
     uint8_t  kind;
     uint8_t  layer_mask;
     uint8_t  _pad[2];
@@ -121,6 +115,7 @@ typedef struct {
     uint32_t       undo_len;
     uint32_t       next_op_id;
     uint32_t       next_group_id;
+    uint32_t       active_eraser_group;
     uint32_t       active_point_count;
     MfCanvasBrush  active_brush;
     float          stab_x;
@@ -214,9 +209,29 @@ bool mf_canvas_tessellate_visible(
     uint32_t *out_index_count,
     uint32_t *out_culled_strokes);
 
-/* Zero-Alloc Vector SVG Export & Rich Multi-Layer Demo Seed */
+/* Zero-Alloc Vector SVG Export & Rich Multi-Layer Demo Seed.
+ * Dry-run size query: pass out_buf == NULL with a non-NULL out_len to compute
+ * the exact required length (excluding NUL); returns false in dry-run mode. */
 bool mf_canvas_export_svg(const MfCanvas *canvas, char *out_buf, size_t cap, size_t *out_len);
 void mf_canvas_seed_demo(MfCanvas *canvas);
+
+/* Ergonomic inline C helpers (zero ABI impact) */
+static inline MfCanvasCamera mf_canvas_camera_default(void) {
+    MfCanvasCamera cam = { 0.0f, 0.0f, 1.0f };
+    return cam;
+}
+
+static inline bool mf_canvas_layer_is_editable(const MfCanvasLayer *layer) {
+    return layer != NULL && layer->visible && !layer->locked;
+}
+
+static inline MfCanvasBrush mf_canvas_brush_with_color(MfCanvasBrush brush, float r, float g, float b, float a) {
+    brush.color[0] = r;
+    brush.color[1] = g;
+    brush.color[2] = b;
+    brush.color[3] = a;
+    return brush;
+}
 
 #ifdef __cplusplus
 }
