@@ -204,6 +204,38 @@ static inline simd_float4 mf_dom_rect_intersect(simd_float4 a, simd_float4 b) {
     return simd_make_float4(x0, y0, x1 - x0, y1 - y0);
 }
 
+static simd_float4 mf_dom_box_screen_aabb(MfCssMat4 wm, MfRect box) {
+    const float *m = wm.m;
+    /* Fast path for pure 2D scale+translate (handles negative scales via fminf/fmaxf) */
+    if (fabsf(m[1]) < 1e-5f && fabsf(m[2]) < 1e-5f && fabsf(m[3]) < 1e-5f &&
+        fabsf(m[4]) < 1e-5f && fabsf(m[6]) < 1e-5f && fabsf(m[7]) < 1e-5f &&
+        fabsf(m[15] - 1.0f) < 1e-5f) {
+        float x0 = m[0] * box.x + m[12];
+        float y0 = m[5] * box.y + m[13];
+        float x1 = m[0] * (box.x + box.w) + m[12];
+        float y1 = m[5] * (box.y + box.h) + m[13];
+        float minX = fminf(x0, x1), maxX = fmaxf(x0, x1);
+        float minY = fminf(y0, y1), maxY = fmaxf(y0, y1);
+        return simd_make_float4(minX, minY, fmaxf(0.0f, maxX - minX), fmaxf(0.0f, maxY - minY));
+    }
+    float minX = 1e9f, minY = 1e9f, maxX = -1e9f, maxY = -1e9f;
+    BOOL any = NO;
+    const float cx[4] = { box.x, box.x + box.w, box.x + box.w, box.x };
+    const float cy[4] = { box.y, box.y, box.y + box.h, box.y + box.h };
+    for (int i = 0; i < 4; i++) {
+        float px = 0.0f, py = 0.0f;
+        if (mf_css_mat4_project_point(wm, cx[i], cy[i], &px, &py)) {
+            if (px < minX) minX = px;
+            if (py < minY) minY = py;
+            if (px > maxX) maxX = px;
+            if (py > maxY) maxY = py;
+            any = YES;
+        }
+    }
+    if (!any) return simd_make_float4(0, 0, 0, 0);
+    return simd_make_float4(minX, minY, fmaxf(0.0f, maxX - minX), fmaxf(0.0f, maxY - minY));
+}
+
 static BOOL mf_dom_ancestor_clip(const MfCssTree *tree, uint32_t cid, simd_float4 *outRect, float *outRad) {
     BOOL hasClip = NO;
     simd_float4 clip = simd_make_float4(0, 0, 0, 0);
@@ -215,10 +247,7 @@ static BOOL mf_dom_ancestor_clip(const MfCssTree *tree, uint32_t cid, simd_float
         if (ast && (ast->overflow_x != MF_CSS_OVERFLOW_VISIBLE ||
                     ast->overflow_y != MF_CSS_OVERFLOW_VISIBLE)) {
             MfCssLayoutResult alr = mf_css_tree_get_layout(tree, anc);
-            const float *m = alr.world_matrix.m;
-            MfRect pb = alr.padding_box;
-            simd_float4 aRect = simd_make_float4(m[0] * pb.x + m[12], m[5] * pb.y + m[13],
-                                                 fabsf(m[0]) * pb.w, fabsf(m[5]) * pb.h);
+            simd_float4 aRect = mf_dom_box_screen_aabb(alr.world_matrix, alr.padding_box);
             if (!hasClip) {
                 clip = aRect;
                 rad = fmaxf(fmaxf(alr.resolved_radius[0], alr.resolved_radius[1]),
@@ -274,13 +303,9 @@ static BOOL mf_dom_ancestor_clip(const MfCssTree *tree, uint32_t cid, simd_float
         BOOL hasAncClip = mf_dom_ancestor_clip(tree, cid, &clipRect, &clipRad);
         if (hasAncClip) {
             if (clipRect.z <= 0.0f || clipRect.w <= 0.0f) continue;
-            const float *m = lr.world_matrix.m;
-            float sx0 = m[0] * lr.border_box.x + m[12];
-            float sy0 = m[5] * lr.border_box.y + m[13];
-            float sx1 = sx0 + fabsf(m[0]) * lr.border_box.w;
-            float sy1 = sy0 + fabsf(m[5]) * lr.border_box.h;
-            if (sx1 + 4.0f < clipRect.x || sx0 - 4.0f > clipRect.x + clipRect.z ||
-                sy1 + 4.0f < clipRect.y || sy0 - 4.0f > clipRect.y + clipRect.w) {
+            simd_float4 wBox = mf_dom_box_screen_aabb(lr.world_matrix, lr.border_box);
+            if (wBox.x + wBox.z + 4.0f < clipRect.x || wBox.x - 4.0f > clipRect.x + clipRect.z ||
+                wBox.y + wBox.w + 4.0f < clipRect.y || wBox.y - 4.0f > clipRect.y + clipRect.w) {
                 continue;
             }
             if (clipRad > 0.5f) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
@@ -588,17 +613,27 @@ static BOOL mf_dom_ancestor_clip(const MfCssTree *tree, uint32_t cid, simd_float
                         }
                         size_t curLen = 0;
                         const char *cur = mf_dom_get_value_str(_dom, fid, &curLen);
-                        char combined[1536];
-                        size_t copyCur = (cur && curLen < sizeof(combined) - 1) ? curLen : 0;
-                        if (copyCur > 0) memcpy(combined, cur, copyCur);
-                        size_t avail = sizeof(combined) - 1 - copyCur;
-                        size_t add = clen < avail ? clen : avail;
-                        if (add < clen) {
-                            while (add > 0 && ((unsigned char)clip[add] & 0xC0) == 0x80) add--;
+                        if (!cur) curLen = 0;
+                        const size_t maxCombined = 65535u;
+                        if (curLen < maxCombined) {
+                            size_t avail = maxCombined - curLen;
+                            size_t add = clen < avail ? clen : avail;
+                            if (add < clen) {
+                                while (add > 0 && ((unsigned char)clip[add] & 0xC0) == 0x80) add--;
+                            }
+                            if (add > 0) {
+                                char stackBuf[1536];
+                                size_t totalLen = curLen + add;
+                                char *dst = (totalLen < sizeof(stackBuf)) ? stackBuf : (char *)malloc(totalLen + 1u);
+                                if (dst) {
+                                    if (curLen > 0) memcpy(dst, cur, curLen);
+                                    memcpy(dst + curLen, clip, add);
+                                    dst[totalLen] = '\0';
+                                    mf_dom_set_value_str(_dom, fid, dst, totalLen);
+                                    if (dst != stackBuf) free(dst);
+                                }
+                            }
                         }
-                        if (add > 0) memcpy(combined + copyCur, clip, add);
-                        combined[copyCur + add] = '\0';
-                        mf_dom_set_value_str(_dom, fid, combined, copyCur + add);
                     }
                     return YES;
                 }

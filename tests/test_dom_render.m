@@ -7,6 +7,7 @@
 #include <string.h>
 
 #import "mf_dom_metal.h"
+#include "mf_platform.h"
 #include "mf_telemetry.h"
 
 static int g_pass = 0;
@@ -316,6 +317,51 @@ int main(void) {
         CHECK([host handleScrollDeltaX:0.0 deltaY:-2.0 precise:NO phase:NSEventPhaseNone momentumPhase:NSEventPhaseNone at:insideScroll] == YES);
         mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
         CHECK(sy > syEnded + 30.0f);
+
+        /* Regression: Cmd+V paste into >= 1536B textarea must NOT wipe existing content,
+         * and negative-scale / rotated ancestor overflow clips must not miscull interactive chrome. */
+        [host resetDocument];
+        NSString *regHtml =
+            @"<div style='width: 100%; height: 100%; padding: 20px;'>\n"
+             "  <textarea id='big-ta' style='width: 300px; height: 80px;'></textarea>\n"
+             "  <div style='overflow: hidden; transform: scaleX(-1) rotate(12deg); width: 220px; height: 80px; padding: 12px; background: #1e293b;'>\n"
+             "    <switch id='flip-sw' checked />\n"
+             "    <slider id='flip-sl' min='0' max='100' value='50' />\n"
+             "  </div>\n"
+             "</div>\n";
+        CHECK([host mountHTML:regHtml] != MF_DOM_INVALID);
+        uint32_t bigTa = mf_dom_get_by_id(host.dom, "big-ta");
+        CHECK(bigTa != MF_DOM_INVALID);
+        char bigInit[2001];
+        memset(bigInit, 'A', 2000);
+        bigInit[2000] = '\0';
+        mf_dom_set_value_str(host.dom, bigTa, bigInit, 2000);
+        size_t maxNodeText = 0;
+        mf_dom_get_value_str(host.dom, bigTa, &maxNodeText);
+        CHECK(maxNodeText >= 255);
+        mf_dom_focus(host.dom, bigTa);
+        mf_clipboard_set("XYZ");
+        CHECK([host handleKeyDownEvent:cmdV] == YES);
+        size_t afterFullLen = 0;
+        const char *afterFull = mf_dom_get_value_str(host.dom, bigTa, &afterFullLen);
+        CHECK(afterFull != NULL && afterFullLen == maxNodeText && afterFull[0] == 'A');
+
+        /* Near-full textarea paste appends cleanly without wiping prefix */
+        size_t nearFullLen = maxNodeText > 10 ? (maxNodeText - 5) : 4;
+        mf_dom_set_value_str(host.dom, bigTa, bigInit, nearFullLen);
+        CHECK([host handleKeyDownEvent:cmdV] == YES);
+        size_t afterNearLen = 0;
+        const char *afterNear = mf_dom_get_value_str(host.dom, bigTa, &afterNearLen);
+        CHECK(afterNear != NULL && afterNearLen == nearFullLen + 3 &&
+              afterNear[0] == 'A' &&
+              strncmp(afterNear + nearFullLen, "XYZ", 3) == 0);
+
+        NSString *regPng = @"/tmp/mf_test_dom_reg.png";
+        CHECK([gfx renderSnapshotToPng:regPng width:480 height:320 dt:(1.0f / 60.0f) time:0.5]);
+        MFMetalStats stReg = mf_metal_get_stats(gfx);
+        CHECK(stReg.drawCalls >= 4);
+        CHECK(stReg.unbalancedClipPops == 0);
+        [[NSFileManager defaultManager] removeItemAtPath:regPng error:nil];
 
         [host purgeCaches];
         CHECK(host.cssRenderer.textCacheBytes == 0);
