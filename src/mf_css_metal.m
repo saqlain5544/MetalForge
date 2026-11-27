@@ -7,13 +7,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MF_CSS_TEXT_CACHE_SETS    128
-#define MF_CSS_TEXT_CACHE_WAYS    4
-#define MF_CSS_TEXT_CACHE_CAP     (MF_CSS_TEXT_CACHE_SETS * MF_CSS_TEXT_CACHE_WAYS)
-#define MF_CSS_FONT_CACHE_SETS    16
-#define MF_CSS_FONT_CACHE_WAYS    4
-#define MF_CSS_FONT_CACHE_CAP     (MF_CSS_FONT_CACHE_SETS * MF_CSS_FONT_CACHE_WAYS)
-#define MF_CSS_MEASURE_CACHE_CAP  512
+#define MF_CSS_TEXT_CACHE_SETS            128
+#define MF_CSS_TEXT_CACHE_WAYS            4
+#define MF_CSS_TEXT_CACHE_CAP             (MF_CSS_TEXT_CACHE_SETS * MF_CSS_TEXT_CACHE_WAYS)
+#define MF_CSS_TEXT_CACHE_DEFAULT_BYTES   (16u * 1024u * 1024u)
+#define MF_CSS_BAKE_SCRATCH_SOFT_CAP      (512u * 1024u)
+#define MF_CSS_FONT_CACHE_SETS            16
+#define MF_CSS_FONT_CACHE_WAYS            4
+#define MF_CSS_FONT_CACHE_CAP             (MF_CSS_FONT_CACHE_SETS * MF_CSS_FONT_CACHE_WAYS)
+#define MF_CSS_MEASURE_CACHE_CAP          512
 
 typedef struct {
     uint64_t key;
@@ -21,9 +23,17 @@ typedef struct {
     float    pt_w;
     float    pt_h;
     float    pad;
+    size_t   tex_bytes;
     __strong id<MTLTexture> tex;
     uint8_t  used;
 } MfCssTextCacheSlot;
+
+typedef struct {
+    uint32_t    gen;
+    uint8_t     has_clip;
+    float       radius;
+    simd_float4 rect;
+} MfCssAncClipMemo;
 
 typedef struct {
     uint64_t key;
@@ -364,13 +374,52 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
     MfCssFontCacheSlot     _fontCache[MF_CSS_FONT_CACHE_CAP];
     MfCssMeasureSlot       _minmaxCache[MF_CSS_MEASURE_CACHE_CAP];
     MfCssMeasureSlot       _wrapCache[MF_CSS_MEASURE_CACHE_CAP];
+    MfCssAncClipMemo      *_ancClipMemo;
+    uint32_t               _ancClipGen;
+    CGColorSpaceRef        _colorSpace;
     uint8_t               *_bakeScratch;
     size_t                 _bakeScratchCap;
+    size_t                 _textCacheBytes;
+    size_t                 _textCacheMaxBytes;
+    uint32_t               _textCacheCount;
     uint64_t               _useClock;
     MfCssMeasureBridge     _measureBridge;
 }
 
 - (MFMetalContext *)metalContext { return _gfx; }
+- (size_t)textCacheBytes         { return _textCacheBytes; }
+- (uint32_t)textCacheCount       { return _textCacheCount; }
+- (size_t)textCacheMaxBytes      { return _textCacheMaxBytes; }
+
+- (void)_evictOldestTextSlotExcluding:(int)excludeIdx {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (int i = 0; i < MF_CSS_TEXT_CACHE_CAP; i++) {
+        if (i == excludeIdx || !_textCache[i].used) continue;
+        if (_textCache[i].last_use < oldest) {
+            oldest = _textCache[i].last_use;
+            victim = i;
+        }
+    }
+    if (victim < 0) return;
+    if (_textCacheBytes >= _textCache[victim].tex_bytes) {
+        _textCacheBytes -= _textCache[victim].tex_bytes;
+    } else {
+        _textCacheBytes = 0;
+    }
+    _textCache[victim].tex = nil;
+    _textCache[victim].tex_bytes = 0;
+    _textCache[victim].used = 0;
+    _textCache[victim].key = 0;
+    if (_textCacheCount > 0) _textCacheCount--;
+}
+
+- (void)setTextCacheMaxBytes:(size_t)maxBytes {
+    _textCacheMaxBytes = maxBytes > 0 ? maxBytes : MF_CSS_TEXT_CACHE_DEFAULT_BYTES;
+    while (_textCacheCount > 0 && _textCacheBytes > _textCacheMaxBytes) {
+        [self _evictOldestTextSlotExcluding:-1];
+    }
+}
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx {
     if ((self = [super init])) {
@@ -379,8 +428,14 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
         memset(_fontCache, 0, sizeof(_fontCache));
         memset(_minmaxCache, 0, sizeof(_minmaxCache));
         memset(_wrapCache, 0, sizeof(_wrapCache));
+        _ancClipMemo = NULL;
+        _ancClipGen = 0;
+        _colorSpace = CGColorSpaceCreateDeviceRGB();
         _bakeScratch = NULL;
         _bakeScratchCap = 0;
+        _textCacheBytes = 0;
+        _textCacheMaxBytes = MF_CSS_TEXT_CACHE_DEFAULT_BYTES;
+        _textCacheCount = 0;
         _useClock = 1;
         _measureBridge.tree = NULL;
         _measureBridge.renderer = self;
@@ -394,6 +449,14 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
         _fontCache[i].font = nil;
         _fontCache[i].used = 0;
     }
+    if (_colorSpace) {
+        CGColorSpaceRelease(_colorSpace);
+        _colorSpace = NULL;
+    }
+    if (_ancClipMemo) {
+        free(_ancClipMemo);
+        _ancClipMemo = NULL;
+    }
     if (_bakeScratch) {
         free(_bakeScratch);
         _bakeScratch = NULL;
@@ -404,11 +467,19 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
 - (void)purgeTextCache {
     for (int i = 0; i < MF_CSS_TEXT_CACHE_CAP; i++) {
         _textCache[i].tex = nil;
+        _textCache[i].tex_bytes = 0;
         _textCache[i].used = 0;
         _textCache[i].key = 0;
     }
+    _textCacheBytes = 0;
+    _textCacheCount = 0;
     memset(_minmaxCache, 0, sizeof(_minmaxCache));
     memset(_wrapCache, 0, sizeof(_wrapCache));
+    if (_bakeScratch) {
+        free(_bakeScratch);
+        _bakeScratch = NULL;
+        _bakeScratchCap = 0;
+    }
 }
 
 - (MfCssFontCacheSlot *)_cachedFontForTypo:(const MfCssTypography *)typo size:(float)sz {
@@ -540,12 +611,14 @@ static inline simd_float4 mf_css_rect_intersect(simd_float4 a, simd_float4 b) {
     if (!str) return (float)len * fs * 0.55f;
 
     NSFont *font = fc ? fc->font : mf_css_build_nsfont(typo, fs);
+    if (!font) return (float)len * fs * 0.55f;
     NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithObject:font forKey:NSFontAttributeName];
     if (typo && fabsf(typo->letter_spacing) > 1e-4f) {
         attrs[NSKernAttributeName] = @(typo->letter_spacing);
     }
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:str attributes:attrs];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
+    if (!line) return (float)len * fs * 0.55f;
     double adv = CTLineGetTypographicBounds(line, NULL, NULL, NULL);
     CFRelease(line);
 
@@ -615,14 +688,17 @@ static void mf_css_draw_decoration(CGContextRef cg,
                              maxHeight:(float)maxH
                             typography:(const MfCssTypography *)typo
                       resolvedFontSize:(float)resolvedFS {
-    if (!utf8 || len == 0 || !typo || !_gfx || !_gfx.device) return NULL;
-    float scale = fmaxf(1.0f, _gfx.backingScale);
+    if (!utf8 || len == 0 || !typo || !_gfx || !_gfx.device || !_colorSpace) return NULL;
+    float scale = fmaxf(1.0f, isfinite(_gfx.backingScale) ? _gfx.backingScale : 2.0f);
+    float safeMaxW = (isfinite(maxW) && maxW > 1.0f) ? fminf(maxW, 16384.0f) : 1.0f;
+    float safeMaxH = (isfinite(maxH) && maxH > 0.0f) ? fminf(maxH, 16384.0f) : 0.0f;
+    float safeFS   = (isfinite(resolvedFS) && resolvedFS > 0.0f) ? fminf(resolvedFS, 512.0f) : 14.0f;
 
     MfCssTypography effTypo = *typo;
-    effTypo.font_size = mf_css_px(resolvedFS > 0.0f ? resolvedFS : 14.0f);
+    effTypo.font_size = mf_css_px(safeFS);
 
     /* Compute cache hash covering text + all typography styling + layout width + scale */
-    uint32_t qW  = (uint32_t)lroundf(fmaxf(1.0f, maxW) * 2.0f);
+    uint32_t qW  = (uint32_t)lroundf(safeMaxW * 2.0f);
     uint32_t qFS = (uint32_t)lroundf(effTypo.font_size.value * 4.0f);
     uint32_t qSc = (uint32_t)lroundf(scale * 2.0f);
     MfColor4 rgbaC = effTypo.color.srgb;
@@ -635,7 +711,9 @@ static void mf_css_draw_decoration(CGContextRef cg,
     h = mf_fnv1a(&qSc, sizeof(qSc), h);
     h = mf_fnv1a(&rgbaC, sizeof(rgbaC), h);
     h = mf_fnv1a(&effTypo.font_generic, sizeof(effTypo.font_generic), h);
-    h = mf_fnv1a(effTypo.font_family, sizeof(effTypo.font_family), h);
+    if (effTypo.font_family[0] != '\0') {
+        h = mf_fnv1a(effTypo.font_family, strnlen(effTypo.font_family, sizeof(effTypo.font_family)), h);
+    }
     h = mf_fnv1a(&effTypo.font_weight, sizeof(effTypo.font_weight), h);
     h = mf_fnv1a(&effTypo.font_style, sizeof(effTypo.font_style), h);
     h = mf_fnv1a(&effTypo.line_height, sizeof(effTypo.line_height), h);
@@ -645,6 +723,7 @@ static void mf_css_draw_decoration(CGContextRef cg,
     h = mf_fnv1a(&effTypo.text_align, sizeof(effTypo.text_align), h);
     h = mf_fnv1a(&effTypo.text_decoration_line, sizeof(effTypo.text_decoration_line), h);
     h = mf_fnv1a(&effTypo.text_decoration_style, sizeof(effTypo.text_decoration_style), h);
+    h = mf_fnv1a(&effTypo.text_decoration_thickness, sizeof(effTypo.text_decoration_thickness), h);
     h = mf_fnv1a(&decC, sizeof(decC), h);
     h = mf_fnv1a(&effTypo.text_transform, sizeof(effTypo.text_transform), h);
     h = mf_fnv1a(&effTypo.white_space, sizeof(effTypo.white_space), h);
@@ -687,7 +766,7 @@ static void mf_css_draw_decoration(CGContextRef cg,
 
     MfCssFontCacheSlot *fc = [self _cachedFontForTypo:&effTypo size:effTypo.font_size.value];
     MfCssAdvanceCtx ac = { self, &effTypo, fc };
-    MfCssLineBreakResult br = mf_css_break_lines(useText, useLen, fmaxf(1.0f, maxW),
+    MfCssLineBreakResult br = mf_css_break_lines(useText, useLen, safeMaxW,
                                                  &effTypo, mf_css_advance_callback, &ac);
     if (br.line_count == 0) return NULL;
 
@@ -695,20 +774,36 @@ static void mf_css_draw_decoration(CGContextRef cg,
         ? effTypo.line_height_px
         : (effTypo.font_size.value * (effTypo.line_height > 0.0f ? effTypo.line_height : 1.45f));
 
+    float shOffX = isfinite(effTypo.text_shadow.offset_x) ? effTypo.text_shadow.offset_x : 0.0f;
+    float shOffY = isfinite(effTypo.text_shadow.offset_y) ? effTypo.text_shadow.offset_y : 0.0f;
+    float shBlur = isfinite(effTypo.text_shadow.blur_radius) ? fmaxf(0.0f, effTypo.text_shadow.blur_radius) : 0.0f;
     BOOL hasShadow = (shC.a > 0.004f &&
-                      (fabsf(effTypo.text_shadow.offset_x) > 0.01f ||
-                       fabsf(effTypo.text_shadow.offset_y) > 0.01f ||
-                       effTypo.text_shadow.blur_radius > 0.01f));
+                      (fabsf(shOffX) > 0.01f || fabsf(shOffY) > 0.01f || shBlur > 0.01f));
     float pad = hasShadow
-        ? ceilf(effTypo.text_shadow.blur_radius * 2.0f +
-                fmaxf(fabsf(effTypo.text_shadow.offset_x), fabsf(effTypo.text_shadow.offset_y))) + 4.0f
+        ? ceilf(shBlur * 2.0f + fmaxf(fabsf(shOffX), fabsf(shOffY))) + 4.0f
         : 4.0f;
 
-    float contentW = fmaxf(maxW, br.max_line_width);
+    MfScriptInfo si = mf_utf8_analyze(useText, useLen);
+    BOOL isRtl = (effTypo.direction == MF_CSS_DIR_RTL) || si.rtl_dominant;
+    uint32_t resolvedAlign = effTypo.text_align;
+    if (resolvedAlign == MF_CSS_TEXT_ALIGN_START) resolvedAlign = isRtl ? MF_CSS_TEXT_ALIGN_RIGHT : MF_CSS_TEXT_ALIGN_LEFT;
+    if (resolvedAlign == MF_CSS_TEXT_ALIGN_END)   resolvedAlign = isRtl ? MF_CSS_TEXT_ALIGN_LEFT  : MF_CSS_TEXT_ALIGN_RIGHT;
+
+    BOOL hasEllipsis = NO;
+    for (uint32_t li = 0; li < br.line_count; li++) {
+        if (br.lines[li].truncated_ellipsis) { hasEllipsis = YES; break; }
+    }
+    float extraW = ((effTypo.font_style != MF_CSS_FONT_STYLE_NORMAL) ? ceilf(effTypo.font_size.value * 0.25f) : 0.0f)
+                 + (hasEllipsis ? effTypo.font_size.value : 0.0f);
+    /* Tight-fit LTR left-aligned textures to actual text width (5x-20x VRAM savings on short labels in wide containers) */
+    BOOL tightLeft = (!isRtl && resolvedAlign == MF_CSS_TEXT_ALIGN_LEFT);
+    float contentW = tightLeft
+        ? fmaxf(1.0f, br.max_line_width + extraW + 2.0f)
+        : fmaxf(safeMaxW, br.max_line_width + extraW);
     float contentH = fmaxf(br.total_height, lineH);
-    if (maxH > 0.0f && contentH > maxH + lineH * 2.0f) {
+    if (safeMaxH > 0.0f && contentH > safeMaxH + lineH * 2.0f) {
         /* Cap huge overflow textures cleanly */
-        contentH = fminf(contentH, fmaxf(maxH + lineH * 2.0f, 2048.0f));
+        contentH = fminf(contentH, fmaxf(safeMaxH + lineH * 2.0f, 2048.0f));
     }
 
     float ptW = fmaxf(4.0f, ceilf(contentW + pad * 2.0f));
@@ -720,20 +815,29 @@ static void mf_css_draw_decoration(CGContextRef cg,
 
     size_t bpr = (size_t)pxW * 4u;
     size_t needBytes = (size_t)pxH * bpr;
-    if (needBytes > _bakeScratchCap) {
-        uint8_t *nb = (uint8_t *)realloc(_bakeScratch, needBytes);
-        if (!nb) return NULL;
-        _bakeScratch = nb;
-        _bakeScratchCap = needBytes;
+    uint8_t *buf = NULL;
+    BOOL tempBuf = NO;
+    if (needBytes <= MF_CSS_BAKE_SCRATCH_SOFT_CAP) {
+        if (needBytes > _bakeScratchCap) {
+            uint8_t *nb = (uint8_t *)realloc(_bakeScratch, needBytes);
+            if (!nb) return NULL;
+            _bakeScratch = nb;
+            _bakeScratchCap = needBytes;
+        }
+        buf = _bakeScratch;
+        memset(buf, 0, needBytes);
+    } else {
+        /* Avoid permanently pinning multi-MB scratch RAM for rare oversized text bakes */
+        buf = (uint8_t *)calloc(1, needBytes);
+        if (!buf) return NULL;
+        tempBuf = YES;
     }
-    uint8_t *buf = _bakeScratch;
-    memset(buf, 0, needBytes);
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGColorSpaceRef cs = _colorSpace;
     CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
                                             (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
     if (!cg) {
-        CGColorSpaceRelease(cs);
+        if (tempBuf) free(buf);
         return NULL;
     }
 
@@ -746,12 +850,15 @@ static void mf_css_draw_decoration(CGContextRef cg,
     CGContextSetShouldSubpixelPositionFonts(cg, true);
 
     NSFont *font = fc ? fc->font : mf_css_build_nsfont(&effTypo, effTypo.font_size.value);
+    if (!font) {
+        CGContextRelease(cg);
+        if (tempBuf) free(buf);
+        return NULL;
+    }
     float ascent  = fc ? fc->ascent  : (float)CTFontGetAscent((__bridge CTFontRef)font);
     float descent = fc ? fc->descent : (float)CTFontGetDescent((__bridge CTFontRef)font);
     NSColor *fgColor = [NSColor colorWithSRGBRed:rgbaC.r green:rgbaC.g blue:rgbaC.b alpha:rgbaC.a];
 
-    MfScriptInfo si = mf_utf8_analyze(useText, useLen);
-    BOOL isRtl = (effTypo.direction == MF_CSS_DIR_RTL) || si.rtl_dominant;
     NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
     ps.baseWritingDirection = isRtl ? NSWritingDirectionRightToLeft : NSWritingDirectionLeftToRight;
 
@@ -774,6 +881,9 @@ static void mf_css_draw_decoration(CGContextRef cg,
         ? simd_make_float4(decC.r, decC.g, decC.b, decC.a)
         : simd_make_float4(rgbaC.r, rgbaC.g, rgbaC.b, rgbaC.a);
 
+    float cachedSpaceAdv = fc ? (fc->ascii_adv[' '] + effTypo.word_spacing)
+                              : [self measureText:" " length:1 typography:&effTypo];
+
     for (uint32_t li = 0; li < br.line_count; li++) {
         MfCssTextLine ln = br.lines[li];
         if (ln.start_byte > useLen) continue;
@@ -788,17 +898,13 @@ static void mf_css_draw_decoration(CGContextRef cg,
             lineStr = [lineStr stringByAppendingString:@"…"];
         }
 
-        /* Compute horizontal alignment inside maxW */
+        /* Compute horizontal alignment inside safeMaxW */
         float lineW = ln.width;
         float lx = pad;
-        uint32_t align = effTypo.text_align;
-        if (align == MF_CSS_TEXT_ALIGN_START) align = isRtl ? MF_CSS_TEXT_ALIGN_RIGHT : MF_CSS_TEXT_ALIGN_LEFT;
-        if (align == MF_CSS_TEXT_ALIGN_END)   align = isRtl ? MF_CSS_TEXT_ALIGN_LEFT  : MF_CSS_TEXT_ALIGN_RIGHT;
-
-        if (align == MF_CSS_TEXT_ALIGN_CENTER) {
-            lx = pad + fmaxf(0.0f, (maxW - lineW) * 0.5f);
-        } else if (align == MF_CSS_TEXT_ALIGN_RIGHT) {
-            lx = pad + fmaxf(0.0f, maxW - lineW);
+        if (resolvedAlign == MF_CSS_TEXT_ALIGN_CENTER) {
+            lx = pad + fmaxf(0.0f, (safeMaxW - lineW) * 0.5f);
+        } else if (resolvedAlign == MF_CSS_TEXT_ALIGN_RIGHT) {
+            lx = pad + fmaxf(0.0f, safeMaxW - lineW);
         }
 
         /* CoreGraphics Y=0 is bottom of canvas; top of line `li` is at top-down y = pad + li * lineH */
@@ -810,41 +916,44 @@ static void mf_css_draw_decoration(CGContextRef cg,
         if (cgShadowCol) {
             /* CGContext shadow Y-offset is flipped relative to CSS (+Y down) */
             CGContextSetShadowWithColor(cg,
-                                        CGSizeMake(effTypo.text_shadow.offset_x, -effTypo.text_shadow.offset_y),
-                                        effTypo.text_shadow.blur_radius,
+                                        CGSizeMake(shOffX, -shOffY),
+                                        shBlur,
                                         cgShadowCol);
         }
 
         float drawnWidth = lineW;
-        if (ln.extra_word_spacing > 0.05f && align == MF_CSS_TEXT_ALIGN_JUSTIFY && !isRtl) {
+        if (ln.extra_word_spacing > 0.05f && resolvedAlign == MF_CSS_TEXT_ALIGN_JUSTIFY && !isRtl) {
             /* Draw word-by-word with exact Knuth-Plass justification glue */
             NSArray<NSString *> *words = [lineStr componentsSeparatedByString:@" "];
-            float spaceAdv = [self measureText:" " length:1 typography:&effTypo];
             float penX = lx;
             for (NSUInteger wi = 0; wi < words.count; wi++) {
                 NSString *wStr = words[wi];
                 if (wStr.length > 0) {
                     NSAttributedString *was = [[NSAttributedString alloc] initWithString:wStr attributes:attrs];
                     CTLineRef wLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)was);
-                    CGContextSetTextPosition(cg, penX, cgBaselineY);
-                    CTLineDraw(wLine, cg);
-                    double wAdv = CTLineGetTypographicBounds(wLine, NULL, NULL, NULL);
-                    CFRelease(wLine);
-                    penX += (float)wAdv;
+                    if (wLine) {
+                        CGContextSetTextPosition(cg, penX, cgBaselineY);
+                        CTLineDraw(wLine, cg);
+                        double wAdv = CTLineGetTypographicBounds(wLine, NULL, NULL, NULL);
+                        CFRelease(wLine);
+                        penX += (float)wAdv;
+                    }
                 }
                 if (wi + 1 < words.count) {
-                    penX += spaceAdv + ln.extra_word_spacing;
+                    penX += cachedSpaceAdv + ln.extra_word_spacing;
                 }
             }
             drawnWidth = penX - lx;
         } else {
             NSAttributedString *las = [[NSAttributedString alloc] initWithString:lineStr attributes:attrs];
             CTLineRef ctLine = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)las);
-            CGContextSetTextPosition(cg, lx, cgBaselineY);
-            CTLineDraw(ctLine, cg);
-            double adv = CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL);
-            CFRelease(ctLine);
-            drawnWidth = (float)adv;
+            if (ctLine) {
+                CGContextSetTextPosition(cg, lx, cgBaselineY);
+                CTLineDraw(ctLine, cg);
+                double adv = CTLineGetTypographicBounds(ctLine, NULL, NULL, NULL);
+                CFRelease(ctLine);
+                drawnWidth = (float)adv;
+            }
         }
         CGContextRestoreGState(cg);
 
@@ -873,7 +982,6 @@ static void mf_css_draw_decoration(CGContextRef cg,
 
     if (cgShadowCol) CGColorRelease(cgShadowCol);
     CGContextRelease(cg);
-    CGColorSpaceRelease(cs);
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:(NSUInteger)pxW
@@ -885,16 +993,34 @@ static void mf_css_draw_decoration(CGContextRef cg,
         [tex replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH)
                mipmapLevel:0 withBytes:buf bytesPerRow:bpr];
     }
+    if (tempBuf) free(buf);
     if (!tex) return NULL;
 
     MfCssTextCacheSlot *slot = &_textCache[lruSlot];
+    if (slot->used) {
+        if (_textCacheBytes >= slot->tex_bytes) _textCacheBytes -= slot->tex_bytes;
+        else _textCacheBytes = 0;
+        slot->tex = nil;
+        slot->tex_bytes = 0;
+        slot->used = 0;
+        if (_textCacheCount > 0) _textCacheCount--;
+    }
+
+    /* Enforce VRAM byte budget via global LRU eviction */
+    while (_textCacheCount > 0 && (_textCacheBytes + needBytes > _textCacheMaxBytes)) {
+        [self _evictOldestTextSlotExcluding:lruSlot];
+    }
+
     slot->key = h;
     slot->last_use = ++_useClock;
     slot->pt_w = ptW;
     slot->pt_h = ptH;
     slot->pad = pad;
+    slot->tex_bytes = needBytes;
     slot->tex = tex;
     slot->used = 1;
+    _textCacheBytes += needBytes;
+    _textCacheCount++;
     return slot;
 }
 
@@ -924,52 +1050,116 @@ static void mf_css_fill_box_common(MfCssBoxUniforms *u,
     }
 }
 
-/* Compute intersected ancestor overflow clip for nodeId */
-static BOOL mf_css_compute_ancestor_clip(const MfCssTree *tree,
-                                         uint32_t nodeId,
-                                         simd_float4 *outRect,
-                                         float *outRadius) {
-    BOOL hasClip = NO;
-    simd_float4 clip = simd_make_float4(0, 0, 0, 0);
-    float rad = 0.0f;
+static inline BOOL mf_css_mat4_is_simple_2d(const float *m) {
+    return (fabsf(m[1]) < 1e-4f && fabsf(m[4]) < 1e-4f &&
+            fabsf(m[3]) < 1e-4f && fabsf(m[7]) < 1e-4f &&
+            fabsf(m[11]) < 1e-4f && fabsf(m[15] - 1.0f) < 1e-4f);
+}
 
-    uint32_t anc = mf_css_tree_parent(tree, nodeId);
-    int guard = 0;
-    while (anc != MF_CSS_INVALID && guard++ < 64) {
-        const MfCssStyle *ast = mf_css_tree_get_computed_style(tree, anc);
-        if (ast && (ast->overflow_x != MF_CSS_OVERFLOW_VISIBLE ||
-                    ast->overflow_y != MF_CSS_OVERFLOW_VISIBLE)) {
-            MfCssLayoutResult alr = mf_css_tree_get_layout(tree, anc);
-            /* Transform padding_box into screen AABB */
-            MfRect pb = alr.padding_box;
-            float cx[4] = { pb.x, pb.x + pb.w, pb.x + pb.w, pb.x };
-            float cy[4] = { pb.y, pb.y,        pb.y + pb.h, pb.y + pb.h };
-            float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
-            for (int k = 0; k < 4; k++) {
-                float sx = cx[k], sy = cy[k];
-                mf_css_mat4_project_point(alr.world_matrix, cx[k], cy[k], &sx, &sy);
-                if (sx < minX) minX = sx;
-                if (sy < minY) minY = sy;
-                if (sx > maxX) maxX = sx;
-                if (sy > maxY) maxY = sy;
-            }
-            simd_float4 aRect = simd_make_float4(minX, minY, fmaxf(0.0f, maxX - minX), fmaxf(0.0f, maxY - minY));
-            if (!hasClip) {
-                clip = aRect;
-                rad = fmaxf(fmaxf(alr.resolved_radius[0], alr.resolved_radius[1]),
-                            fmaxf(alr.resolved_radius[2], alr.resolved_radius[3]));
-                hasClip = YES;
-            } else {
-                clip = mf_css_rect_intersect(clip, aRect);
-                rad = 0.0f; /* Multiple nested rounded clips -> rectangular hardware scissor intersection */
-            }
+static inline BOOL mf_css_filter_is_identity(const MfCssFilter *f) {
+    if (!f) return YES;
+    return (fabsf(f->brightness - 1.0f) < 1e-4f &&
+            fabsf(f->contrast - 1.0f) < 1e-4f &&
+            fabsf(f->saturate - 1.0f) < 1e-4f &&
+            fabsf(f->grayscale) < 1e-4f &&
+            fabsf(f->sepia) < 1e-4f &&
+            fabsf(f->invert) < 1e-4f &&
+            fabsf(f->hue_rotate_deg) < 1e-4f);
+}
+
+/* Compute screen-space AABB for a container padding_box (fast-path for 2D transforms) */
+static inline simd_float4 mf_css_box_screen_aabb(MfRect pb, MfCssMat4 wm) {
+    const float *m = wm.m;
+    if (mf_css_mat4_is_simple_2d(m)) {
+        float sx0 = m[0] * pb.x + m[12];
+        float sy0 = m[5] * pb.y + m[13];
+        float sx1 = m[0] * (pb.x + pb.w) + m[12];
+        float sy1 = m[5] * (pb.y + pb.h) + m[13];
+        float minX = fminf(sx0, sx1), maxX = fmaxf(sx0, sx1);
+        float minY = fminf(sy0, sy1), maxY = fmaxf(sy0, sy1);
+        return simd_make_float4(minX, minY, fmaxf(0.0f, maxX - minX), fmaxf(0.0f, maxY - minY));
+    }
+    float cx[4] = { pb.x, pb.x + pb.w, pb.x + pb.w, pb.x };
+    float cy[4] = { pb.y, pb.y,        pb.y + pb.h, pb.y + pb.h };
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    BOOL anyOk = NO;
+    for (int k = 0; k < 4; k++) {
+        float sx = cx[k], sy = cy[k];
+        if (mf_css_mat4_project_point(wm, cx[k], cy[k], &sx, &sy)) {
+            anyOk = YES;
+            if (sx < minX) minX = sx;
+            if (sy < minY) minY = sy;
+            if (sx > maxX) maxX = sx;
+            if (sy > maxY) maxY = sy;
         }
-        anc = mf_css_tree_parent(tree, anc);
+    }
+    if (!anyOk) return simd_make_float4(0, 0, 0, 0);
+    return simd_make_float4(minX, minY, fmaxf(0.0f, maxX - minX), fmaxf(0.0f, maxY - minY));
+}
+
+/* Memoized O(N)-total per-frame ancestor overflow clip resolver (O(1) on cache hit) */
+static BOOL mf_css_resolve_node_clip_memo(const MfCssTree *tree,
+                                          uint32_t anc,
+                                          MfCssAncClipMemo *memo,
+                                          uint32_t gen,
+                                          int depth,
+                                          simd_float4 *outRect,
+                                          float *outRadius) {
+    if (anc == MF_CSS_INVALID || anc >= MF_CSS_MAX_NODES || depth > 64) {
+        if (outRect) *outRect = simd_make_float4(0, 0, 0, 0);
+        if (outRadius) *outRadius = 0.0f;
+        return NO;
+    }
+    if (memo && memo[anc].gen == gen) {
+        if (outRect) *outRect = memo[anc].rect;
+        if (outRadius) *outRadius = memo[anc].radius;
+        return memo[anc].has_clip ? YES : NO;
     }
 
+    simd_float4 parentRect = simd_make_float4(0, 0, 0, 0);
+    float parentRad = 0.0f;
+    BOOL hasParent = mf_css_resolve_node_clip_memo(tree, mf_css_tree_parent(tree, anc),
+                                                   memo, gen, depth + 1, &parentRect, &parentRad);
+
+    BOOL hasClip = hasParent;
+    simd_float4 clip = parentRect;
+    float rad = parentRad;
+
+    const MfCssStyle *ast = mf_css_tree_get_computed_style(tree, anc);
+    if (ast && (ast->overflow_x != MF_CSS_OVERFLOW_VISIBLE ||
+                ast->overflow_y != MF_CSS_OVERFLOW_VISIBLE)) {
+        MfCssLayoutResult alr = mf_css_tree_get_layout(tree, anc);
+        simd_float4 aRect = mf_css_box_screen_aabb(alr.padding_box, alr.world_matrix);
+        if (!hasClip) {
+            clip = aRect;
+            rad = fmaxf(fmaxf(alr.resolved_radius[0], alr.resolved_radius[1]),
+                        fmaxf(alr.resolved_radius[2], alr.resolved_radius[3]));
+            hasClip = YES;
+        } else {
+            clip = mf_css_rect_intersect(clip, aRect);
+            rad = 0.0f;
+        }
+    }
+
+    if (memo) {
+        memo[anc].gen = gen;
+        memo[anc].has_clip = hasClip ? 1 : 0;
+        memo[anc].rect = clip;
+        memo[anc].radius = rad;
+    }
     if (outRect) *outRect = clip;
     if (outRadius) *outRadius = rad;
     return hasClip;
+}
+
+static inline BOOL mf_css_compute_ancestor_clip_memo(const MfCssTree *tree,
+                                                     uint32_t nodeId,
+                                                     MfCssAncClipMemo *memo,
+                                                     uint32_t gen,
+                                                     simd_float4 *outRect,
+                                                     float *outRadius) {
+    uint32_t anc = mf_css_tree_parent(tree, nodeId);
+    return mf_css_resolve_node_clip_memo(tree, anc, memo, gen, 0, outRect, outRadius);
 }
 
 - (BOOL)renderTree:(MfCssTree *)tree
@@ -1026,6 +1216,18 @@ static BOOL mf_css_compute_ancestor_clip(const MfCssTree *tree,
     uint32_t paintCount = mf_css_tree_paint_order(tree, &items);
     if (!items || paintCount == 0) return;
 
+    if (!_ancClipMemo) {
+        _ancClipMemo = (MfCssAncClipMemo *)calloc(MF_CSS_MAX_NODES, sizeof(MfCssAncClipMemo));
+        _ancClipGen = 0;
+    }
+    _ancClipGen++;
+    if (_ancClipGen == 0) {
+        if (_ancClipMemo) memset(_ancClipMemo, 0, MF_CSS_MAX_NODES * sizeof(MfCssAncClipMemo));
+        _ancClipGen = 1;
+    }
+    MfCssAncClipMemo *memo = _ancClipMemo;
+    uint32_t memoGen = _ancClipGen;
+
     BOOL inOverlay = NO;
     for (uint32_t pi = 0; pi < paintCount; pi++) {
         uint32_t nid = items[pi].node_id;
@@ -1039,17 +1241,14 @@ static BOOL mf_css_compute_ancestor_clip(const MfCssTree *tree,
             inOverlay = YES;
         }
 
-        /* Apply tightest ancestor overflow clip if any + early cull offscreen scrolled nodes */
+        /* Apply tightest ancestor overflow clip (O(N) memoized) + early cull offscreen scrolled nodes */
         simd_float4 clipRect = simd_make_float4(0, 0, 0, 0);
         float clipRad = 0.0f;
-        BOOL hasAncClip = mf_css_compute_ancestor_clip(tree, nid, &clipRect, &clipRad);
+        BOOL hasAncClip = mf_css_compute_ancestor_clip_memo(tree, nid, memo, memoGen, &clipRect, &clipRad);
         if (hasAncClip) {
             if (clipRect.z <= 0.0f || clipRect.w <= 0.0f) continue;
             const float *m = lr.world_matrix.m;
-            BOOL simple2D = (fabsf(m[1]) < 1e-4f && fabsf(m[4]) < 1e-4f &&
-                             fabsf(m[3]) < 1e-4f && fabsf(m[7]) < 1e-4f &&
-                             fabsf(m[11]) < 1e-4f && fabsf(m[15] - 1.0f) < 1e-4f);
-            if (simple2D) {
+            if (mf_css_mat4_is_simple_2d(m)) {
                 float sx0 = m[0] * lr.border_box.x + m[12];
                 float sy0 = m[5] * lr.border_box.y + m[13];
                 float sx1 = m[0] * (lr.border_box.x + lr.border_box.w) + m[12];
@@ -1074,7 +1273,12 @@ static BOOL mf_css_compute_ancestor_clip(const MfCssTree *tree,
             else                [_gfx pushClipRect:clipRect];
         }
 
-        MfCssColorMatrix cmat = mf_css_filter_to_color_matrix(&st->filter);
+        MfCssColorMatrix cmat;
+        if (mf_css_filter_is_identity(&st->filter)) {
+            cmat.is_identity = true;
+        } else {
+            cmat = mf_css_filter_to_color_matrix(&st->filter);
+        }
         uint8_t blend = (uint8_t)st->blend_mode;
 
         /* 1. Outer Box Shadows (back-to-front per W3C spec: last shadow painted first) */

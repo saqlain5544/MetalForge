@@ -1,4 +1,5 @@
 #import "mf_dom_metal.h"
+#include "mf_platform.h"
 #include <math.h>
 #include <string.h>
 
@@ -41,11 +42,17 @@ static inline BOOL mf_dom_pt_in_rect(NSPoint pt, simd_float4 r) {
     MFCssRenderer         *_css;
     MfDom                 *_dom;
     NSMutableDictionary<NSString *, NSNumber *> *_namedImages;
+    NSMutableSet<NSNumber *> *_ownedImageIds;
     double                 _lastTime;
     BOOL                   _darkMode;
+    BOOL                   _hasRenderedOnce;
+    BOOL                   _lastDarkMode;
+    float                  _lastBackingScale;
     simd_float4            _lastRenderRect;
     float                  _lastLayoutUs;
     BOOL                   _pointerCaptured;
+    BOOL                   _scrollGestureActive;
+    NSPoint                _scrollGestureOrigin;
 }
 
 - (MFMetalContext *)metalContext { return _gfx; }
@@ -62,10 +69,16 @@ static inline BOOL mf_dom_pt_in_rect(NSPoint pt, simd_float4 r) {
         _css = [[MFCssRenderer alloc] initWithMetalContext:ctx];
         _dom = mf_dom_create();
         _namedImages = [NSMutableDictionary dictionary];
+        _ownedImageIds = [NSMutableSet set];
         _lastTime = 0.0;
         _darkMode = YES;
+        _hasRenderedOnce = NO;
+        _lastDarkMode = YES;
+        _lastBackingScale = 0.0f;
         _lastRenderRect = simd_make_float4(0, 0, 0, 0);
         _pointerCaptured = NO;
+        _scrollGestureActive = NO;
+        _scrollGestureOrigin = NSZeroPoint;
         if (_dom) {
             mf_dom_set_measure_hook(_dom, mf_dom_host_measure_hook, (__bridge void *)_css);
             mf_dom_set_image_resolver(_dom, mf_dom_host_image_resolver, (__bridge void *)self);
@@ -74,24 +87,62 @@ static inline BOOL mf_dom_pt_in_rect(NSPoint pt, simd_float4 r) {
     return self;
 }
 
+- (void)_releaseOwnedImages {
+    MFMetalContext *gfx = _gfx;
+    if (gfx) {
+        for (NSNumber *num in _ownedImageIds) {
+            [gfx releaseImage:num.unsignedIntValue];
+        }
+    }
+    [_ownedImageIds removeAllObjects];
+}
+
 - (void)dealloc {
     if (_dom) {
+        mf_dom_set_measure_hook(_dom, NULL, NULL);
+        mf_dom_set_image_resolver(_dom, NULL, NULL);
         mf_dom_destroy(_dom);
         _dom = NULL;
     }
+    [self _releaseOwnedImages];
+    [_namedImages removeAllObjects];
+    [_css purgeTextCache];
+}
+
+- (void)purgeCaches {
+    [_css purgeTextCache];
 }
 
 - (void)resetDocument {
     if (_dom) {
         mf_dom_clear(_dom);
         _pointerCaptured = NO;
+        _scrollGestureActive = NO;
+        _lastLayoutUs = 0.0f;
+        [_css purgeTextCache];
         [_gfx wake];
     }
 }
 
 - (void)registerImageId:(uint32_t)imageId forName:(NSString *)name {
     if (!name || name.length == 0 || imageId == 0) return;
+    NSNumber *prev = _namedImages[name];
+    if (prev && [_ownedImageIds containsObject:prev] && prev.unsignedIntValue != imageId) {
+        [_gfx releaseImage:prev.unsignedIntValue];
+        [_ownedImageIds removeObject:prev];
+    }
     _namedImages[name] = @(imageId);
+}
+
+- (void)unregisterImageForName:(NSString *)name {
+    if (!name || name.length == 0) return;
+    NSNumber *prev = _namedImages[name];
+    if (!prev) return;
+    [_namedImages removeObjectForKey:name];
+    if ([_ownedImageIds containsObject:prev]) {
+        [_gfx releaseImage:prev.unsignedIntValue];
+        [_ownedImageIds removeObject:prev];
+    }
 }
 
 - (NSNumber *)_resolveImageForKey:(NSString *)key {
@@ -100,8 +151,10 @@ static inline BOOL mf_dom_pt_in_rect(NSPoint pt, simd_float4 r) {
     if (_gfx && [[NSFileManager defaultManager] fileExistsAtPath:key]) {
         uint32_t loaded = [_gfx loadImageFromFile:key];
         if (loaded != 0) {
-            _namedImages[key] = @(loaded);
-            return @(loaded);
+            NSNumber *num = @(loaded);
+            _namedImages[key] = num;
+            [_ownedImageIds addObject:num];
+            return num;
         }
     }
     return nil;
@@ -142,6 +195,47 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
     return b;
 }
 
+static inline simd_float4 mf_dom_rect_intersect(simd_float4 a, simd_float4 b) {
+    float x0 = fmaxf(a.x, b.x);
+    float y0 = fmaxf(a.y, b.y);
+    float x1 = fminf(a.x + a.z, b.x + b.z);
+    float y1 = fminf(a.y + a.w, b.y + b.w);
+    if (x1 <= x0 || y1 <= y0) return simd_make_float4(x0, y0, 0.0f, 0.0f);
+    return simd_make_float4(x0, y0, x1 - x0, y1 - y0);
+}
+
+static BOOL mf_dom_ancestor_clip(const MfCssTree *tree, uint32_t cid, simd_float4 *outRect, float *outRad) {
+    BOOL hasClip = NO;
+    simd_float4 clip = simd_make_float4(0, 0, 0, 0);
+    float rad = 0.0f;
+    uint32_t anc = mf_css_tree_parent(tree, cid);
+    int guard = 0;
+    while (anc != MF_CSS_INVALID && guard++ < 64) {
+        const MfCssStyle *ast = mf_css_tree_get_computed_style(tree, anc);
+        if (ast && (ast->overflow_x != MF_CSS_OVERFLOW_VISIBLE ||
+                    ast->overflow_y != MF_CSS_OVERFLOW_VISIBLE)) {
+            MfCssLayoutResult alr = mf_css_tree_get_layout(tree, anc);
+            const float *m = alr.world_matrix.m;
+            MfRect pb = alr.padding_box;
+            simd_float4 aRect = simd_make_float4(m[0] * pb.x + m[12], m[5] * pb.y + m[13],
+                                                 fabsf(m[0]) * pb.w, fabsf(m[5]) * pb.h);
+            if (!hasClip) {
+                clip = aRect;
+                rad = fmaxf(fmaxf(alr.resolved_radius[0], alr.resolved_radius[1]),
+                            fmaxf(alr.resolved_radius[2], alr.resolved_radius[3]));
+                hasClip = YES;
+            } else {
+                clip = mf_dom_rect_intersect(clip, aRect);
+                rad = 0.0f;
+            }
+        }
+        anc = mf_css_tree_parent(tree, anc);
+    }
+    if (outRect) *outRect = clip;
+    if (outRad) *outRad = rad;
+    return hasClip;
+}
+
 - (void)_drawInteractiveWidgetsAtTime:(double)nowSec {
     if (!_dom || !_gfx) return;
     MfCssTree *tree = mf_dom_get_css_tree(_dom);
@@ -151,6 +245,7 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
     uint32_t paintCount = mf_css_tree_paint_order(tree, &items);
     if (!items || paintCount == 0) return;
 
+    uint32_t focusedId = mf_dom_focused_node(_dom);
     BOOL inOverlay = NO;
     for (uint32_t pi = 0; pi < paintCount; pi++) {
         uint32_t cid = items[pi].node_id;
@@ -164,32 +259,61 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
         if (did == MF_DOM_INVALID) continue;
 
         MfDomTag tag = mf_dom_get_tag(_dom, did);
+        BOOL hasScrollChrome = (st && (st->overflow_y == MF_CSS_OVERFLOW_SCROLL ||
+                                       st->overflow_y == MF_CSS_OVERFLOW_AUTO ||
+                                       tag == MF_TAG_SCROLL));
+        BOOL isInteractive = (tag == MF_TAG_SWITCH ||
+                              tag == MF_TAG_CHECKBOX ||
+                              tag == MF_TAG_SLIDER ||
+                              tag == MF_TAG_PROGRESS ||
+                              ((tag == MF_TAG_INPUT || tag == MF_TAG_TEXTAREA) && focusedId == did));
+        if (!isInteractive && !hasScrollChrome) continue;
+
+        simd_float4 clipRect = simd_make_float4(0, 0, 0, 0);
+        float clipRad = 0.0f;
+        BOOL hasAncClip = mf_dom_ancestor_clip(tree, cid, &clipRect, &clipRad);
+        if (hasAncClip) {
+            if (clipRect.z <= 0.0f || clipRect.w <= 0.0f) continue;
+            const float *m = lr.world_matrix.m;
+            float sx0 = m[0] * lr.border_box.x + m[12];
+            float sy0 = m[5] * lr.border_box.y + m[13];
+            float sx1 = sx0 + fabsf(m[0]) * lr.border_box.w;
+            float sy1 = sy0 + fabsf(m[5]) * lr.border_box.h;
+            if (sx1 + 4.0f < clipRect.x || sx0 - 4.0f > clipRect.x + clipRect.z ||
+                sy1 + 4.0f < clipRect.y || sy0 - 4.0f > clipRect.y + clipRect.w) {
+                continue;
+            }
+            if (clipRad > 0.5f) [_gfx pushRoundedClipRect:clipRect radius:clipRad];
+            else                [_gfx pushClipRect:clipRect];
+        }
+
         MfRect b = lr.border_box;
 
-        if (tag == MF_TAG_SWITCH) {
+        if (tag == MF_TAG_SWITCH && b.w > 4.0f && b.h > 4.0f) {
             BOOL on = mf_dom_is_checked(_dom, did);
             float pad = 3.0f;
-            float d = fmaxf(8.0f, b.h - pad * 2.0f);
+            float d = fmaxf(6.0f, fminf(b.h - pad * 2.0f, b.w - pad * 2.0f));
             float kx = on ? (b.x + b.w - pad - d) : (b.x + pad);
-            float ky = b.y + pad;
+            float ky = b.y + (b.h - d) * 0.5f;
             MfCssBoxUniforms knob = mf_dom_simple_box(lr.world_matrix,
                                                      simd_make_float4(kx, ky, d, d),
                                                      simd_make_float4(1, 1, 1, 1),
                                                      d * 0.5f, lr.resolved_opacity);
             [_gfx submitCssBox:&knob blendMode:0 overlay:inOverlay];
-        } else if (tag == MF_TAG_CHECKBOX && mf_dom_is_checked(_dom, did)) {
-            float inset = fmaxf(4.0f, b.w * 0.25f);
+        } else if (tag == MF_TAG_CHECKBOX && mf_dom_is_checked(_dom, did) && b.w > 4.0f && b.h > 4.0f) {
+            float inset = fminf(fminf(b.w, b.h) * 0.35f, fmaxf(4.0f, b.w * 0.25f));
             MfCssBoxUniforms chk = mf_dom_simple_box(lr.world_matrix,
                                                      simd_make_float4(b.x + inset, b.y + inset,
-                                                                      b.w - inset * 2.0f, b.h - inset * 2.0f),
+                                                                      fmaxf(2.0f, b.w - inset * 2.0f),
+                                                                      fmaxf(2.0f, b.h - inset * 2.0f)),
                                                      simd_make_float4(1, 1, 1, 0.96f),
                                                      3.0f, lr.resolved_opacity);
             [_gfx submitCssBox:&chk blendMode:0 overlay:inOverlay];
-        } else if (tag == MF_TAG_SLIDER) {
+        } else if (tag == MF_TAG_SLIDER && b.w > 4.0f) {
             float mn = 0.0f, mx = 1.0f, step = 0.0f;
             mf_dom_get_range(_dom, did, &mn, &mx, &step);
             float val = mf_dom_get_value_f32(_dom, did);
-            float t = (mx > mn) ? fmaxf(0.0f, fminf(1.0f, (val - mn) / (mx - mn))) : 0.0f;
+            float t = (mx > mn && isfinite(val)) ? fmaxf(0.0f, fminf(1.0f, (val - mn) / (mx - mn))) : 0.0f;
             float trackH = 5.0f;
             float trackY = b.y + (b.h - trackH) * 0.5f;
             MfCssBoxUniforms track = mf_dom_simple_box(lr.world_matrix,
@@ -198,15 +322,15 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                                                        trackH * 0.5f, lr.resolved_opacity);
             [_gfx submitCssBox:&track blendMode:0 overlay:inOverlay];
 
-            float fillW = fmaxf(trackH, b.w * t);
+            float fillW = fminf(b.w, fmaxf(trackH, b.w * t));
             MfCssBoxUniforms fill = mf_dom_simple_box(lr.world_matrix,
                                                       simd_make_float4(b.x, trackY, fillW, trackH),
                                                       simd_make_float4(0.32f, 0.55f, 0.98f, 1.0f),
                                                       trackH * 0.5f, lr.resolved_opacity);
             [_gfx submitCssBox:&fill blendMode:0 overlay:inOverlay];
 
-            float thumbD = 16.0f;
-            float tx = b.x + (b.w - thumbD) * t;
+            float thumbD = fminf(16.0f, fmaxf(8.0f, b.w));
+            float tx = b.x + fmaxf(0.0f, b.w - thumbD) * t;
             float ty = b.y + (b.h - thumbD) * 0.5f;
             MfCssBoxUniforms thumb = mf_dom_simple_box(lr.world_matrix,
                                                        simd_make_float4(tx, ty, thumbD, thumbD),
@@ -216,11 +340,11 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
             thumb.border_styles = simd_make_float4(1, 1, 1, 1);
             for (int k = 0; k < 4; k++) thumb.border_colors[k] = simd_make_float4(0.25f, 0.45f, 0.92f, 0.9f);
             [_gfx submitCssBox:&thumb blendMode:0 overlay:inOverlay];
-        } else if (tag == MF_TAG_PROGRESS) {
+        } else if (tag == MF_TAG_PROGRESS && b.w > 1.0f && b.h > 1.0f) {
             float mn = 0.0f, mx = 1.0f, step = 0.0f;
             mf_dom_get_range(_dom, did, &mn, &mx, &step);
             float val = mf_dom_get_value_f32(_dom, did);
-            float t = (mx > mn) ? fmaxf(0.0f, fminf(1.0f, (val - mn) / (mx - mn))) : 0.0f;
+            float t = (mx > mn && isfinite(val)) ? fmaxf(0.0f, fminf(1.0f, (val - mn) / (mx - mn))) : 0.0f;
             if (t > 0.005f) {
                 float rad = fmaxf(lr.resolved_radius[0], b.h * 0.5f);
                 MfCssBoxUniforms fill = mf_dom_simple_box(lr.world_matrix,
@@ -229,8 +353,8 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                                                           rad, lr.resolved_opacity);
                 [_gfx submitCssBox:&fill blendMode:0 overlay:inOverlay];
             }
-        } else if ((tag == MF_TAG_INPUT || tag == MF_TAG_TEXTAREA) && mf_dom_focused_node(_dom) == did) {
-            double phase = fmod(nowSec, 1.0);
+        } else if ((tag == MF_TAG_INPUT || tag == MF_TAG_TEXTAREA) && focusedId == did) {
+            double phase = fmod(fabs(nowSec), 1.0);
             if (phase < 0.55) {
                 size_t tlen = 0;
                 const char *txt = mf_dom_get_text(_dom, did, &tlen);
@@ -241,14 +365,14 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                     ? (lr.content_box.y + (lr.content_box.h - ch) * 0.5f)
                     : lr.content_box.y;
                 MfCssBoxUniforms caret = mf_dom_simple_box(lr.world_matrix,
-                                                           simd_make_float4(cx, cy, 1.75f, ch),
+                                                           simd_make_float4(cx, cy, 1.75f, fmaxf(4.0f, ch)),
                                                            simd_make_float4(0.35f, 0.62f, 1.0f, 0.95f),
                                                            0.8f, lr.resolved_opacity);
                 [_gfx submitCssBox:&caret blendMode:0 overlay:inOverlay];
             }
         }
 
-        if (st && (st->overflow_y == MF_CSS_OVERFLOW_SCROLL || st->overflow_y == MF_CSS_OVERFLOW_AUTO || tag == MF_TAG_SCROLL)) {
+        if (hasScrollChrome) {
             float cw = 0.0f, ch = 0.0f;
             mf_css_tree_get_content_size(tree, cid, &cw, &ch);
             if (ch > lr.content_box.h + 2.0f && lr.content_box.h > 20.0f) {
@@ -257,7 +381,8 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                 float maxSy = fmaxf(1.0f, ch - lr.content_box.h);
                 float ratio = fmaxf(0.12f, fminf(1.0f, lr.content_box.h / ch));
                 float thumbH = lr.padding_box.h * ratio;
-                float thumbY = lr.padding_box.y + (lr.padding_box.h - thumbH) * fminf(1.0f, sy / maxSy);
+                float normSy = fmaxf(0.0f, fminf(1.0f, sy / maxSy));
+                float thumbY = lr.padding_box.y + (lr.padding_box.h - thumbH) * normSy;
                 MfCssBoxUniforms sb = mf_dom_simple_box(lr.world_matrix,
                                                         simd_make_float4(lr.padding_box.x + lr.padding_box.w - 7.0f,
                                                                          thumbY + 2.0f, 4.5f, fmaxf(16.0f, thumbH - 4.0f)),
@@ -266,17 +391,32 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                 [_gfx submitCssBox:&sb blendMode:0 overlay:inOverlay];
             }
         }
+
+        if (hasAncClip) {
+            if (clipRad > 0.5f) [_gfx popRoundedClipRect];
+            else                [_gfx popClipRect];
+        }
     }
 }
 
 - (BOOL)updateAndRenderInRect:(simd_float4)rect dark:(BOOL)dark dt:(float)dt time:(double)nowSec {
-    if (!_dom || !_gfx || rect.z <= 1.0f || rect.w <= 1.0f) return NO;
+    if (!_dom || !_gfx || !isfinite(rect.x) || !isfinite(rect.y) ||
+        !isfinite(rect.z) || !isfinite(rect.w) || rect.z <= 1.0f || rect.w <= 1.0f) return NO;
     _lastTime = nowSec;
     _darkMode = dark;
     _lastRenderRect = rect;
 
+    float curScale = _gfx.backingScale > 0.0f ? _gfx.backingScale : 2.0f;
+    if (_hasRenderedOnce && (_lastDarkMode != dark || fabsf(_lastBackingScale - curScale) > 0.01f)) {
+        /* Theme or Retina backing-scale changed: reclaim stale text textures from previous appearance */
+        [_css purgeTextCache];
+    }
+    _hasRenderedOnce = YES;
+    _lastDarkMode = dark;
+    _lastBackingScale = curScale;
+
     MfCssEnv env = mf_css_env_default(rect.z, rect.w);
-    env.backing_scale = _gfx.backingScale > 0.0f ? _gfx.backingScale : 2.0f;
+    env.backing_scale = curScale;
     env.dark_mode = dark ? true : false;
     mf_dom_set_env(_dom, env);
 
@@ -309,20 +449,23 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
  * Embedded & Standalone Input Forwarders
  * ========================================================================= */
 - (BOOL)handleMouseMovedAt:(NSPoint)pt {
-    if (!_dom) return NO;
+    if (!_dom || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
     if (!mf_dom_pt_in_rect(pt, _lastRenderRect) && !_pointerCaptured) {
+        if (mf_dom_hovered_node(_dom) == MF_DOM_INVALID) return NO;
         return mf_dom_dispatch_mouse_move(_dom, -1e6f, -1e6f) ? YES : NO;
     }
     return mf_dom_dispatch_mouse_move(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
 }
 
 - (BOOL)handleMouseDownAt:(NSPoint)pt {
-    if (!_dom) return NO;
+    if (!_dom || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
     if (!mf_dom_pt_in_rect(pt, _lastRenderRect)) {
+        _pointerCaptured = NO;
         if (mf_dom_focused_node(_dom) != MF_DOM_INVALID) {
             mf_dom_focus(_dom, MF_DOM_INVALID);
-            return YES;
+            [_gfx wake];
         }
+        /* Return NO so embedded hosts do not swallow clicks targeting outer UI controls */
         return NO;
     }
     _pointerCaptured = YES;
@@ -330,32 +473,141 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
 }
 
 - (BOOL)handleMouseDraggedAt:(NSPoint)pt {
-    if (!_dom || (!_pointerCaptured && !mf_dom_pt_in_rect(pt, _lastRenderRect))) return NO;
+    if (!_dom || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
+    if (!_pointerCaptured && !mf_dom_pt_in_rect(pt, _lastRenderRect)) return NO;
     return mf_dom_dispatch_mouse_move(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
 }
 
 - (BOOL)handleMouseUpAt:(NSPoint)pt {
-    if (!_dom) return NO;
+    if (!_dom || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
     BOOL wasCap = _pointerCaptured;
     _pointerCaptured = NO;
     if (!wasCap && !mf_dom_pt_in_rect(pt, _lastRenderRect)) return NO;
     return mf_dom_dispatch_mouse_up(_dom, (float)pt.x, (float)pt.y) ? YES : NO;
 }
 
-- (BOOL)handleScrollEvent:(NSEvent *)event at:(NSPoint)pt {
-    if (!_dom || !event || !mf_dom_pt_in_rect(pt, _lastRenderRect)) return NO;
-    float dx = (float)event.scrollingDeltaX;
-    float dy = (float)event.scrollingDeltaY;
-    if (!event.hasPreciseScrollingDeltas) {
-        dx *= 18.0f;
-        dy *= 18.0f;
+- (BOOL)handleScrollDeltaX:(CGFloat)deltaX
+                    deltaY:(CGFloat)deltaY
+                   precise:(BOOL)precise
+                     phase:(NSEventPhase)phase
+             momentumPhase:(NSEventPhase)momentumPhase
+                        at:(NSPoint)pt {
+    if (!_dom || !isfinite(pt.x) || !isfinite(pt.y)) return NO;
+    float dx = isfinite((float)deltaX) ? (float)deltaX : 0.0f;
+    float dy = isfinite((float)deltaY) ? (float)deltaY : 0.0f;
+    BOOL inRect = mf_dom_pt_in_rect(pt, _lastRenderRect);
+
+    NSPoint targetPt = pt;
+    if (phase == NSEventPhaseMayBegin || phase == NSEventPhaseBegan) {
+        _scrollGestureActive = inRect;
+        _scrollGestureOrigin = pt;
+        if (!inRect) return NO;
+    } else if (phase == NSEventPhaseChanged || phase == NSEventPhaseStationary) {
+        if (!_scrollGestureActive && !inRect) return NO;
+        if (!_scrollGestureActive && inRect) {
+            _scrollGestureActive = YES;
+            _scrollGestureOrigin = pt;
+        }
+        if (!inRect) targetPt = _scrollGestureOrigin;
+    } else if (phase == NSEventPhaseEnded || phase == NSEventPhaseCancelled) {
+        if (!_scrollGestureActive && !inRect) return NO;
+        if (!inRect) targetPt = _scrollGestureOrigin;
+        if (phase == NSEventPhaseCancelled) _scrollGestureActive = NO;
+    } else if (momentumPhase == NSEventPhaseBegan || momentumPhase == NSEventPhaseChanged) {
+        /* Momentum stays strictly latched to the pane where the trackpad flick started */
+        if (!_scrollGestureActive) return NO;
+        if (!inRect) targetPt = _scrollGestureOrigin;
+    } else if (momentumPhase == NSEventPhaseEnded || momentumPhase == NSEventPhaseCancelled) {
+        _scrollGestureActive = NO;
+        return NO;
+    } else {
+        /* Discrete notched mouse wheel or phaseless scroll */
+        _scrollGestureActive = NO;
+        if (!inRect) return NO;
+        if (!precise) {
+            dx *= 18.0f;
+            dy *= 18.0f;
+        }
     }
-    return mf_dom_dispatch_scroll(_dom, (float)pt.x, (float)pt.y, dx, dy) ? YES : NO;
+
+    if (fabsf(dx) < 1e-5f && fabsf(dy) < 1e-5f) return NO;
+    return mf_dom_dispatch_scroll(_dom, (float)targetPt.x, (float)targetPt.y, dx, dy) ? YES : NO;
+}
+
+- (BOOL)handleScrollEvent:(NSEvent *)event at:(NSPoint)pt {
+    if (!_dom || !event) return NO;
+    BOOL precise = event.hasPreciseScrollingDeltas ? YES : NO;
+    CGFloat dx = event.scrollingDeltaX;
+    CGFloat dy = event.scrollingDeltaY;
+    if (!precise && (event.modifierFlags & NSEventModifierFlagShift) && dx == 0.0 && dy != 0.0) {
+        dx = dy;
+        dy = 0.0;
+    }
+    return [self handleScrollDeltaX:dx
+                             deltaY:dy
+                            precise:precise
+                              phase:event.phase
+                      momentumPhase:event.momentumPhase
+                                 at:pt];
 }
 
 - (BOOL)handleKeyDownEvent:(NSEvent *)event {
     if (!_dom || !event) return NO;
-    BOOL shift = (event.modifierFlags & NSEventModifierFlagShift) != 0;
+    NSEventModifierFlags mods = event.modifierFlags;
+    BOOL shift = (mods & NSEventModifierFlagShift) != 0;
+    BOOL cmd   = (mods & NSEventModifierFlagCommand) != 0;
+    BOOL ctrl  = (mods & NSEventModifierFlagControl) != 0;
+
+    if (cmd || ctrl) {
+        uint32_t fid = mf_dom_focused_node(_dom);
+        if (cmd && fid != MF_DOM_INVALID) {
+            MfDomTag ft = mf_dom_get_tag(_dom, fid);
+            if (ft == MF_TAG_INPUT || ft == MF_TAG_TEXTAREA) {
+                NSString *ci = [event.charactersIgnoringModifiers lowercaseString];
+                if ([ci isEqualToString:@"c"]) {
+                    size_t len = 0;
+                    const char *cur = mf_dom_get_value_str(_dom, fid, &len);
+                    if (cur) mf_clipboard_set(cur);
+                    return YES;
+                } else if ([ci isEqualToString:@"x"]) {
+                    size_t len = 0;
+                    const char *cur = mf_dom_get_value_str(_dom, fid, &len);
+                    if (cur && len > 0) {
+                        mf_clipboard_set(cur);
+                        mf_dom_set_value_str(_dom, fid, "", 0);
+                    }
+                    return YES;
+                } else if ([ci isEqualToString:@"v"]) {
+                    char clip[1024];
+                    size_t clen = mf_clipboard_get(clip, sizeof(clip));
+                    if (clen > 0) {
+                        if (ft == MF_TAG_INPUT) {
+                            for (size_t i = 0; i < clen; i++) {
+                                if (clip[i] == '\r' || clip[i] == '\n') clip[i] = ' ';
+                            }
+                        }
+                        size_t curLen = 0;
+                        const char *cur = mf_dom_get_value_str(_dom, fid, &curLen);
+                        char combined[1536];
+                        size_t copyCur = (cur && curLen < sizeof(combined) - 1) ? curLen : 0;
+                        if (copyCur > 0) memcpy(combined, cur, copyCur);
+                        size_t avail = sizeof(combined) - 1 - copyCur;
+                        size_t add = clen < avail ? clen : avail;
+                        if (add < clen) {
+                            while (add > 0 && ((unsigned char)clip[add] & 0xC0) == 0x80) add--;
+                        }
+                        if (add > 0) memcpy(combined + copyCur, clip, add);
+                        combined[copyCur + add] = '\0';
+                        mf_dom_set_value_str(_dom, fid, combined, copyCur + add);
+                    }
+                    return YES;
+                }
+            }
+        }
+        /* Do not type Cmd/Ctrl shortcut letters into focused inputs */
+        return NO;
+    }
+
     uint32_t code = 0;
     switch (event.keyCode) {
         case 36: case 76: code = MF_DOM_KEY_ENTER; break;
@@ -369,8 +621,20 @@ static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
         case 126: code = MF_DOM_KEY_UP; break;
         default: break;
     }
-    const char *chars = event.characters.UTF8String;
-    size_t len = chars ? strlen(chars) : 0;
+    const char *chars = NULL;
+    size_t len = 0;
+    if (code == 0 || code == MF_DOM_KEY_SPACE) {
+        NSString *nsChars = event.characters;
+        if (nsChars.length > 0) {
+            unichar ch0 = [nsChars characterAtIndex:0];
+            BOOL isFnKey = (ch0 >= 0xF700 && ch0 <= 0xF8FF) || ch0 == 0x7F || ch0 < 0x20;
+            if (!isFnKey) {
+                chars = nsChars.UTF8String;
+                len = chars ? strlen(chars) : 0;
+            }
+        }
+    }
+    if (code == 0 && len == 0) return NO;
     return mf_dom_dispatch_key(_dom, code, chars, len, shift) ? YES : NO;
 }
 

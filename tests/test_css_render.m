@@ -264,6 +264,53 @@ static int g_fail = 0;
 
 @end
 
+@interface MFCssBatchEdgeScene : NSObject <MFMetalSceneDelegate>
+@property (nonatomic, strong) MFCssRenderer *css;
+@property (nonatomic, assign) MfCssTree *tree;
+@property (nonatomic, assign) uint32_t rootId;
+@property (nonatomic, assign) BOOL drawEdgePrimitives;
+@end
+
+@implementation MFCssBatchEdgeScene
+- (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
+    (void)nowSec;
+    if (_tree) {
+        [_css renderTree:_tree
+                    root:_rootId
+                  origin:simd_make_float2(0.0f, 0.0f)
+                    size:simd_make_float2(ctx.viewportWidth, ctx.viewportHeight)
+                animator:NULL
+                      dt:dt];
+    }
+    if (_drawEdgePrimitives) {
+        /* Exercise shader edge cases: radius==0, tiny 1x1 ring, shimmer, aurora, OKLCH wheel */
+        MfRectStyle rShimmer = {
+            .fill = mf_rgba(0x38BDF8, 1.0f), .secondary = mf_rgba(0x6366F1, 1.0f),
+            .border = simd_make_float4(0), .radius = 0.0f, .border_width = 0.0f,
+            .softness = 0.8f, .mode = MF_MAT_SHIMMER, .extra = simd_make_float4(0)
+        };
+        [ctx drawRect:simd_make_float4(8, 8, 80, 12) style:rShimmer clip:mf_no_clip() overlay:NO];
+        MfRectStyle rAurora = rShimmer;
+        rAurora.mode = MF_MAT_AURORA;
+        [ctx drawRect:simd_make_float4(8, 28, 80, 40) style:rAurora clip:mf_no_clip() overlay:NO];
+        [ctx drawRadialRing:simd_make_float4(100, 8, 1.0f, 1.0f) progress:0.5f ringWidth:2.0f
+                 trackColor:mf_rgba(0x334155, 1.0f) fillColor:mf_rgba(0x38BDF8, 1.0f)
+                       clip:mf_no_clip() overlay:NO];
+        MfRectStyle rWheel = {
+            .fill = simd_make_float4(0.65f, 0.2f, 220.0f, 1.0f),
+            .secondary = simd_make_float4(0), .border = simd_make_float4(0),
+            .radius = 0.0f, .border_width = 0.0f, .softness = 0.8f,
+            .mode = MF_MAT_OKLCH_WHEEL, .extra = simd_make_float4(0)
+        };
+        [ctx drawRect:simd_make_float4(120, 8, 64, 64) style:rWheel clip:mf_no_clip() overlay:NO];
+        /* Zero-length line guard */
+        [ctx drawLineFrom:simd_make_float2(40, 40) to:simd_make_float2(40, 40)
+                    color:mf_rgba(0xFFFFFF, 1.0f) thickness:0.0f dashed:0.0f flowSpeed:0.0f overlay:NO];
+    }
+    return NO;
+}
+@end
+
 int main(void) {
     @autoreleasepool {
         printf("[test_css_render] Running headless Metal GPU General CSS Renderer verification...\n");
@@ -271,9 +318,21 @@ int main(void) {
         CHECK(dev != nil);
         if (!dev) return 1;
 
+        /* 0. Verify src/mf_shaders.metal compiles with ZERO Metal warnings/errors */
+        NSError *shaderErr = nil;
+        NSString *shaderSrc = [NSString stringWithContentsOfFile:@"src/mf_shaders.metal"
+                                                        encoding:NSUTF8StringEncoding error:nil];
+        CHECK(shaderSrc != nil && shaderSrc.length > 1000);
+        id<MTLLibrary> shaderLib = [dev newLibraryWithSource:shaderSrc options:nil error:&shaderErr];
+        if (shaderErr) {
+            fprintf(stderr, "Metal shader warning/error: %s\n", shaderErr.localizedDescription.UTF8String);
+        }
+        CHECK(shaderLib != nil && shaderErr == nil);
+
         MFMetalView *view = [[MFMetalView alloc] initWithFrame:NSMakeRect(0, 0, 1100, 720) device:dev];
         MFMetalContext *gfx = [[MFMetalContext alloc] initWithView:view];
         CHECK(gfx != nil);
+        CHECK(gfx.gpuBufferBytes == 0); /* Lazy triple-buffered MTLBuffer allocation */
 
         MFCssRenderer *css = [[MFCssRenderer alloc] initWithMetalContext:gfx];
         MfCssTree *tree = mf_css_tree_create();
@@ -298,12 +357,14 @@ int main(void) {
         NSData *pngData = [NSData dataWithContentsOfFile:outPng];
         CHECK(pngData != nil && pngData.length > 20000);
 
-        /* Verify GPU draw calls were issued cleanly */
+        /* Verify GPU draw calls were issued cleanly and VRAM footprint stayed lean */
         MFMetalStats st = mf_metal_get_stats(gfx);
         CHECK(st.drawCalls >= 15);
         CHECK(st.unbalancedClipPops == 0);
-        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms CPU encode)\n",
-               outPng.UTF8String, (unsigned long)pngData.length, st.drawCalls, st.lastCpuEncodeMs);
+        CHECK(gfx.gpuBufferBytes > 0 && gfx.gpuBufferBytes < 2u * 1024u * 1024u);
+        printf("  [gpu] Rendered %s (%lu bytes, %u draw calls, %.2f ms CPU encode, %.1f KB GPU bufs, %.1f KB CSS text cache)\n",
+               outPng.UTF8String, (unsigned long)pngData.length, st.drawCalls, st.lastCpuEncodeMs,
+               (double)gfx.gpuBufferBytes / 1024.0, (double)css.textCacheBytes / 1024.0);
 
         /* Verify projective 3D hit-testing on the rendered tilted card */
         MfCssLayoutResult l3d = mf_css_tree_get_layout(tree, scene.tiltedCardId);
@@ -313,6 +374,94 @@ int main(void) {
         CHECK(mf_css_mat4_project_point(l3d.world_matrix, cx, cy, &px, &py));
         uint32_t hit = [css hitTestTree:tree at:NSMakePoint(px, py)];
         CHECK(hit == scene.tiltedCardId);
+
+        /* Verify instanced CSS box batching: 24 consecutive styled boxes -> far fewer draw calls */
+        MfCssTree *batchTree = mf_css_tree_create();
+        MfCssStyle bRoot = mf_css_style_default();
+        mf_css_set_display(&bRoot, MF_CSS_DISPLAY_GRID);
+        mf_css_set_size(&bRoot, mf_css_pct(100.0f), mf_css_pct(100.0f));
+        mf_css_set_bg_color(&bRoot, mf_css_color_hex(0x0F172A, 1.0f));
+        mf_css_set_gap(&bRoot, mf_css_px(8.0f), mf_css_px(8.0f));
+        mf_css_set_grid_cols_repeat(&bRoot, MF_CSS_REPEAT_COUNT, 4, mf_css_track_fr(1.0f));
+        uint32_t bRootId = mf_css_tree_add_node(batchTree, MF_CSS_INVALID, &bRoot);
+        for (int i = 0; i < 24; i++) {
+            MfCssStyle card = mf_css_style_default();
+            mf_css_set_size(&card, mf_css_auto(), mf_css_px(40.0f));
+            mf_css_set_bg_color(&card, mf_css_color_oklch(0.45f, 0.14f, (float)(i * 15), 1.0f));
+            mf_css_set_radius_all(&card, mf_css_px((i == 0) ? 0.0f : 10.0f));
+            if (i == 1) card.corner_squircle = 4.0f;
+            if (i == 2) {
+                card.bg_gradient.type = MF_CSS_GRAD_CONIC;
+                card.bg_gradient.center_x = 0.5f;
+                card.bg_gradient.center_y = 0.5f;
+                card.bg_gradient.stop_count = 2;
+                card.bg_gradient.stops[0] = (MfCssGradientStop){ mf_css_color_hex(0x38BDF8, 1.0f), 0.0f };
+                card.bg_gradient.stops[1] = (MfCssGradientStop){ mf_css_color_hex(0xF472B6, 1.0f), 1.0f };
+            }
+            mf_css_tree_add_node(batchTree, bRootId, &card);
+        }
+        MFCssBatchEdgeScene *batchScene = [[MFCssBatchEdgeScene alloc] init];
+        batchScene.css = css;
+        batchScene.tree = batchTree;
+        batchScene.rootId = bRootId;
+        batchScene.drawEdgePrimitives = YES;
+        gfx.delegate = batchScene;
+        NSString *batchPng = @"/tmp/mf_test_css_batch.png";
+        CHECK([gfx renderSnapshotToPng:batchPng width:640 height:360 dt:(1.0f / 60.0f) time:0.25]);
+        MFMetalStats stBatch = mf_metal_get_stats(gfx);
+        CHECK(stBatch.drawCalls <= 8); /* 25 CSS boxes batched into 1 instanced draw + edge primitives */
+        CHECK(stBatch.unbalancedClipPops == 0);
+        printf("  [batch] 25 CSS boxes + shader edge cases rendered in %u total draw calls\n", stBatch.drawCalls);
+        [[NSFileManager defaultManager] removeItemAtPath:batchPng error:nil];
+        mf_css_tree_destroy(batchTree);
+
+        /* Verify MFCssRenderer tight-fit LTR text texture sizing & purgeTextCache */
+        [css purgeTextCache];
+        CHECK(css.textCacheBytes == 0 && css.textCacheCount == 0);
+        MfCssTree *tightTree = mf_css_tree_create();
+        MfCssStyle tRoot = mf_css_style_default();
+        mf_css_set_size(&tRoot, mf_css_px(1000.0f), mf_css_px(60.0f));
+        tRoot.typo.font_size = mf_css_px(14.0f);
+        tRoot.typo.color = mf_css_color_hex(0xFFFFFF, 1.0f);
+        tRoot.typo.text_align = MF_CSS_TEXT_ALIGN_LEFT;
+        uint32_t tRootId = mf_css_tree_add_node(tightTree, MF_CSS_INVALID, &tRoot);
+        [css setText:"OK" forNode:tRootId inTree:tightTree];
+        batchScene.tree = tightTree;
+        batchScene.rootId = tRootId;
+        batchScene.drawEdgePrimitives = NO;
+        CHECK([gfx renderSnapshotToPng:batchPng width:1000 height:80 dt:(1.0f / 60.0f) time:0.0]);
+        /* Tight-fit "OK" should be only a few KB, not ~250+ KB for a 1000pt wide texture! */
+        CHECK(css.textCacheCount == 1 && css.textCacheBytes > 0 && css.textCacheBytes < 32u * 1024u);
+        printf("  [vram] Tight-fit LTR 'OK' inside 1000pt container: %zu bytes\n", css.textCacheBytes);
+        mf_css_tree_destroy(tightTree);
+
+        /* Verify MFCssRenderer textCacheMaxBytes LRU eviction under resize/text churn */
+        const size_t cssCap = 512u * 1024u;
+        css.textCacheMaxBytes = cssCap;
+        [css purgeTextCache];
+        MfCssTree *churnTree = mf_css_tree_create();
+        MfCssStyle cRoot = mf_css_style_default();
+        mf_css_set_size(&cRoot, mf_css_pct(100.0f), mf_css_pct(100.0f));
+        cRoot.typo.font_size = mf_css_px(14.0f);
+        cRoot.typo.color = mf_css_color_hex(0xFFFFFF, 1.0f);
+        uint32_t cRootId = mf_css_tree_add_node(churnTree, MF_CSS_INVALID, &cRoot);
+        batchScene.tree = churnTree;
+        batchScene.rootId = cRootId;
+        for (int i = 0; i < 36; i++) {
+            char msg[160];
+            snprintf(msg, sizeof(msg),
+                     "Dynamic resize slider churn entry #%d with multi-word paragraph text to test LRU VRAM cap.", i);
+            [css setText:msg forNode:cRootId inTree:churnTree];
+            float w = 220.0f + (float)(i * 8);
+            [css renderTree:churnTree root:cRootId origin:simd_make_float2(0, 0)
+                       size:simd_make_float2(w, 120.0f) animator:NULL dt:(1.0f / 60.0f)];
+            CHECK(css.textCacheBytes <= cssCap);
+        }
+        CHECK(css.textCacheBytes > 0 && css.textCacheCount > 0);
+        [css purgeTextCache];
+        CHECK(css.textCacheBytes == 0 && css.textCacheCount == 0);
+        mf_css_tree_destroy(churnTree);
+        [[NSFileManager defaultManager] removeItemAtPath:batchPng error:nil];
 
         /* Release GPU image and Zig resources; verify zero leaks */
         [gfx releaseImage:scene.imageId];

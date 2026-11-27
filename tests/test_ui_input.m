@@ -586,6 +586,264 @@ static int test_drawing_canvas_gestures_and_tap(void) {
     return 0;
 }
 
+/* =========================================================================
+ * 9. Memory Bounds, Lazy Allocation, Blur Release & UAF/Leak Prevention
+ * ========================================================================= */
+@interface MFBlurToggleTestScene : NSObject <MFMetalSceneDelegate>
+@property (nonatomic, assign) BOOL drawBlur;
+@end
+
+@implementation MFBlurToggleTestScene
+- (BOOL)metalContext:(MFMetalContext *)ctx updateAndDrawWithDt:(float)dt time:(double)nowSec {
+    (void)dt; (void)nowSec;
+    [ctx drawRoundedRect:simd_make_float4(8, 8, 120, 80)
+                    fill:mf_rgba(0x1E293B, 1.0f) border:mf_rgba(0x38BDF8, 1.0f)
+                  radius:10.0f borderWidth:1.0f clip:mf_no_clip() overlay:NO];
+    if (_drawBlur) {
+        [ctx drawBackdropBlurRect:simd_make_float4(20, 20, 80, 40)
+                           radius:8.0f tint:mf_rgba(0x0F172A, 0.5f) blurStrength:2.0f];
+    }
+    return NO;
+}
+@end
+
+static NSEvent *make_key_event(NSString *chars, NSString *charsIgnore,
+                               NSEventModifierFlags mods, uint16_t kc) {
+    return [NSEvent keyEventWithType:NSEventTypeKeyDown
+                            location:NSZeroPoint
+                       modifierFlags:mods
+                           timestamp:0.0
+                        windowNumber:0
+                             context:nil
+                          characters:(chars ?: @"")
+         charactersIgnoringModifiers:(charsIgnore ?: @"")
+                           isARepeat:NO
+                             keyCode:kc];
+}
+
+static int test_memory_bounds_and_lazy_alloc(void) {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    CHECK(dev != nil, "Metal device available for memory test");
+
+    MFMetalView *localView = [[MFMetalView alloc] initWithFrame:NSMakeRect(0, 0, 320, 240) device:dev];
+    MFMetalContext *localGfx = [[MFMetalContext alloc] initWithView:localView];
+    localView.paused = YES;
+
+    /* 9a. Lazy GPU buffer & blur target allocation (0 bytes upfront vs old ~12.2 MB) */
+    CHECK(localGfx.gpuBufferBytes == 0, "fresh MFMetalContext starts with 0 GPU buffer bytes");
+    CHECK(localGfx.hasBlurTargets == NO, "fresh MFMetalContext starts with no blur render targets");
+    CHECK(localGfx.textCacheBytes == 0, "fresh MFMetalContext starts with 0 text cache bytes");
+
+    /* 9b. MFUICtx lazy scratch allocation & safe dealloc a11yTree cleanup (no dangling pointer) */
+    @autoreleasepool {
+        MFUICtx *tmpUi = [[MFUICtx alloc] initWithMetalContext:localGfx];
+        tmpUi.soundEnabled = NO;
+        tmpUi.hapticsEnabled = NO;
+        CHECK(tmpUi.scratchMemoryBytes == 0, "fresh MFUICtx allocates 0 scratch bytes upfront");
+        CHECK(localView.a11yTree == tmpUi.a11yTree, "MFUICtx attaches a11yTree to MFMetalView");
+
+        [tmpUi beginFrameWithDt:(1.0f / 60.0f)];
+        [tmpUi svgIcon:MF_ICON_SEARCH rect:simd_make_float4(10, 10, 24, 24)
+                 color:mf_rgba(0x38BDF8, 1.0f) strokeWidth:2.0f];
+        [tmpUi endFrame];
+        CHECK(tmpUi.scratchMemoryBytes > 0, "SVG icon lazily allocates vector scratch buffer");
+
+        [tmpUi releaseScratchBuffers];
+        CHECK(tmpUi.scratchMemoryBytes == 0, "releaseScratchBuffers frees lazy scratch buffers");
+    }
+    CHECK(localView.a11yTree == NULL, "MFUICtx dealloc clears MFMetalView.a11yTree (no dangling UAF)");
+
+    /* 9c. MFMetalContext CoreText LRU cache strict VRAM byte cap */
+    const size_t capBytes = 256u * 1024u;
+    localGfx.textCacheMaxBytes = capBytes;
+    for (int i = 0; i < 40; i++) {
+        /* Arabic + Emoji forces CoreText bitmap path (bypasses ASCII glyph atlas); ~40 entries would exceed 2 MB uncapped */
+        char u8[96];
+        snprintf(u8, sizeof(u8), "مرحبا MetalForge 🌍 #%d", i);
+        [localGfx drawText:u8 x:10.0f y:20.0f align:MF_ALIGN_LEFT
+                      font:MF_FONT_SANS size:(12.0f + (float)(i % 4)) bold:NO
+                     color:mf_rgba(0xFFFFFF, 1.0f) alpha:1.0f clip:mf_no_clip() overlay:NO];
+        CHECK(localGfx.textCacheBytes <= capBytes,
+              "MFMetalContext CoreText cache strictly honors textCacheMaxBytes cap");
+    }
+    CHECK(localGfx.textCacheBytes > 0 && localGfx.textCacheBytes <= capBytes,
+          "MFMetalContext CoreText cache retains active entries within byte cap");
+    [localGfx purgeTextCache];
+    CHECK(localGfx.textCacheBytes == 0, "purgeTextCache zeroes MFMetalContext textCacheBytes");
+    localGfx.textCacheMaxBytes = 16u * 1024u * 1024u;
+
+    /* 9d. Dual-Kawase blur targets allocate lazily on demand and free via releaseUnusedTargets */
+    MFBlurToggleTestScene *scene = [[MFBlurToggleTestScene alloc] init];
+    localGfx.delegate = scene;
+    NSString *tmpPng = @"/tmp/mf_test_blur_lazy.png";
+    scene.drawBlur = NO;
+    CHECK([localGfx renderSnapshotToPng:tmpPng width:160 height:120 dt:(1.0f / 60.0f) time:0.0],
+          "non-blur snapshot succeeds");
+    CHECK(localGfx.hasBlurTargets == NO, "non-blur snapshot keeps blur targets unallocated");
+    CHECK(localGfx.gpuBufferBytes > 0 && localGfx.gpuBufferBytes < 1024u * 1024u,
+          "grow-on-demand GPU buffers stay well under 1 MB for simple scene");
+
+    scene.drawBlur = YES;
+    CHECK([localGfx renderSnapshotToPng:tmpPng width:160 height:120 dt:(1.0f / 60.0f) time:0.0],
+          "blur snapshot succeeds");
+    CHECK(localGfx.hasBlurTargets == YES, "blur snapshot allocates Dual-Kawase blur targets");
+
+    [localGfx releaseUnusedTargets];
+    CHECK(localGfx.hasBlurTargets == NO, "releaseUnusedTargets releases Dual-Kawase blur targets");
+    [[NSFileManager defaultManager] removeItemAtPath:tmpPng error:nil];
+
+    /* 9e. drawTextClipped UTF-8 multibyte safety (long >300B string clipped to narrow width) */
+    char longUtf8[420];
+    size_t pos = 0;
+    const char *chunk = "مرحبا🌍";
+    size_t clen = strlen(chunk);
+    while (pos + clen < sizeof(longUtf8) - 1) {
+        memcpy(longUtf8 + pos, chunk, clen);
+        pos += clen;
+    }
+    longUtf8[pos] = '\0';
+    [localGfx drawTextClipped:longUtf8 x:4.0f y:20.0f maxWidth:54.0f
+                         font:MF_FONT_SANS size:13.0f bold:NO
+                        color:mf_rgba(0xFFFFFF, 1.0f) alpha:1.0f overlay:NO];
+    CHECK(localGfx.textCacheBytes <= localGfx.textCacheMaxBytes, "long UTF-8 drawTextClipped succeeds safely");
+    return 0;
+}
+
+/* =========================================================================
+ * 10. UI Bug Fixes: Scroll Overflow Balance, textInput, codeEditor, Palette & NaN Guards
+ * ========================================================================= */
+static int test_ui_bugfixes_and_guards(void) {
+    MFUICtx *ui = make_ui();
+    ui.reducedMotion = YES;
+
+    /* 10a. Nested beginScrollArea overflow (> MF_MAX_CLIP_STACK) must keep clip stack 100% balanced */
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    const int nestCount = MF_MAX_CLIP_STACK + 6;
+    for (int i = 0; i < nestCount; i++) {
+        char wid[32];
+        snprintf(wid, sizeof(wid), "nest_%d", i);
+        [ui beginScrollArea:wid rect:simd_make_float4(10, 10, 200, 200)
+                contentSize:simd_make_float2(200, 400) state:NULL];
+    }
+    for (int i = 0; i < nestCount; i++) {
+        [ui endScrollArea];
+    }
+    [ui endFrame];
+    CHECK(mf_metal_get_stats(g_gfx).unbalancedClipPops == 0,
+          "nested beginScrollArea overflow keeps Metal clip stack balanced");
+
+    /* 10b. textInput: length clamp, key consumption, Keypad Enter (kc 76) blur */
+    MfTextInputState ti1, ti2;
+    memset(&ti1, 0, sizeof(ti1));
+    memset(&ti2, 0, sizeof(ti2));
+    ti1.length = 999; /* Corrupted out-of-bounds length */
+    simd_float4 r1 = simd_make_float4(20, 20, 140, 32);
+    simd_float4 r2 = simd_make_float4(20, 64, 140, 32);
+
+    [ui onMouseDownAt:NSMakePoint(40, 36)];
+    [ui onMouseUpAt:NSMakePoint(40, 36)];
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    [ui textInput:"First" id:"ti1" rect:r1 state:&ti1];
+    [ui textInput:"Second" id:"ti2" rect:r2 state:&ti2];
+    [ui endFrame];
+    CHECK(ti1.focused == true && ti1.length == 0, "textInput clamps corrupted length & focuses on tap");
+
+    /* Type 'X' -> ti1 gets it and consumes _lastKeyEvent so ti2 stays empty */
+    [ui onKeyDown:make_key_event(@"X", @"x", 0, 7)];
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    BOOL c1 = [ui textInput:"First" id:"ti1" rect:r1 state:&ti1];
+    BOOL c2 = [ui textInput:"Second" id:"ti2" rect:r2 state:&ti2];
+    [ui endFrame];
+    CHECK(c1 == YES && strcmp(ti1.text, "X") == 0, "textInput inserts typed char");
+    CHECK(c2 == NO && ti2.length == 0, "textInput consumes key event cleanly");
+
+    /* Keypad Enter (keyCode 76) blurs textInput */
+    [ui onKeyDown:make_key_event(@"\r", @"\r", 0, 76)];
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    [ui textInput:"First" id:"ti1" rect:r1 state:&ti1];
+    [ui endFrame];
+    CHECK(ti1.focused == false, "textInput blurs on Keypad Enter (keyCode 76)");
+
+    /* 10c. codeEditor with scroll:NULL auto-scrolls on Down Arrow & handles incremental token X */
+    MfTextBuffer *tb = mf_textbuf_create(16384u);
+    CHECK(tb != NULL, "textbuf created for codeEditor null-scroll test");
+    for (int i = 0; i < 40; i++) {
+        char line[96];
+        snprintf(line, sizeof(line), "\tconst int val_%d = %d + /* αβγ */ 1;\n", i, i);
+        mf_textbuf_insert(tb, line, strlen(line));
+    }
+    mf_textbuf_set_cursor(tb, 0, false);
+    simd_float4 edR = simd_make_float4(20, 120, 420, 140);
+    MfCodeEditorConfig cfg = mf_code_editor_config_default(MF_LANG_C_OBJC);
+
+    /* Tap inside codeEditor to focus */
+    [ui onMouseDownAt:NSMakePoint(100, 140)];
+    [ui onMouseUpAt:NSMakePoint(100, 140)];
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    MfCodeEditorResult edRes = [ui codeEditor:"ed_null_scroll" rect:edR buffer:tb config:&cfg scroll:NULL];
+    [ui endFrame];
+    CHECK(edRes.focused == true, "codeEditor focuses on tap");
+
+    /* Navigate down 18 lines (past 140pt viewport) with scroll:NULL */
+    for (int k = 0; k < 18; k++) {
+        [ui onKeyDown:make_key_event(@"", @"", 0, 125)]; /* Down Arrow */
+        [ui beginFrameWithDt:(1.0f / 60.0f)];
+        edRes = [ui codeEditor:"ed_null_scroll" rect:edR buffer:tb config:&cfg scroll:NULL];
+        [ui endFrame];
+    }
+    CHECK(edRes.cursor_line >= 15u, "codeEditor cursor advances on Down Arrow");
+    CHECK(edRes.visible_first > 0u && edRes.cursor_line < edRes.visible_last,
+          "codeEditor with scroll:NULL auto-scrolls internal scroll view to keep caret visible");
+    mf_textbuf_destroy(tb);
+
+    /* 10d. beginCommandPalette initializes scroll bounds before first-frame Down Arrow */
+    MfCommandItem items[16];
+    char titles[16][32];
+    for (int i = 0; i < 16; i++) {
+        snprintf(titles[i], sizeof(titles[i]), "Command Item %02d", i);
+        items[i] = (MfCommandItem){ titles[i], titles[i], "Action", NULL };
+    }
+    MfCommandPaletteState palState;
+    memset(&palState, 0, sizeof(palState));
+    BOOL palOpen = YES;
+    int execIdx = -1;
+    for (int step = 0; step < 10; step++) {
+        [ui onKeyDown:make_key_event(@"", @"", 0, 125)]; /* Down Arrow */
+        [ui beginFrameWithDt:(1.0f / 60.0f)];
+        if ([ui beginCommandPalette:"pal_scroll_test" open:&palOpen state:&palState
+                              items:items count:16 outExecutedIndex:&execIdx]) {
+            [ui endCommandPalette];
+        }
+        [ui endFrame];
+    }
+    CHECK(palState.selected_index == 10, "command palette advances selection across 10 Down presses");
+    CHECK(palState.scroll.y > 10.0f, "command palette scrolls list cleanly from zero-initialized state");
+
+    /* 10e. NaN / nil / NULL guards across input & chart widgets */
+    [ui onKeyDown:nil];
+    [ui beginFrameWithDt:(1.0f / 60.0f)];
+    float sNaN = NAN;
+    CHECK([ui slider:"NaN" id:"sl_nan" rect:simd_make_float4(20, 20, 120, 30)
+               value:&sNaN min:0.0f max:10.0f format:NULL] == NO && isfinite(sNaN),
+          "slider sanitizes NaN value safely");
+    float sOk = 5.0f;
+    CHECK([ui slider:"BadBounds" id:"sl_bad" rect:simd_make_float4(20, 20, 120, 30)
+               value:&sOk min:NAN max:10.0f format:NULL] == NO,
+          "slider rejects NaN min/max safely");
+    const char *segLabels[2] = { NULL, "Beta" };
+    int segSel = 0;
+    [ui segmentedControl:"seg_null" rect:simd_make_float4(20, 60, 140, 28)
+                  labels:segLabels count:2 selected:&segSel];
+    float badSeries[4] = { NAN, 1.0f, INFINITY, 3.0f };
+    [ui sparkline:simd_make_float4(20, 100, 120, 40) values:badSeries count:4
+            color:mf_rgba(0x38BDF8, 1.0f) fillArea:YES];
+    [ui barChart:simd_make_float4(20, 150, 120, 40) values:badSeries labels:NULL count:4
+           color:mf_rgba(0x38BDF8, 1.0f)];
+    [ui endFrame];
+    CHECK(mf_metal_get_stats(g_gfx).unbalancedClipPops == 0, "NaN/NULL guards leave clip stack clean");
+    return 0;
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -605,6 +863,8 @@ int main(void) {
         if (test_discrete_mouse_wheel() != 0) return 1;
         if (test_virtual_list_settle_and_isolation() != 0) return 1;
         if (test_drawing_canvas_gestures_and_tap() != 0) return 1;
+        if (test_memory_bounds_and_lazy_alloc() != 0) return 1;
+        if (test_ui_bugfixes_and_guards() != 0) return 1;
 
         printf("test_ui_input: %d checks PASSED\n", g_pass);
     }

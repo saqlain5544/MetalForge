@@ -192,6 +192,134 @@ int main(void) {
         CHECK(dirtyUs < 2000.0);
         CHECK(cleanUs < 20.0);
 
+        /* Embedded input forwarding: fast tap-to-click, outside blur, Cmd shortcut filtering & dark toggle */
+        simd_float4 fullRect = simd_make_float4(0.0f, 0.0f, 1140.0f, 760.0f);
+        [host updateAndRenderInRect:fullRect dark:YES dt:(1.0f / 60.0f) time:0.3];
+        size_t cacheAfterDark1 = host.cssRenderer.textCacheBytes;
+        CHECK(cacheAfterDark1 > 0);
+
+        /* Steady frame with same dark=YES must NOT purge text cache */
+        [host updateAndRenderInRect:fullRect dark:YES dt:(1.0f / 60.0f) time:0.32];
+        CHECK(host.cssRenderer.textCacheBytes == cacheAfterDark1);
+
+        /* Toggle dark:NO -> purges stale cache & re-renders cleanly */
+        [host updateAndRenderInRect:fullRect dark:NO dt:(1.0f / 60.0f) time:0.34];
+        CHECK(host.cssRenderer.textCacheBytes > 0);
+        [host updateAndRenderInRect:fullRect dark:YES dt:(1.0f / 60.0f) time:0.36];
+
+        /* Fast tap-to-click on #deploy-btn through MFDomHost forwarders */
+        MfRect btnR2 = mf_dom_get_layout(host.dom, deployBtn).border_box;
+        NSPoint btnCenter = NSMakePoint(btnR2.x + btnR2.w * 0.5f, btnR2.y + btnR2.h * 0.5f);
+        CHECK([host handleMouseDownAt:btnCenter] == YES);
+        CHECK([host handleMouseUpAt:btnCenter] == YES);
+        CHECK(g_btn_clicks == 2);
+
+        /* Outside click blurs focused <input>; mouse move outside when nothing hovered returns NO */
+        mf_dom_focus(host.dom, nameInp);
+        CHECK([host hasFocusedTextInput] == YES);
+        CHECK([host handleMouseDownAt:NSMakePoint(1500.0, 900.0)] == NO);
+        CHECK([host hasFocusedTextInput] == NO);
+        CHECK([host handleMouseMovedAt:NSMakePoint(1500.0, 900.0)] == NO);
+
+        /* Keyboard filtering in focused <input>: ignore Cmd+Q & fn keys, accept printable & Cmd+C/V */
+        mf_dom_focus(host.dom, nameInp);
+        CHECK([host hasFocusedTextInput] == YES);
+        mf_dom_set_value_str(host.dom, nameInp, "Hi", 2);
+
+        NSEvent *cmdQ = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                    modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                          context:nil characters:@"q" charactersIgnoringModifiers:@"q"
+                                        isARepeat:NO keyCode:12];
+        [host handleKeyDownEvent:cmdQ];
+        size_t vlen = 0;
+        const char *vstr = mf_dom_get_value_str(host.dom, nameInp, &vlen);
+        CHECK(vlen == 2 && strncmp(vstr, "Hi", 2) == 0); /* Cmd+Q must NOT type 'q' */
+
+        unichar fnCh = 0xF700;
+        NSString *fnStr = [NSString stringWithCharacters:&fnCh length:1];
+        NSEvent *fnEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                     modifierFlags:0 timestamp:0 windowNumber:0
+                                           context:nil characters:fnStr charactersIgnoringModifiers:fnStr
+                                         isARepeat:NO keyCode:126];
+        [host handleKeyDownEvent:fnEvt];
+        vstr = mf_dom_get_value_str(host.dom, nameInp, &vlen);
+        CHECK(vlen == 2 && strncmp(vstr, "Hi", 2) == 0); /* Function key must NOT insert glyph */
+
+        NSEvent *bangEvt = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                       modifierFlags:0 timestamp:0 windowNumber:0
+                                             context:nil characters:@"!" charactersIgnoringModifiers:@"!"
+                                           isARepeat:NO keyCode:18];
+        CHECK([host handleKeyDownEvent:bangEvt] == YES);
+        vstr = mf_dom_get_value_str(host.dom, nameInp, &vlen);
+        CHECK(vlen == 3 && strncmp(vstr, "Hi!", 3) == 0);
+
+        NSEvent *cmdC = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                    modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                          context:nil characters:@"c" charactersIgnoringModifiers:@"c"
+                                        isARepeat:NO keyCode:8];
+        NSEvent *cmdV = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint
+                                    modifierFlags:NSEventModifierFlagCommand timestamp:0 windowNumber:0
+                                          context:nil characters:@"v" charactersIgnoringModifiers:@"v"
+                                        isARepeat:NO keyCode:9];
+        CHECK([host handleKeyDownEvent:cmdC] == YES);
+        CHECK([host handleKeyDownEvent:cmdV] == YES);
+        vstr = mf_dom_get_value_str(host.dom, nameInp, &vlen);
+        CHECK(vlen == 6 && strncmp(vstr, "Hi!Hi!", 6) == 0);
+
+        /* Trackpad momentum scroll phases & latching on <scroll> container */
+        [host unregisterImageForName:@"hero-art"];
+        [host resetDocument];
+        CHECK(host.cssRenderer.textCacheBytes == 0);
+
+        NSString *scrollHtml =
+            @"<div style='width: 100%; height: 100%; padding: 10px;'>\n"
+             "  <scroll id='scroller' style='width: 300px; height: 120px;'>\n"
+             "    <div style='height: 600px; background: #1e293b;'>Tall Scrollable Content</div>\n"
+             "  </scroll>\n"
+             "</div>\n";
+        CHECK([host mountHTML:scrollHtml] != MF_DOM_INVALID);
+        simd_float4 subRect = simd_make_float4(50.0f, 50.0f, 400.0f, 260.0f);
+        [host updateAndRenderInRect:subRect dark:YES dt:(1.0f / 60.0f) time:0.4];
+        uint32_t scroller = mf_dom_get_by_id(host.dom, "scroller");
+        CHECK(scroller != MF_DOM_INVALID);
+
+        NSPoint insideScroll = NSMakePoint(120.0, 110.0);
+        NSPoint outsideHost  = NSMakePoint(10.0, 10.0);
+        float sx = 0.0f, sy = 0.0f;
+
+        /* MayBegin / zero-delta phase markers do not move scroll */
+        [host handleScrollDeltaX:0.0 deltaY:0.0 precise:YES phase:NSEventPhaseMayBegin momentumPhase:NSEventPhaseNone at:insideScroll];
+        mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
+        CHECK(fabsf(sy) < 0.01f);
+
+        /* Active trackpad scroll inside <scroll> latches & scrolls down */
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-35.0 precise:YES phase:NSEventPhaseBegan momentumPhase:NSEventPhaseNone at:insideScroll] == YES);
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-25.0 precise:YES phase:NSEventPhaseChanged momentumPhase:NSEventPhaseNone at:insideScroll] == YES);
+        mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
+        float syAfterTouch = sy;
+        CHECK(syAfterTouch > 40.0f);
+
+        /* Momentum continues scrolling even when cursor drifts outside host rect */
+        [host handleScrollDeltaX:0.0 deltaY:0.0 precise:YES phase:NSEventPhaseEnded momentumPhase:NSEventPhaseNone at:outsideHost];
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-20.0 precise:YES phase:NSEventPhaseNone momentumPhase:NSEventPhaseChanged at:outsideHost] == YES);
+        mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
+        CHECK(sy > syAfterTouch + 10.0f);
+
+        /* After momentum ends, external momentum outside host rect MUST be ignored */
+        [host handleScrollDeltaX:0.0 deltaY:0.0 precise:YES phase:NSEventPhaseNone momentumPhase:NSEventPhaseEnded at:outsideHost];
+        float syEnded = sy;
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-40.0 precise:YES phase:NSEventPhaseNone momentumPhase:NSEventPhaseChanged at:outsideHost] == NO);
+        mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
+        CHECK(fabsf(sy - syEnded) < 0.01f);
+
+        /* Discrete wheel scales cleanly inside <scroll> */
+        CHECK([host handleScrollDeltaX:0.0 deltaY:-2.0 precise:NO phase:NSEventPhaseNone momentumPhase:NSEventPhaseNone at:insideScroll] == YES);
+        mf_dom_get_scroll(host.dom, scroller, &sx, &sy);
+        CHECK(sy > syEnded + 30.0f);
+
+        [host purgeCaches];
+        CHECK(host.cssRenderer.textCacheBytes == 0);
+
         [gfx releaseImage:imgId];
         host = nil; /* triggers dealloc -> mf_dom_destroy */
 

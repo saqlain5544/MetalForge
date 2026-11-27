@@ -206,10 +206,16 @@ static inline simd_float4 mf_no_clip(void) {
 @property (nonatomic, readonly) BOOL mouseDown;
 @property (nonatomic, readonly) float lastPointerPressure;
 @property (nonatomic, readonly) MFMetalStats stats;
+@property (nonatomic, readonly) size_t textCacheBytes;
+@property (nonatomic, assign)   size_t textCacheMaxBytes;
+@property (nonatomic, readonly) size_t gpuBufferBytes;
+@property (nonatomic, readonly) BOOL hasBlurTargets;
 
 - (instancetype)initWithView:(MFMetalView *)view;
 - (void)wake;
 - (void)clearMouseDown;
+- (void)purgeTextCache;
+- (void)releaseUnusedTargets;
 - (uint32_t)pointerSamples:(const MfPointerSample **)outSamples;
 
 /* Hardware Metal Scissor & Rounded-Corner SDF Clipping Stack (nested up to MF_MAX_CLIP_STACK, logical points x,y,w,h) */

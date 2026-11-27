@@ -137,6 +137,7 @@ typedef struct {
     uint64_t key;
     uint64_t last_frame;
     float pt_w, pt_h;
+    size_t tex_bytes;
     __strong id<MTLTexture> tex;
     int16_t prev;
     int16_t next;
@@ -180,6 +181,7 @@ typedef struct {
 
 typedef struct {
     uint32_t  key;
+    uint64_t  last_use;
     CTFontRef ct_font;
     float     ascent;
     float     descent;
@@ -202,10 +204,13 @@ typedef struct {
 #define MF_MAX_OV_VEC_INDICES 16384u
 #define MF_MAX_CLIP_BATCHES  512
 #define MF_TEXT_CACHE_CAP    384
+#define MF_TEXT_CACHE_DEFAULT_MAX_BYTES (16u * 1024u * 1024u)
 #define MF_TEXT_HASH_SIZE   1024
 #define MF_TEXT_HASH_MASK   (MF_TEXT_HASH_SIZE - 1u)
 #define MF_TEXT_IDX_NONE    ((int16_t)-1)
 #define MF_MAX_INFLIGHT        3
+#define MF_BLUR_IDLE_RELEASE_FRAMES 120u
+#define MF_CSS_QUEUE_INIT_CAP  64
 
 static inline BOOL mf_is_finite_f2(simd_float2 v) {
     return (isfinite(v.x) && isfinite(v.y)) ? YES : NO;
@@ -452,7 +457,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     NSPoint wp = [self.window convertPointFromScreen:screenPoint];
     NSPoint vp = [self convertPoint:wp fromView:nil];
     float lx = (float)vp.x;
-    float ly = (float)(self.bounds.size.height - vp.y);
+    float ly = self.isFlipped ? (float)vp.y : (float)(self.bounds.size.height - vp.y);
     int idx = mf_a11y_hit_test(self.a11yTree, lx, ly);
     if (idx >= 0) {
         NSArray *children = [self accessibilityChildren];
@@ -482,23 +487,31 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     id<MTLBuffer>              _instBuf[MF_MAX_INFLIGHT];
     id<MTLBuffer>              _vecVtxBuf[MF_MAX_INFLIGHT];
     id<MTLBuffer>              _vecIdxBuf[MF_MAX_INFLIGHT];
+    id<MTLBuffer>              _cssBuf[MF_MAX_INFLIGHT];
+    NSUInteger                 _instBufCap[MF_MAX_INFLIGHT];
+    NSUInteger                 _vecVtxBufCap[MF_MAX_INFLIGHT];
+    NSUInteger                 _vecIdxBufCap[MF_MAX_INFLIGHT];
+    NSUInteger                 _cssBufCap[MF_MAX_INFLIGHT];
     dispatch_semaphore_t       _inFlightSem;
     NSUInteger                 _bufSlot;
-    NSUInteger                 _instBufSize;
-    NSUInteger                 _vecVtxBufSize;
-    NSUInteger                 _vecIdxBufSize;
+    NSUInteger                 _instBufMaxSize;
+    NSUInteger                 _vecVtxBufMaxSize;
+    NSUInteger                 _vecIdxBufMaxSize;
+    NSUInteger                 _cssBufMaxSize;
 
-    /* Dual-Kawase Offscreen Blur Textures (allocated lazily on first backdrop blur & resized on drawable change) */
+    /* Dual-Kawase Offscreen Blur Textures (allocated lazily on first backdrop blur & auto-released when idle) */
     id<MTLTexture>             _sceneTex;
     id<MTLTexture>             _blurHalfTex;
     id<MTLTexture>             _blurQuarterTex;
     NSUInteger                 _blurTexW;
     NSUInteger                 _blurTexH;
+    uint32_t                   _blurIdleFrames;
     BOOL                       _hasBackdropBlur;
     BOOL                       _hasBaseBackdropBlur;
     float                      _frameBlurStrength;
 
-    /* 2048x2048 R8Unorm Shelf-Packed Monochrome Glyph Atlas */
+    /* 2048x2048 R8Unorm Shelf-Packed Monochrome Glyph Atlas (lazily initialized on first atlas text draw) */
+    BOOL                       _atlasInitialized;
     id<MTLTexture>             _atlasTex;
     MfAtlasGlyph              *_atlasGlyphs;
     int32_t                   *_atlasHash;
@@ -511,14 +524,16 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     _Atomic uint64_t           _atlasHits;
     _Atomic uint64_t           _atlasMisses;
 
-    /* Zero-Per-Glyph-Alloc Reusable Scratch CGContext (256x256 grayscale) */
+    /* Zero-Per-Glyph-Alloc Reusable Scratch CGContext (256x256 grayscale) & Cached RGB ColorSpace */
     uint8_t                   *_glyphScratchBuf;
     CGColorSpaceRef            _glyphScratchCS;
     CGContextRef               _glyphScratchCG;
+    CGColorSpaceRef            _rgbCS;
 
     /* Cached CTFontRef Fast-Path Table (zero per-call NSFont/CoreText allocs) */
     MfCachedFont               _fontCache[MF_FONT_CACHE_CAP];
     int                        _fontCacheCount;
+    uint64_t                   _fontUseClock;
 
     /* Per-Frame Instance Queues */
     MfSdfInstance      _sdf[MF_MAX_SDF];         int _sdfN;
@@ -553,14 +568,14 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     int                _clipDepth;
     _Atomic uint64_t   _unbalancedClipPops;
 
-    /* GPU Image Texture Cache & Ordered General CSS Command Queues (lazily allocated) */
+    /* GPU Image Texture Cache & Ordered General CSS Command Queues (lazily allocated & grown on demand) */
     MfGpuImageSlot     _gpuImages[MF_MAX_GPU_IMAGES];
-    MfCssDrawCmd      *_cssCmds;     int _cssCmdN;
-    MfCssDrawCmd      *_ovCssCmds;   int _ovCssCmdN;
-    MfCssBoxUniforms  *_cssBoxes;    int _cssBoxN;
-    MfCssBoxUniforms  *_ovCssBoxes;  int _ovCssBoxN;
-    MfCssImageUniforms *_cssImgs;    int _cssImgN;
-    MfCssImageUniforms *_ovCssImgs;  int _ovCssImgN;
+    MfCssDrawCmd      *_cssCmds;     int _cssCmdN;    int _cssCmdCap;
+    MfCssDrawCmd      *_ovCssCmds;   int _ovCssCmdN;  int _ovCssCmdCap;
+    MfCssBoxUniforms  *_cssBoxes;    int _cssBoxN;    int _cssBoxCap;
+    MfCssBoxUniforms  *_ovCssBoxes;  int _ovCssBoxN;  int _ovCssBoxCap;
+    MfCssImageUniforms *_cssImgs;    int _cssImgN;    int _cssImgCap;
+    MfCssImageUniforms *_ovCssImgs;  int _ovCssImgN;  int _ovCssImgCap;
 
     /* O(1) Open-Addressing Hash Table + Intrusive Doubly-Linked LRU Text Cache (Arabic/CJK/Emoji) */
     MfTextCacheEntry   _textCache[MF_TEXT_CACHE_CAP];
@@ -569,6 +584,8 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     int16_t            _textLruTail;
     int16_t            _textFreeHead;
     uint32_t           _textCacheCount;
+    size_t             _textCacheBytes;
+    size_t             _textCacheMaxBytes;
     _Atomic uint64_t   _textCacheHits;
     _Atomic uint64_t   _textCacheMisses;
     _Atomic uint64_t   _textCacheEvictions;
@@ -602,6 +619,25 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
 - (NSPoint)mousePos     { return _mousePos; }
 - (BOOL)mouseDown       { return _mouseDown; }
 - (float)lastPointerPressure { return _lastPointerPressure; }
+- (size_t)textCacheBytes     { return _textCacheBytes; }
+- (size_t)textCacheMaxBytes  { return _textCacheMaxBytes; }
+- (void)setTextCacheMaxBytes:(size_t)maxBytes {
+    _textCacheMaxBytes = maxBytes > 0 ? maxBytes : MF_TEXT_CACHE_DEFAULT_MAX_BYTES;
+    while (_textCacheCount > 0 && _textCacheBytes > _textCacheMaxBytes && _textLruTail != MF_TEXT_IDX_NONE) {
+        [self _evictTextCacheTail];
+    }
+}
+- (size_t)gpuBufferBytes {
+    size_t total = 0;
+    for (int i = 0; i < MF_MAX_INFLIGHT; i++) {
+        total += (size_t)_instBufCap[i] + (size_t)_vecVtxBufCap[i] +
+                 (size_t)_vecIdxBufCap[i] + (size_t)_cssBufCap[i];
+    }
+    return total;
+}
+- (BOOL)hasBlurTargets {
+    return (_sceneTex != nil || _blurHalfTex != nil || _blurQuarterTex != nil);
+}
 
 - (uint32_t)pointerSamples:(const MfPointerSample **)outSamples {
     if (outSamples) *outSamples = (_pointerSampleCount > 0u) ? _pointerSamples : NULL;
@@ -656,11 +692,18 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     _atlasNeedsReset = NO;
 }
 
-- (void)_initGlyphAtlas {
+- (BOOL)_ensureGlyphAtlas {
+    if (_atlasInitialized) {
+        return (_atlasTex && _atlasGlyphs && _atlasHash && _glyphs && _ovGlyphs && _glyphScratchCG) ? YES : NO;
+    }
+    _atlasInitialized = YES;
+    if (!_device) return NO;
+
     _atlasGlyphs = (MfAtlasGlyph *)calloc(MF_ATLAS_GLYPH_CAP, sizeof(MfAtlasGlyph));
     _atlasHash   = (int32_t *)malloc((size_t)MF_ATLAS_HASH_SIZE * sizeof(int32_t));
     _glyphs      = (MfGlyphInstance *)calloc(MF_MAX_ATLAS_GLYPHS, sizeof(MfGlyphInstance));
     _ovGlyphs    = (MfGlyphInstance *)calloc(MF_MAX_OV_ATLAS_GLYPHS, sizeof(MfGlyphInstance));
+    if (!_atlasGlyphs || !_atlasHash || !_glyphs || !_ovGlyphs) return NO;
     [self _resetGlyphAtlasLocked];
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
@@ -671,11 +714,15 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     td.usage = MTLTextureUsageShaderRead;
     _atlasTex = [_device newTextureWithDescriptor:td];
     if (_atlasTex) {
-        /* Clear 2048x2048 R8 atlas once at init so 1px padding gutters are strictly 0 */
-        uint8_t *zeros = (uint8_t *)calloc(MF_ATLAS_SIZE, MF_ATLAS_SIZE);
+        /* Clear 2048x2048 R8 atlas in 32-row chunks (64 KB peak instead of 4 MB spike) */
+        const NSUInteger kChunkRows = 32;
+        uint8_t *zeros = (uint8_t *)calloc(kChunkRows, MF_ATLAS_SIZE);
         if (zeros) {
-            [_atlasTex replaceRegion:MTLRegionMake2D(0, 0, MF_ATLAS_SIZE, MF_ATLAS_SIZE)
-                         mipmapLevel:0 withBytes:zeros bytesPerRow:MF_ATLAS_SIZE];
+            for (NSUInteger y = 0; y < MF_ATLAS_SIZE; y += kChunkRows) {
+                NSUInteger rows = (y + kChunkRows <= MF_ATLAS_SIZE) ? kChunkRows : (MF_ATLAS_SIZE - y);
+                [_atlasTex replaceRegion:MTLRegionMake2D(0, y, MF_ATLAS_SIZE, rows)
+                             mipmapLevel:0 withBytes:zeros bytesPerRow:MF_ATLAS_SIZE];
+            }
             free(zeros);
         }
     }
@@ -691,10 +738,37 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
                                                 _glyphScratchCS,
                                                 (CGBitmapInfo)kCGImageAlphaNone);
     }
-    memset(_fontCache, 0, sizeof(_fontCache));
-    _fontCacheCount = 0;
-    atomic_init(&_atlasHits, 0);
-    atomic_init(&_atlasMisses, 0);
+    return (_atlasTex && _glyphScratchCG) ? YES : NO;
+}
+
+- (BOOL)_ensureVecQueuesForOverlay:(BOOL)ov {
+    if (ov) {
+        if (!_ovVecVerts)   _ovVecVerts   = (MfVecVertex *)calloc(MF_MAX_OV_VEC_VERTS, sizeof(MfVecVertex));
+        if (!_ovVecIndices) _ovVecIndices = (uint32_t *)calloc(MF_MAX_OV_VEC_INDICES, sizeof(uint32_t));
+        return (_ovVecVerts && _ovVecIndices) ? YES : NO;
+    } else {
+        if (!_vecVerts)   _vecVerts   = (MfVecVertex *)calloc(MF_MAX_VEC_VERTS, sizeof(MfVecVertex));
+        if (!_vecIndices) _vecIndices = (uint32_t *)calloc(MF_MAX_VEC_INDICES, sizeof(uint32_t));
+        return (_vecVerts && _vecIndices) ? YES : NO;
+    }
+}
+
+- (id<MTLBuffer>)_ensureMtlBuffer:(id<MTLBuffer> __strong *)slotBuf
+                              cap:(NSUInteger *)slotCap
+                          minNeed:(NSUInteger)need
+                           maxCap:(NSUInteger)maxCap {
+    if (need == 0) return *slotBuf;
+    if (need > maxCap || !_device) return nil;
+    if (*slotBuf && *slotCap >= need) return *slotBuf;
+    NSUInteger newCap = (*slotCap > 0) ? *slotCap : (64u * 1024u);
+    while (newCap < need) newCap *= 2u;
+    if (newCap > maxCap) newCap = maxCap;
+    newCap = mf_align256(newCap);
+    id<MTLBuffer> nb = [_device newBufferWithLength:newCap options:MTLResourceStorageModeShared];
+    if (!nb) return nil;
+    *slotBuf = nb;
+    *slotCap = newCap;
+    return nb;
 }
 
 - (instancetype)initWithView:(MFMetalView *)view {
@@ -710,6 +784,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
         view.paused = NO;
 
         _queue = [_device newCommandQueue];
+        _rgbCS = CGColorSpaceCreateDeviceRGB();
         _clearColor = mf_rgba(0xF8FAFC, 1.0f);
         _scale = 2.0f;
         _vpW = MAX(1.0f, (float)view.bounds.size.width);
@@ -717,7 +792,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
         _lastSec = CACurrentMediaTime();
         _smoothedFps = 120.0f;
         _needsDraw = YES;
-        mf_frame_arena_init(&_frameArena, 2 * 1024 * 1024); /* 2MB double-buffered ping-pong GPU/text scratch */
+        mf_frame_arena_init(&_frameArena, 512 * 1024); /* 512KB per frame (1MB total) ping-pong scratch */
 
         /* Initialize O(1) CoreText open-addressing hash index & intrusive LRU / free list */
         for (uint32_t i = 0; i < MF_TEXT_HASH_SIZE; i++) {
@@ -728,6 +803,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
             _textCache[i].last_frame = 0;
             _textCache[i].pt_w = 0.0f;
             _textCache[i].pt_h = 0.0f;
+            _textCache[i].tex_bytes = 0;
             _textCache[i].prev = MF_TEXT_IDX_NONE;
             _textCache[i].next = (i + 1 < MF_TEXT_CACHE_CAP) ? (int16_t)(i + 1) : MF_TEXT_IDX_NONE;
             _textCache[i].occupied = 0;
@@ -736,47 +812,47 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
         _textLruTail = MF_TEXT_IDX_NONE;
         _textFreeHead = 0;
         _textCacheCount = 0;
+        _textCacheBytes = 0;
+        _textCacheMaxBytes = MF_TEXT_CACHE_DEFAULT_MAX_BYTES;
         atomic_init(&_textCacheHits, 0);
         atomic_init(&_textCacheMisses, 0);
         atomic_init(&_textCacheEvictions, 0);
+        atomic_init(&_atlasHits, 0);
+        atomic_init(&_atlasMisses, 0);
         atomic_init(&_lastGpuMsBits, 0);
         atomic_init(&_unbalancedClipPops, 0);
         memset(&_lastStats, 0, sizeof(_lastStats));
         _lastStats.textCacheCap = MF_TEXT_CACHE_CAP;
+        memset(_fontCache, 0, sizeof(_fontCache));
+        _fontCacheCount = 0;
+        _fontUseClock = 1;
         _clipDepth = 0;
         _curCulledCount = 0;
         _blurTexW = 0;
         _blurTexH = 0;
+        _blurIdleFrames = 0;
         _hasBackdropBlur = NO;
         _hasBaseBackdropBlur = NO;
         _frameBlurStrength = 1.5f;
+        _atlasInitialized = NO;
 
-        [self _initGlyphAtlas];
-
-        _vecVerts     = (MfVecVertex *)calloc(MF_MAX_VEC_VERTS, sizeof(MfVecVertex));
-        _vecIndices   = (uint32_t *)calloc(MF_MAX_VEC_INDICES, sizeof(uint32_t));
-        _ovVecVerts   = (MfVecVertex *)calloc(MF_MAX_OV_VEC_VERTS, sizeof(MfVecVertex));
-        _ovVecIndices = (uint32_t *)calloc(MF_MAX_OV_VEC_INDICES, sizeof(uint32_t));
-
+        /* Triple-buffered GPU buffers & optional CPU staging pools are allocated lazily / grown on demand */
         _inFlightSem = dispatch_semaphore_create(MF_MAX_INFLIGHT);
         _bufSlot = 0;
-        _instBufSize = mf_align256((NSUInteger)MF_MAX_SDF * sizeof(MfSdfInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_OV_SDF * sizeof(MfSdfInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_LINES * sizeof(MfLineInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_OV_LINES * sizeof(MfLineInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_ATLAS_GLYPHS * sizeof(MfGlyphInstance)) +
-                       mf_align256((NSUInteger)MF_MAX_OV_ATLAS_GLYPHS * sizeof(MfGlyphInstance));
-        _vecVtxBufSize = mf_align256((NSUInteger)MF_MAX_VEC_VERTS * sizeof(MfVecVertex)) +
-                         mf_align256((NSUInteger)MF_MAX_OV_VEC_VERTS * sizeof(MfVecVertex));
-        _vecIdxBufSize = mf_align256((NSUInteger)MF_MAX_VEC_INDICES * sizeof(uint32_t)) +
-                         mf_align256((NSUInteger)MF_MAX_OV_VEC_INDICES * sizeof(uint32_t));
-        for (int i = 0; i < MF_MAX_INFLIGHT; i++) {
-            _instBuf[i]   = [_device newBufferWithLength:_instBufSize options:MTLResourceStorageModeShared];
-            _vecVtxBuf[i] = [_device newBufferWithLength:_vecVtxBufSize options:MTLResourceStorageModeShared];
-            _vecIdxBuf[i] = [_device newBufferWithLength:_vecIdxBufSize options:MTLResourceStorageModeShared];
-        }
+        _instBufMaxSize = mf_align256((NSUInteger)MF_MAX_SDF * sizeof(MfSdfInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_OV_SDF * sizeof(MfSdfInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_LINES * sizeof(MfLineInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_OV_LINES * sizeof(MfLineInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_PART_GPU * sizeof(MfParticleInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_ATLAS_GLYPHS * sizeof(MfGlyphInstance)) +
+                          mf_align256((NSUInteger)MF_MAX_OV_ATLAS_GLYPHS * sizeof(MfGlyphInstance));
+        _vecVtxBufMaxSize = mf_align256((NSUInteger)MF_MAX_VEC_VERTS * sizeof(MfVecVertex)) +
+                            mf_align256((NSUInteger)MF_MAX_OV_VEC_VERTS * sizeof(MfVecVertex));
+        _vecIdxBufMaxSize = mf_align256((NSUInteger)MF_MAX_VEC_INDICES * sizeof(uint32_t)) +
+                            mf_align256((NSUInteger)MF_MAX_OV_VEC_INDICES * sizeof(uint32_t));
+        _cssBufMaxSize = 2u * mf_align256((NSUInteger)MF_MAX_CSS_CMDS * sizeof(MfCssBoxUniforms)) +
+                         2u * mf_align256((NSUInteger)MF_MAX_CSS_CMDS * sizeof(MfCssImageUniforms));
 
         [self buildPipelines];
     }
@@ -800,6 +876,7 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     }
     if (_glyphScratchCG) { CGContextRelease(_glyphScratchCG); _glyphScratchCG = NULL; }
     if (_glyphScratchCS) { CGColorSpaceRelease(_glyphScratchCS); _glyphScratchCS = NULL; }
+    if (_rgbCS)          { CGColorSpaceRelease(_rgbCS); _rgbCS = NULL; }
     free(_glyphScratchBuf); _glyphScratchBuf = NULL;
     free(_atlasGlyphs);     _atlasGlyphs = NULL;
     free(_atlasHash);       _atlasHash = NULL;
@@ -882,6 +959,9 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     if (!lib) {
         NSLog(@"MetalForge shader compile error: %@", err);
         return;
+    }
+    if (err) {
+        NSLog(@"MetalForge shader compile warnings: %@", err);
     }
     _sdfPipe        = [self makePipeWithLib:lib vs:@"mf_sdf_vs"        fs:@"mf_sdf_fs"           blending:YES];
     _backdropPipe   = [self makePipeWithLib:lib vs:@"mf_sdf_vs"        fs:@"mf_backdrop_blur_fs" blending:YES];
@@ -1053,10 +1133,62 @@ static inline int mf_utf8_to_utf16_bmp(const char *utf8, size_t len, UniChar *ou
     _textLruHead = slot;
 }
 
+- (void)_evictTextCacheTail {
+    int16_t slot = _textLruTail;
+    if (slot == MF_TEXT_IDX_NONE) return;
+    [self _textLruRemove:slot];
+    [self _textHashDelete:_textCache[slot].key slot:slot];
+    if (_textCacheBytes >= _textCache[slot].tex_bytes) {
+        _textCacheBytes -= _textCache[slot].tex_bytes;
+    } else {
+        _textCacheBytes = 0;
+    }
+    _textCache[slot].tex = nil;
+    _textCache[slot].tex_bytes = 0;
+    _textCache[slot].occupied = 0;
+    _textCache[slot].key = 0;
+    _textCache[slot].next = _textFreeHead;
+    _textFreeHead = slot;
+    if (_textCacheCount > 0) _textCacheCount--;
+    atomic_fetch_add_explicit(&_textCacheEvictions, 1, memory_order_relaxed);
+}
+
+- (void)purgeTextCache {
+    for (uint32_t i = 0; i < MF_TEXT_HASH_SIZE; i++) {
+        _textHash[i] = MF_TEXT_IDX_NONE;
+    }
+    for (int i = 0; i < MF_TEXT_CACHE_CAP; i++) {
+        _textCache[i].tex = nil;
+        _textCache[i].tex_bytes = 0;
+        _textCache[i].key = 0;
+        _textCache[i].last_frame = 0;
+        _textCache[i].pt_w = 0.0f;
+        _textCache[i].pt_h = 0.0f;
+        _textCache[i].prev = MF_TEXT_IDX_NONE;
+        _textCache[i].next = (i + 1 < MF_TEXT_CACHE_CAP) ? (int16_t)(i + 1) : MF_TEXT_IDX_NONE;
+        _textCache[i].occupied = 0;
+    }
+    _textLruHead = MF_TEXT_IDX_NONE;
+    _textLruTail = MF_TEXT_IDX_NONE;
+    _textFreeHead = 0;
+    _textCacheCount = 0;
+    _textCacheBytes = 0;
+}
+
+- (void)releaseUnusedTargets {
+    _sceneTex = nil;
+    _blurHalfTex = nil;
+    _blurQuarterTex = nil;
+    _blurTexW = 0;
+    _blurTexH = 0;
+    _blurIdleFrames = 0;
+}
+
 /* =========================================================================
  * Pointer & Keyboard Forwarding (Cocoa bottom-left -> Top-left logical pts)
  * ========================================================================= */
 - (NSPoint)toTopLeft:(NSEvent *)e {
+    if (!_view || !e) return NSZeroPoint;
     NSPoint p = [_view convertPoint:e.locationInWindow fromView:nil];
     float h = (float)_view.bounds.size.height;
     return NSMakePoint(p.x, h - p.y);
@@ -1197,24 +1329,38 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     uint32_t qsz = (uint32_t)lroundf(fmaxf(1.0f, sz) * 4.0f);
     if (qsz > 4095u) qsz = 4095u;
     uint32_t key = (((uint32_t)fk & 7u) << 24) | ((bold ? 1u : 0u) << 23) | qsz;
+    int lruIdx = 0;
+    uint64_t oldestUse = UINT64_MAX;
     for (int i = 0; i < _fontCacheCount; i++) {
-        if (_fontCache[i].occupied && _fontCache[i].key == key) {
+        if (_fontCache[i].occupied && _fontCache[i].key == key && _fontCache[i].ct_font) {
+            _fontCache[i].last_use = ++_fontUseClock;
             return &_fontCache[i];
         }
-    }
-    int slot = (_fontCacheCount < MF_FONT_CACHE_CAP) ? _fontCacheCount++ : (MF_FONT_CACHE_CAP - 1);
-    MfCachedFont *cf = &_fontCache[slot];
-    if (cf->occupied && cf->ct_font) {
-        CFRelease(cf->ct_font);
-        cf->ct_font = NULL;
+        if (!_fontCache[i].occupied) {
+            lruIdx = i;
+            oldestUse = 0;
+        } else if (_fontCache[i].last_use < oldestUse) {
+            oldestUse = _fontCache[i].last_use;
+            lruIdx = i;
+        }
     }
     float effSz = (float)qsz * 0.25f;
     NSFont *nsFont = mf_font_base(fk, effSz, bold);
     if (!nsFont) return NULL;
     CTFontRef ctFont = (__bridge CTFontRef)nsFont;
+    if (!ctFont) return NULL;
+
+    int slot = (_fontCacheCount < MF_FONT_CACHE_CAP) ? _fontCacheCount++ : lruIdx;
+    MfCachedFont *cf = &_fontCache[slot];
+    if (cf->occupied && cf->ct_font) {
+        CFRelease(cf->ct_font);
+        cf->ct_font = NULL;
+        cf->occupied = 0;
+    }
     CFRetain(ctFont);
 
     cf->key      = key;
+    cf->last_use = ++_fontUseClock;
     cf->ct_font  = ctFont;
     cf->ascent   = (float)CTFontGetAscent(ctFont);
     cf->descent  = (float)CTFontGetDescent(ctFont);
@@ -1415,7 +1561,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
                     color:(simd_float4)color alpha:(float)alpha
                      clip:(simd_float4)clip cullRect:(simd_float4)cullRect
                   overlay:(BOOL)ov {
-    if (fk == MF_FONT_ARABIC || sz > 72.0f || sz < 4.0f || !_atlasTex || !_glyphs || !_ovGlyphs) {
+    if (fk == MF_FONT_ARABIC || sz > 72.0f || sz < 4.0f || ![self _ensureGlyphAtlas]) {
         return NO;
     }
 
@@ -1486,7 +1632,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
             }
             float penPx = penX * scale;
             float intPx = floorf(penPx);
-            uint8_t subBucket = (uint8_t)fminf(3.0f, floorf((penPx - intPx) * 4.0f));
+            uint8_t subBucket = (uint8_t)fmaxf(0.0f, fminf(3.0f, floorf((penPx - intPx) * 4.0f)));
             const MfAtlasGlyph *g = [self _getOrRasterizeGlyph:gid font:cf fontKind:fk qsz:qsz bold:bold subpixelBucket:subBucket];
             if (!g) {
                 /* Roll back partial string and let CoreText handle it */
@@ -1573,7 +1719,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
         float adv = (float)advs[i].width;
         float penPx = penX * scale;
         float intPx = floorf(penPx);
-        uint8_t subBucket = (uint8_t)fminf(3.0f, floorf((penPx - intPx) * 4.0f));
+        uint8_t subBucket = (uint8_t)fmaxf(0.0f, fminf(3.0f, floorf((penPx - intPx) * 4.0f)));
         const MfAtlasGlyph *g = [self _getOrRasterizeGlyph:gid font:cf fontKind:fk qsz:qsz bold:bold subpixelBucket:subBucket];
         if (!g) {
             if (ov) {
@@ -1713,14 +1859,15 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     CGRect glyphB = CTLineGetBoundsWithOptions(line, kCTLineBoundsUseGlyphPathBounds);
     CGFloat maxAsc  = fmax(asc, CGRectGetMaxY(glyphB));
     CGFloat maxDesc = fmax(desc, -CGRectGetMinY(glyphB));
+    float scale = fmaxf(1.0f, _scale);
     float padX = 3.0f;
     float padY = (si.has_arabic || si.has_combining_marks) ? 5.0f : 2.5f;
     float ptW = fmaxf(4.0f, ceilf((float)fmax(adv, CGRectGetMaxX(glyphB))) + padX * 2.0f);
     float ptH = fmaxf(4.0f, ceilf((float)(maxAsc + maxDesc + lead)) + padY * 2.0f);
-    int pxW = (int)ceilf(ptW * _scale);
-    int pxH = (int)ceilf(ptH * _scale);
-    if (pxW > 4096) { pxW = 4096; ptW = (float)pxW / _scale; }
-    if (pxH > 512)  { pxH = 512;  ptH = (float)pxH / _scale; }
+    int pxW = (int)ceilf(ptW * scale);
+    int pxH = (int)ceilf(ptH * scale);
+    if (pxW > 4096) { pxW = 4096; ptW = (float)pxW / scale; }
+    if (pxH > 512)  { pxH = 512;  ptH = (float)pxH / scale; }
 
     size_t bpr = (size_t)pxW * 4;
     size_t bytesNeeded = (size_t)pxH * bpr;
@@ -1735,23 +1882,22 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     }
     if (!buf) { CFRelease(line); return NULL; }
 
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef cg = CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
-                                            (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
+    CGColorSpaceRef cs = _rgbCS;
+    CGContextRef cg = cs ? CGBitmapContextCreate(buf, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
+                                                 (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little))
+                         : NULL;
     if (!cg) {
-        CGColorSpaceRelease(cs);
         CFRelease(line);
         if (heapFallback) free(buf);
         else mf_frame_arena_rewind(&_frameArena, arenaMark);
         return NULL;
     }
-    CGContextScaleCTM(cg, _scale, _scale);
+    CGContextScaleCTM(cg, scale, scale);
     CGContextSetShouldSmoothFonts(cg, true);
     CGContextSetAllowsFontSmoothing(cg, true);
     CGContextSetTextPosition(cg, padX, maxDesc + padY);
     CTLineDraw(line, cg);
     CGContextRelease(cg);
-    CGColorSpaceRelease(cs);
     CFRelease(line);
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -1768,6 +1914,12 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     else mf_frame_arena_rewind(&_frameArena, arenaMark);
     if (!tex) return NULL;
 
+    /* Enforce VRAM byte cap before inserting new texture */
+    while (_textCacheCount > 0 && (_textCacheBytes + bytesNeeded > _textCacheMaxBytes) &&
+           _textLruTail != MF_TEXT_IDX_NONE) {
+        [self _evictTextCacheTail];
+    }
+
     int16_t slot = MF_TEXT_IDX_NONE;
     if (_textFreeHead != MF_TEXT_IDX_NONE) {
         slot = _textFreeHead;
@@ -1775,11 +1927,10 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
         _textCacheCount++;
     } else {
         /* O(1) LRU tail eviction + tombstone-free backward-shift hash removal */
-        slot = _textLruTail;
-        [self _textLruRemove:slot];
-        [self _textHashDelete:_textCache[slot].key slot:slot];
-        _textCache[slot].tex = nil;
-        atomic_fetch_add_explicit(&_textCacheEvictions, 1, memory_order_relaxed);
+        [self _evictTextCacheTail];
+        slot = _textFreeHead;
+        _textFreeHead = _textCache[slot].next;
+        _textCacheCount++;
     }
 
     MfTextCacheEntry *e = &_textCache[slot];
@@ -1787,10 +1938,12 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     e->last_frame = _frameId;
     e->pt_w = ptW;
     e->pt_h = ptH;
+    e->tex_bytes = bytesNeeded;
     e->tex = tex;
     e->prev = MF_TEXT_IDX_NONE;
     e->next = MF_TEXT_IDX_NONE;
     e->occupied = 1;
+    _textCacheBytes += bytesNeeded;
     [self _textHashInsert:h slot:slot];
     [self _textLruPushFront:slot];
     return e;
@@ -2120,6 +2273,7 @@ static NSFont *mf_font_with_cascade(NSFont *base, BOOL bold) {
     uint32_t triIdxCount = icount - (icount % 3u);
     if (triIdxCount == 0u) return;
 
+    if (![self _ensureVecQueuesForOverlay:ov]) return;
     MfVecVertex *dstVerts = ov ? _ovVecVerts : _vecVerts;
     uint32_t    *dstIdx   = ov ? _ovVecIndices : _vecIndices;
     if (!dstVerts || !dstIdx) return;
@@ -2620,22 +2774,28 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         !isfinite(sz) || sz <= 0.0f || !isfinite(alpha) || !mf_is_finite_f4(color)) return;
     char buf[264];
     size_t srcLen = strlen(utf8);
-    size_t copyLen = srcLen < (sizeof(buf) - 1) ? srcLen : (sizeof(buf) - 1);
+    /* Reserve 4 bytes so a 3-byte UTF-8 ellipsis ("…") + NUL always fits without splitting */
+    size_t maxCopy = sizeof(buf) - 4;
+    size_t copyLen = srcLen < maxCopy ? srcLen : maxCopy;
     if (copyLen < srcLen) {
         /* Back up to a valid UTF-8 codepoint boundary */
         while (copyLen > 0 && ((unsigned char)utf8[copyLen] & 0xC0) == 0x80) copyLen--;
     }
     memcpy(buf, utf8, copyLen);
     buf[copyLen] = '\0';
-    if ([self measureTextWidth:buf font:fk size:sz bold:bold] > maxW) {
+    if (copyLen < srcLen || [self measureTextWidth:buf font:fk size:sz bold:bold] > maxW) {
         size_t len = copyLen;
         while (len > 0) {
-            len = mf_utf8_prev_cluster(buf, len, len);
-            buf[len] = '\0';
             char tmp[268];
             snprintf(tmp, sizeof(tmp), "%s…", buf);
-            if ([self measureTextWidth:tmp font:fk size:sz bold:bold] <= maxW || len == 0) {
+            if ([self measureTextWidth:tmp font:fk size:sz bold:bold] <= maxW) {
                 snprintf(buf, sizeof(buf), "%s", tmp);
+                break;
+            }
+            len = mf_utf8_prev_cluster(buf, len, len);
+            buf[len] = '\0';
+            if (len == 0) {
+                snprintf(buf, sizeof(buf), "…");
                 break;
             }
         }
@@ -2700,14 +2860,16 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     size_t bpr = w * 4u;
     uint8_t *buf = (uint8_t *)calloc(h, bpr);
     if (!buf) return 0;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef cg = CGBitmapContextCreate(buf, w, h, 8, bpr, cs,
-                                            (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
-    if (cg) {
-        CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImage);
-        CGContextRelease(cg);
+    CGColorSpaceRef cs = _rgbCS;
+    CGContextRef cg = cs ? CGBitmapContextCreate(buf, w, h, 8, bpr, cs,
+                                                 (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little))
+                         : NULL;
+    if (!cg) {
+        free(buf);
+        return 0;
     }
-    CGColorSpaceRelease(cs);
+    CGContextDrawImage(cg, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), cgImage);
+    CGContextRelease(cg);
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                   width:w
                                                                                  height:h
@@ -2761,16 +2923,50 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 /* =========================================================================
- * Ordered General CSS GPU Pipeline Submission
+ * Ordered General CSS GPU Pipeline Submission (Lazily Grown Per-Queue)
  * ========================================================================= */
-- (BOOL)_ensureCssQueues {
-    if (!_cssCmds)   _cssCmds   = (MfCssDrawCmd *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssDrawCmd));
-    if (!_ovCssCmds) _ovCssCmds = (MfCssDrawCmd *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssDrawCmd));
-    if (!_cssBoxes)  _cssBoxes  = (MfCssBoxUniforms *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssBoxUniforms));
-    if (!_ovCssBoxes) _ovCssBoxes = (MfCssBoxUniforms *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssBoxUniforms));
-    if (!_cssImgs)   _cssImgs   = (MfCssImageUniforms *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssImageUniforms));
-    if (!_ovCssImgs) _ovCssImgs = (MfCssImageUniforms *)calloc(MF_MAX_CSS_CMDS, sizeof(MfCssImageUniforms));
-    return (_cssCmds && _ovCssCmds && _cssBoxes && _ovCssBoxes && _cssImgs && _ovCssImgs) ? YES : NO;
+- (BOOL)_growCssCmds:(MfCssDrawCmd **)arr cap:(int *)cap count:(int)count {
+    if (count < *cap && *arr) return YES;
+    if (*cap >= MF_MAX_CSS_CMDS) return NO;
+    int newCap = (*cap > 0) ? (*cap * 2) : MF_CSS_QUEUE_INIT_CAP;
+    if (newCap > MF_MAX_CSS_CMDS) newCap = MF_MAX_CSS_CMDS;
+    /* ARC-safe growth: calloc zeroed block, assign structs (retains tex), nil old slots before free */
+    MfCssDrawCmd *nb = (MfCssDrawCmd *)calloc((size_t)newCap, sizeof(MfCssDrawCmd));
+    if (!nb) return NO;
+    if (*arr) {
+        for (int i = 0; i < count; i++) {
+            nb[i] = (*arr)[i];
+            (*arr)[i].tex = nil;
+        }
+        free(*arr);
+    }
+    *arr = nb;
+    *cap = newCap;
+    return YES;
+}
+
+- (BOOL)_growCssBoxes:(MfCssBoxUniforms **)arr cap:(int *)cap count:(int)count {
+    if (count < *cap && *arr) return YES;
+    if (*cap >= MF_MAX_CSS_CMDS) return NO;
+    int newCap = (*cap > 0) ? (*cap * 2) : MF_CSS_QUEUE_INIT_CAP;
+    if (newCap > MF_MAX_CSS_CMDS) newCap = MF_MAX_CSS_CMDS;
+    MfCssBoxUniforms *nb = (MfCssBoxUniforms *)realloc(*arr, (size_t)newCap * sizeof(MfCssBoxUniforms));
+    if (!nb) return NO;
+    *arr = nb;
+    *cap = newCap;
+    return YES;
+}
+
+- (BOOL)_growCssImgs:(MfCssImageUniforms **)arr cap:(int *)cap count:(int)count {
+    if (count < *cap && *arr) return YES;
+    if (*cap >= MF_MAX_CSS_CMDS) return NO;
+    int newCap = (*cap > 0) ? (*cap * 2) : MF_CSS_QUEUE_INIT_CAP;
+    if (newCap > MF_MAX_CSS_CMDS) newCap = MF_MAX_CSS_CMDS;
+    MfCssImageUniforms *nb = (MfCssImageUniforms *)realloc(*arr, (size_t)newCap * sizeof(MfCssImageUniforms));
+    if (!nb) return NO;
+    *arr = nb;
+    *cap = newCap;
+    return YES;
 }
 
 - (uint8_t)_cssBlendSlot:(uint8_t)blendMode {
@@ -2781,7 +2977,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)submitCssBox:(const MfCssBoxUniforms *)box blendMode:(uint8_t)blendMode overlay:(BOOL)overlay {
-    if (!box || ![self _ensureCssQueues]) return;
+    if (!box) return;
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
     simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
     simd_float4 rclipRect, rclipParams;
@@ -2795,6 +2991,8 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
     if (overlay) {
         if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssBoxN >= MF_MAX_CSS_CMDS) return;
+        if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+        if (![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
         uint32_t idx = (uint32_t)_ovCssBoxN++;
         _ovCssBoxes[idx] = copy;
         MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
@@ -2806,6 +3004,8 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         cmd->tex = nil;
     } else {
         if (_cssCmdN >= MF_MAX_CSS_CMDS || _cssBoxN >= MF_MAX_CSS_CMDS) return;
+        if (![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
+        if (![self _growCssBoxes:&_cssBoxes cap:&_cssBoxCap count:_cssBoxN]) return;
         uint32_t idx = (uint32_t)_cssBoxN++;
         _cssBoxes[idx] = copy;
         MfCssDrawCmd *cmd = &_cssCmds[_cssCmdN++];
@@ -2819,7 +3019,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)submitCssImage:(const MfCssImageUniforms *)img texture:(id<MTLTexture>)tex blendMode:(uint8_t)blendMode overlay:(BOOL)overlay {
-    if (!img || !tex || ![self _ensureCssQueues]) return;
+    if (!img || !tex) return;
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
     simd_float4 hwClip = hasClip ? [self currentClipRect] : simd_make_float4(0, 0, 0, 0);
     simd_float4 rclipRect, rclipParams;
@@ -2833,6 +3033,8 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
     if (overlay) {
         if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssImgN >= MF_MAX_CSS_CMDS) return;
+        if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+        if (![self _growCssImgs:&_ovCssImgs cap:&_ovCssImgCap count:_ovCssImgN]) return;
         uint32_t idx = (uint32_t)_ovCssImgN++;
         _ovCssImgs[idx] = copy;
         MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
@@ -2844,6 +3046,8 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         cmd->tex = tex;
     } else {
         if (_cssCmdN >= MF_MAX_CSS_CMDS || _cssImgN >= MF_MAX_CSS_CMDS) return;
+        if (![self _growCssCmds:&_cssCmds cap:&_cssCmdCap count:_cssCmdN]) return;
+        if (![self _growCssImgs:&_cssImgs cap:&_cssImgCap count:_cssImgN]) return;
         uint32_t idx = (uint32_t)_cssImgN++;
         _cssImgs[idx] = copy;
         MfCssDrawCmd *cmd = &_cssCmds[_cssCmdN++];
@@ -2863,9 +3067,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 }
 
 - (void)submitCssBackdrop:(const MfCssBoxUniforms *)box blurPx:(float)blurPx overlay:(BOOL)overlay {
-    if (!box || ![self _ensureCssQueues]) return;
+    if (!box) return;
     _hasBackdropBlur = YES;
-    float strength = fmaxf(0.5f, fminf(4.0f, blurPx * 0.22f));
+    float safeBlur = isfinite(blurPx) ? blurPx : 10.0f;
+    float strength = fmaxf(0.5f, fminf(4.0f, safeBlur * 0.22f));
     if (strength > _frameBlurStrength) _frameBlurStrength = strength;
 
     uint8_t hasClip = (_clipDepth > 0) ? 1 : 0;
@@ -2882,6 +3087,8 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     /* Backdrop commands always render in overlay layer after Dual-Kawase blur */
     (void)overlay;
     if (_ovCssCmdN >= MF_MAX_CSS_CMDS || _ovCssBoxN >= MF_MAX_CSS_CMDS) return;
+    if (![self _growCssCmds:&_ovCssCmds cap:&_ovCssCmdCap count:_ovCssCmdN]) return;
+    if (![self _growCssBoxes:&_ovCssBoxes cap:&_ovCssBoxCap count:_ovCssBoxN]) return;
     uint32_t idx = (uint32_t)_ovCssBoxN++;
     _ovCssBoxes[idx] = copy;
     MfCssDrawCmd *cmd = &_ovCssCmds[_ovCssCmdN++];
@@ -2957,8 +3164,12 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (_sceneTex && _blurHalfTex && _blurQuarterTex) {
         _blurTexW = rtW;
         _blurTexH = rtH;
+        _blurIdleFrames = 0;
         return YES;
     }
+    _sceneTex = nil;
+    _blurHalfTex = nil;
+    _blurQuarterTex = nil;
     _blurTexW = _blurTexH = 0;
     return NO;
 }
@@ -3064,6 +3275,9 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                             rtH:(NSUInteger)rtH
                       drawCalls:(uint32_t *)drawCalls
                    vecDrawCalls:(uint32_t *)vecDrawCalls {
+    BOOL hasBoundClip = NO;
+    simd_float4 lastRclipRect = simd_make_float4(0, 0, 0, 0);
+    float lastRclipRad = -1.0f;
     for (int i = 0; i < batchN; i++) {
         const MfClipBatch *b = &batches[i];
         if (b->count < 3u) continue;
@@ -3077,11 +3291,17 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
             [enc setScissorRect:target];
             *curScissor = target;
         }
-        MfVecClipUniforms vc = {
-            b->rclip_rect,
-            simd_make_float4(b->rclip_radius, 0.0f, 0.0f, 0.0f)
-        };
-        [enc setFragmentBytes:&vc length:sizeof(vc) atIndex:0];
+        if (!hasBoundClip || lastRclipRad != b->rclip_radius ||
+            (b->rclip_radius > 0.01f && !mf_float4_eq(lastRclipRect, b->rclip_rect))) {
+            MfVecClipUniforms vc = {
+                b->rclip_rect,
+                simd_make_float4(b->rclip_radius, 0.0f, 0.0f, 0.0f)
+            };
+            [enc setFragmentBytes:&vc length:sizeof(vc) atIndex:0];
+            lastRclipRect = b->rclip_rect;
+            lastRclipRad = b->rclip_radius;
+            hasBoundClip = YES;
+        }
         [enc drawIndexedPrimitives:MTLPrimitiveTypeTriangle
                         indexCount:(NSUInteger)b->count
                          indexType:MTLIndexTypeUInt32
@@ -3095,12 +3315,15 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 - (void)encodeLayerWithEnc:(id<MTLRenderCommandEncoder>)enc
                   uniforms:(const MfFrameUniforms *)fu
                    instBuf:(id<MTLBuffer>)instBuf
+                instBufCap:(NSUInteger)instBufCap
                  bufOffset:(NSUInteger *)bufOffset
                  vecVtxBuf:(id<MTLBuffer>)vecVtxBuf
+              vecVtxBufCap:(NSUInteger)vecVtxBufCap
               vecVtxOffset:(NSUInteger *)vecVtxOffset
                  vecIdxBuf:(id<MTLBuffer>)vecIdxBuf
+              vecIdxBufCap:(NSUInteger)vecIdxBufCap
               vecIdxOffset:(NSUInteger *)vecIdxOffset
-                outSdfOff:(NSUInteger *)outSdfOff
+                 outSdfOff:(NSUInteger *)outSdfOff
                        rtW:(NSUInteger)rtW
                        rtH:(NSUInteger)rtH
                fullScissor:(MTLScissorRect)fullScissor
@@ -3122,13 +3345,13 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                     glyphs:(const MfGlyphInstance *)glyphs glyphN:(int)glyphN
               glyphBatches:(const MfClipBatch *)glyphB glyphBatchN:(int)glyphBN
                      quads:(const MfQueuedQuad *)quads quadN:(int)quadN {
-    uint8_t *dst = (uint8_t *)instBuf.contents;
+    uint8_t *dst = instBuf ? (uint8_t *)instBuf.contents : NULL;
     if (outSdfOff) *outSdfOff = 0;
 
     if (sdfN > 0 && sdfBN > 0 && _sdfPipe && dst) {
         NSUInteger bytes = (NSUInteger)sdfN * sizeof(MfSdfInstance);
         NSUInteger off = *bufOffset;
-        if (off + bytes <= _instBufSize) {
+        if (off + bytes <= instBufCap) {
             memcpy(dst + off, sdf, bytes);
             if (outSdfOff) *outSdfOff = off;
             [self encodeSdfBatchesWithEnc:enc uniforms:fu instBuf:instBuf offset:off
@@ -3144,7 +3367,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         NSUInteger iBytes = (NSUInteger)vecIdxN * sizeof(uint32_t);
         NSUInteger vOff = *vecVtxOffset;
         NSUInteger iOff = *vecIdxOffset;
-        if (vDst && iDst && vOff + vBytes <= _vecVtxBufSize && iOff + iBytes <= _vecIdxBufSize) {
+        if (vDst && iDst && vOff + vBytes <= vecVtxBufCap && iOff + iBytes <= vecIdxBufCap) {
             memcpy(vDst + vOff, vecVerts, vBytes);
             memcpy(iDst + iOff, vecIndices, iBytes);
             [enc setRenderPipelineState:_vecPipe];
@@ -3161,7 +3384,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (lineN > 0 && lineBN > 0 && _linePipe && dst) {
         NSUInteger bytes = (NSUInteger)lineN * sizeof(MfLineInstance);
         NSUInteger off = *bufOffset;
-        if (off + bytes <= _instBufSize) {
+        if (off + bytes <= instBufCap) {
             memcpy(dst + off, lines, bytes);
             [enc setRenderPipelineState:_linePipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
@@ -3175,7 +3398,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (partN > 0 && partBN > 0 && _particlePipe && dst) {
         NSUInteger bytes = (NSUInteger)partN * sizeof(MfParticleInstance);
         NSUInteger off = *bufOffset;
-        if (off + bytes <= _instBufSize) {
+        if (off + bytes <= instBufCap) {
             memcpy(dst + off, parts, bytes);
             [enc setRenderPipelineState:_particlePipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
@@ -3189,7 +3412,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (glyphN > 0 && glyphBN > 0 && _atlasTextPipe && _atlasTex && dst) {
         NSUInteger bytes = (NSUInteger)glyphN * sizeof(MfGlyphInstance);
         NSUInteger off = *bufOffset;
-        if (off + bytes <= _instBufSize) {
+        if (off + bytes <= instBufCap) {
             memcpy(dst + off, glyphs, bytes);
             [enc setRenderPipelineState:_atlasTextPipe];
             [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
@@ -3204,6 +3427,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     if (quadN > 0 && _quadPipe) {
         [enc setRenderPipelineState:_quadPipe];
         [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+        id<MTLTexture> lastTex = nil;
         for (int i = 0; i < quadN; i++) {
             if (!quads[i].tex) continue;
             MTLScissorRect target = fullScissor;
@@ -3217,7 +3441,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                 *curScissor = target;
             }
             [enc setVertexBytes:&quads[i].q length:sizeof(MfQuadUniforms) atIndex:1];
-            [enc setFragmentTexture:quads[i].tex atIndex:0];
+            if (quads[i].tex != lastTex) {
+                [enc setFragmentTexture:quads[i].tex atIndex:0];
+                lastTex = quads[i].tex;
+            }
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             (*drawCalls)++;
         }
@@ -3226,17 +3453,51 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
 - (void)encodeCssQueueWithEnc:(id<MTLRenderCommandEncoder>)enc
                      uniforms:(const MfFrameUniforms *)fu
+                       cssBuf:(id<MTLBuffer>)cssBuf
+                    cssBufCap:(NSUInteger)cssBufCap
+                 cssBufOffset:(NSUInteger *)cssBufOffset
                          cmds:(const MfCssDrawCmd *)cmds cmdN:(int)cmdN
-                        boxes:(const MfCssBoxUniforms *)boxes
-                         imgs:(const MfCssImageUniforms *)imgs
+                        boxes:(const MfCssBoxUniforms *)boxes boxN:(int)boxN
+                         imgs:(const MfCssImageUniforms *)imgs imgN:(int)imgN
                       blurTex:(id<MTLTexture>)blurTex
                   fullScissor:(MTLScissorRect)fullScissor
                    curScissor:(MTLScissorRect *)curScissor
                           rtW:(NSUInteger)rtW
                           rtH:(NSUInteger)rtH
                     drawCalls:(uint32_t *)drawCalls {
-    if (!cmds || cmdN <= 0) return;
+    if (!cmds || cmdN <= 0 || !cssBuf) return;
+    uint8_t *dst = (uint8_t *)cssBuf.contents;
+    if (!dst) return;
+
+    NSUInteger boxOff = 0;
+    BOOL hasBoxes = NO;
+    if (boxN > 0 && boxes) {
+        NSUInteger bytes = (NSUInteger)boxN * sizeof(MfCssBoxUniforms);
+        if (*cssBufOffset + bytes <= cssBufCap) {
+            boxOff = *cssBufOffset;
+            memcpy(dst + boxOff, boxes, bytes);
+            *cssBufOffset = boxOff + mf_align256(bytes);
+            hasBoxes = YES;
+        }
+    }
+
+    NSUInteger imgOff = 0;
+    BOOL hasImgs = NO;
+    if (imgN > 0 && imgs) {
+        NSUInteger bytes = (NSUInteger)imgN * sizeof(MfCssImageUniforms);
+        if (*cssBufOffset + bytes <= cssBufCap) {
+            imgOff = *cssBufOffset;
+            memcpy(dst + imgOff, imgs, bytes);
+            *cssBufOffset = imgOff + mf_align256(bytes);
+            hasImgs = YES;
+        }
+    }
+
     id<MTLRenderPipelineState> activePipe = nil;
+    int activeBufKind = -1; /* 0 = boxes, 1 = imgs */
+    id<MTLTexture> activeTex = nil;
+    BOOL fuBound = NO;
+
     for (int i = 0; i < cmdN; i++) {
         const MfCssDrawCmd *c = &cmds[i];
         MTLScissorRect target = fullScissor;
@@ -3252,43 +3513,137 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
         if (c->kind == MF_CSS_CMD_BOX) {
             id<MTLRenderPipelineState> want = _cssBoxPipe[c->blend_mode & 3u];
-            if (!want || !boxes) continue;
+            if (!want || !hasBoxes || c->data_idx >= (uint32_t)boxN) continue;
             if (want != activePipe) {
                 [enc setRenderPipelineState:want];
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
                 activePipe = want;
+                if (!fuBound) {
+                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+                    fuBound = YES;
+                }
             }
-            const MfCssBoxUniforms *b = &boxes[c->data_idx];
-            [enc setVertexBytes:b length:sizeof(MfCssBoxUniforms) atIndex:1];
-            [enc setFragmentBytes:b length:sizeof(MfCssBoxUniforms) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            if (activeBufKind != 0) {
+                [enc setVertexBuffer:cssBuf offset:boxOff atIndex:1];
+                [enc setFragmentBuffer:cssBuf offset:boxOff atIndex:0];
+                activeBufKind = 0;
+            }
+            /* Batch consecutive CSS boxes with matching blend mode, scissor & contiguous indices */
+            uint32_t startIdx = c->data_idx;
+            NSUInteger runLen = 1;
+            while (i + 1 < cmdN) {
+                const MfCssDrawCmd *nx = &cmds[i + 1];
+                if (nx->kind != MF_CSS_CMD_BOX ||
+                    nx->blend_mode != c->blend_mode ||
+                    nx->data_idx != startIdx + (uint32_t)runLen ||
+                    nx->data_idx >= (uint32_t)boxN) {
+                    break;
+                }
+                MTLScissorRect nxTarget = fullScissor;
+                if (nx->has_hw_clip) {
+                    BOOL nxEmpty = NO;
+                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                    if (nxEmpty) break;
+                }
+                if (!mf_scissor_eq(target, nxTarget)) break;
+                runLen++;
+                i++;
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:6
+                  instanceCount:runLen
+                   baseInstance:(NSUInteger)startIdx];
             (*drawCalls)++;
         } else if (c->kind == MF_CSS_CMD_IMAGE) {
             id<MTLRenderPipelineState> want = _cssImagePipe[c->blend_mode & 3u];
-            if (!want || !imgs || !c->tex) continue;
+            if (!want || !hasImgs || !c->tex || c->data_idx >= (uint32_t)imgN) continue;
             if (want != activePipe) {
                 [enc setRenderPipelineState:want];
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
                 activePipe = want;
+                if (!fuBound) {
+                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+                    fuBound = YES;
+                }
             }
-            const MfCssImageUniforms *im = &imgs[c->data_idx];
-            [enc setVertexBytes:im length:sizeof(MfCssImageUniforms) atIndex:1];
-            [enc setFragmentBytes:im length:sizeof(MfCssImageUniforms) atIndex:0];
-            [enc setFragmentTexture:c->tex atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            if (activeBufKind != 1) {
+                [enc setVertexBuffer:cssBuf offset:imgOff atIndex:1];
+                [enc setFragmentBuffer:cssBuf offset:imgOff atIndex:0];
+                activeBufKind = 1;
+            }
+            if (c->tex != activeTex) {
+                [enc setFragmentTexture:c->tex atIndex:0];
+                activeTex = c->tex;
+            }
+            uint32_t startIdx = c->data_idx;
+            NSUInteger runLen = 1;
+            while (i + 1 < cmdN) {
+                const MfCssDrawCmd *nx = &cmds[i + 1];
+                if (nx->kind != MF_CSS_CMD_IMAGE ||
+                    nx->blend_mode != c->blend_mode ||
+                    nx->tex != c->tex ||
+                    nx->data_idx != startIdx + (uint32_t)runLen ||
+                    nx->data_idx >= (uint32_t)imgN) {
+                    break;
+                }
+                MTLScissorRect nxTarget = fullScissor;
+                if (nx->has_hw_clip) {
+                    BOOL nxEmpty = NO;
+                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                    if (nxEmpty) break;
+                }
+                if (!mf_scissor_eq(target, nxTarget)) break;
+                runLen++;
+                i++;
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:6
+                  instanceCount:runLen
+                   baseInstance:(NSUInteger)startIdx];
             (*drawCalls)++;
         } else if (c->kind == MF_CSS_CMD_BACKDROP) {
-            if (!_cssBackdropPipe || !boxes || !blurTex) continue;
+            if (!_cssBackdropPipe || !hasBoxes || !blurTex || c->data_idx >= (uint32_t)boxN) continue;
             if (_cssBackdropPipe != activePipe) {
                 [enc setRenderPipelineState:_cssBackdropPipe];
-                [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
-                [enc setFragmentTexture:blurTex atIndex:0];
                 activePipe = _cssBackdropPipe;
+                if (!fuBound) {
+                    [enc setVertexBytes:fu length:sizeof(*fu) atIndex:0];
+                    fuBound = YES;
+                }
             }
-            const MfCssBoxUniforms *b = &boxes[c->data_idx];
-            [enc setVertexBytes:b length:sizeof(MfCssBoxUniforms) atIndex:1];
-            [enc setFragmentBytes:b length:sizeof(MfCssBoxUniforms) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            if (activeBufKind != 0) {
+                [enc setVertexBuffer:cssBuf offset:boxOff atIndex:1];
+                [enc setFragmentBuffer:cssBuf offset:boxOff atIndex:0];
+                activeBufKind = 0;
+            }
+            if (blurTex != activeTex) {
+                [enc setFragmentTexture:blurTex atIndex:0];
+                activeTex = blurTex;
+            }
+            uint32_t startIdx = c->data_idx;
+            NSUInteger runLen = 1;
+            while (i + 1 < cmdN) {
+                const MfCssDrawCmd *nx = &cmds[i + 1];
+                if (nx->kind != MF_CSS_CMD_BACKDROP ||
+                    nx->data_idx != startIdx + (uint32_t)runLen ||
+                    nx->data_idx >= (uint32_t)boxN) {
+                    break;
+                }
+                MTLScissorRect nxTarget = fullScissor;
+                if (nx->has_hw_clip) {
+                    BOOL nxEmpty = NO;
+                    nxTarget = mf_scissor_from_logical(nx->hw_clip, _vpW, _vpH, rtW, rtH, &nxEmpty);
+                    if (nxEmpty) break;
+                }
+                if (!mf_scissor_eq(target, nxTarget)) break;
+                runLen++;
+                i++;
+            }
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle
+                    vertexStart:0
+                    vertexCount:6
+                  instanceCount:runLen
+                   baseInstance:(NSUInteger)startIdx];
             (*drawCalls)++;
         }
     }
@@ -3297,9 +3652,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 - (void)encodeFrameToTarget:(id<MTLTexture>)targetTex
                  commandBuf:(id<MTLCommandBuffer>)cb
                    uniforms:(const MfFrameUniforms *)fu
-                    instBuf:(id<MTLBuffer>)instBuf
-                  vecVtxBuf:(id<MTLBuffer>)vecVtxBuf
-                  vecIdxBuf:(id<MTLBuffer>)vecIdxBuf
+                       slot:(NSUInteger)slot
                   drawCalls:(uint32_t *)drawCalls
              atlasDrawCalls:(uint32_t *)atlasDrawCalls
                vecDrawCalls:(uint32_t *)vecDrawCalls {
@@ -3309,9 +3662,49 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     NSUInteger bufOffset = 0;
     NSUInteger vecVtxOffset = 0;
     NSUInteger vecIdxOffset = 0;
+    NSUInteger cssBufOffset = 0;
+
+    /* Lazily allocate / grow per-slot Metal buffers strictly to active frame demand */
+    NSUInteger needInstBytes =
+        (_sdfN > 0 ? mf_align256((NSUInteger)_sdfN * sizeof(MfSdfInstance)) : 0) +
+        (_ovSdfN > 0 ? mf_align256((NSUInteger)_ovSdfN * sizeof(MfSdfInstance)) : 0) +
+        (_lineN > 0 ? mf_align256((NSUInteger)_lineN * sizeof(MfLineInstance)) : 0) +
+        (_ovLineN > 0 ? mf_align256((NSUInteger)_ovLineN * sizeof(MfLineInstance)) : 0) +
+        (_partN > 0 ? mf_align256((NSUInteger)_partN * sizeof(MfParticleInstance)) : 0) +
+        (_ovPartN > 0 ? mf_align256((NSUInteger)_ovPartN * sizeof(MfParticleInstance)) : 0) +
+        (_glyphN > 0 ? mf_align256((NSUInteger)_glyphN * sizeof(MfGlyphInstance)) : 0) +
+        (_ovGlyphN > 0 ? mf_align256((NSUInteger)_ovGlyphN * sizeof(MfGlyphInstance)) : 0);
+    NSUInteger needVecVtxBytes =
+        (_vecVtxN > 0u ? mf_align256((NSUInteger)_vecVtxN * sizeof(MfVecVertex)) : 0) +
+        (_ovVecVtxN > 0u ? mf_align256((NSUInteger)_ovVecVtxN * sizeof(MfVecVertex)) : 0);
+    NSUInteger needVecIdxBytes =
+        (_vecIdxN > 0u ? mf_align256((NSUInteger)_vecIdxN * sizeof(uint32_t)) : 0) +
+        (_ovVecIdxN > 0u ? mf_align256((NSUInteger)_ovVecIdxN * sizeof(uint32_t)) : 0);
+    NSUInteger needCssBytes =
+        (_cssBoxN > 0 ? mf_align256((NSUInteger)_cssBoxN * sizeof(MfCssBoxUniforms)) : 0) +
+        (_ovCssBoxN > 0 ? mf_align256((NSUInteger)_ovCssBoxN * sizeof(MfCssBoxUniforms)) : 0) +
+        (_cssImgN > 0 ? mf_align256((NSUInteger)_cssImgN * sizeof(MfCssImageUniforms)) : 0) +
+        (_ovCssImgN > 0 ? mf_align256((NSUInteger)_ovCssImgN * sizeof(MfCssImageUniforms)) : 0);
+
+    id<MTLBuffer> instBuf   = [self _ensureMtlBuffer:&_instBuf[slot]   cap:&_instBufCap[slot]   minNeed:needInstBytes   maxCap:_instBufMaxSize];
+    id<MTLBuffer> vecVtxBuf = [self _ensureMtlBuffer:&_vecVtxBuf[slot] cap:&_vecVtxBufCap[slot] minNeed:needVecVtxBytes maxCap:_vecVtxBufMaxSize];
+    id<MTLBuffer> vecIdxBuf = [self _ensureMtlBuffer:&_vecIdxBuf[slot] cap:&_vecIdxBufCap[slot] minNeed:needVecIdxBytes maxCap:_vecIdxBufMaxSize];
+    id<MTLBuffer> cssBuf    = [self _ensureMtlBuffer:&_cssBuf[slot]    cap:&_cssBufCap[slot]    minNeed:needCssBytes    maxCap:_cssBufMaxSize];
+    NSUInteger instBufCap   = _instBufCap[slot];
+    NSUInteger vecVtxBufCap = _vecVtxBufCap[slot];
+    NSUInteger vecIdxBufCap = _vecIdxBufCap[slot];
+    NSUInteger cssBufCap    = _cssBufCap[slot];
 
     BOOL useKawase = _hasBackdropBlur && _kawaseDownPipe && _kawaseUpPipe && _blitPipe && (_backdropPipe || _cssBackdropPipe) &&
                      [self _ensureBlurTargetsForWidth:rtW height:rtH];
+    if (useKawase) {
+        _blurIdleFrames = 0;
+    } else if (_sceneTex || _blurHalfTex || _blurQuarterTex) {
+        _blurIdleFrames++;
+        if (_blurTexW != rtW || _blurTexH != rtH || _blurIdleFrames >= MF_BLUR_IDLE_RELEASE_FRAMES) {
+            [self releaseUnusedTargets];
+        }
+    }
 
     if (!useKawase) {
         /* Zero-overhead single-pass render directly into target texture */
@@ -3323,9 +3716,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         MTLScissorRect curScissor = fullScissor;
-        [self encodeLayerWithEnc:enc uniforms:fu instBuf:instBuf bufOffset:&bufOffset
-                       vecVtxBuf:vecVtxBuf vecVtxOffset:&vecVtxOffset
-                       vecIdxBuf:vecIdxBuf vecIdxOffset:&vecIdxOffset outSdfOff:NULL
+        [self encodeLayerWithEnc:enc uniforms:fu
+                         instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
+                       vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
+                       vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
                              rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:0
@@ -3335,15 +3729,18 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                            parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
                           glyphs:_glyphs glyphN:_glyphN glyphBatches:_glyphBatches glyphBatchN:_glyphBatchN
                            quads:_quads quadN:_quadN];
-        [self encodeCssQueueWithEnc:enc uniforms:fu cmds:_cssCmds cmdN:_cssCmdN
-                              boxes:_cssBoxes imgs:_cssImgs blurTex:nil
+        [self encodeCssQueueWithEnc:enc uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+                               cmds:_cssCmds cmdN:_cssCmdN
+                              boxes:_cssBoxes boxN:_cssBoxN imgs:_cssImgs imgN:_cssImgN blurTex:nil
                         fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
-        [self encodeCssQueueWithEnc:enc uniforms:fu cmds:_ovCssCmds cmdN:_ovCssCmdN
-                              boxes:_ovCssBoxes imgs:_ovCssImgs blurTex:nil
+        [self encodeCssQueueWithEnc:enc uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+                               cmds:_ovCssCmds cmdN:_ovCssCmdN
+                              boxes:_ovCssBoxes boxN:_ovCssBoxN imgs:_ovCssImgs imgN:_ovCssImgN blurTex:nil
                         fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
-        [self encodeLayerWithEnc:enc uniforms:fu instBuf:instBuf bufOffset:&bufOffset
-                       vecVtxBuf:vecVtxBuf vecVtxOffset:&vecVtxOffset
-                       vecIdxBuf:vecIdxBuf vecIdxOffset:&vecIdxOffset outSdfOff:NULL
+        [self encodeLayerWithEnc:enc uniforms:fu
+                         instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
+                       vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
+                       vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
                              rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:0
@@ -3375,9 +3772,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
 
         id<MTLRenderCommandEncoder> enc1 = [cb renderCommandEncoderWithDescriptor:rpd1];
         MTLScissorRect curScissor = fullScissor;
-        [self encodeLayerWithEnc:enc1 uniforms:fu instBuf:instBuf bufOffset:&bufOffset
-                       vecVtxBuf:vecVtxBuf vecVtxOffset:&vecVtxOffset
-                       vecIdxBuf:vecIdxBuf vecIdxOffset:&vecIdxOffset outSdfOff:&baseSdfOff
+        [self encodeLayerWithEnc:enc1 uniforms:fu
+                         instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
+                       vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
+                       vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:&baseSdfOff
                              rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:nil sdfFilterMode:1
@@ -3387,8 +3785,9 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
                            parts:_parts partN:_partN partBatches:_partBatches partBatchN:_partBatchN
                           glyphs:_glyphs glyphN:_glyphN glyphBatches:_glyphBatches glyphBatchN:_glyphBatchN
                            quads:_quads quadN:_quadN];
-        [self encodeCssQueueWithEnc:enc1 uniforms:fu cmds:_cssCmds cmdN:_cssCmdN
-                              boxes:_cssBoxes imgs:_cssImgs blurTex:nil
+        [self encodeCssQueueWithEnc:enc1 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+                               cmds:_cssCmds cmdN:_cssCmdN
+                              boxes:_cssBoxes boxN:_cssBoxN imgs:_cssImgs imgN:_cssImgN blurTex:nil
                         fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
         [enc1 endEncoding];
     }
@@ -3469,18 +3868,20 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         (*drawCalls)++;
 
         MTLScissorRect curScissor = fullScissor;
-        if (_hasBaseBackdropBlur && _sdfN > 0 && _sdfBatchN > 0) {
+        if (_hasBaseBackdropBlur && _sdfN > 0 && _sdfBatchN > 0 && instBuf) {
             [self encodeSdfBatchesWithEnc:enc5 uniforms:fu instBuf:instBuf offset:baseSdfOff
                                   batches:_sdfBatches batchN:_sdfBatchN blurTex:_blurHalfTex filterMode:2
                               fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
         }
-        [self encodeCssQueueWithEnc:enc5 uniforms:fu cmds:_ovCssCmds cmdN:_ovCssCmdN
-                              boxes:_ovCssBoxes imgs:_ovCssImgs blurTex:_blurHalfTex
+        [self encodeCssQueueWithEnc:enc5 uniforms:fu cssBuf:cssBuf cssBufCap:cssBufCap cssBufOffset:&cssBufOffset
+                               cmds:_ovCssCmds cmdN:_ovCssCmdN
+                              boxes:_ovCssBoxes boxN:_ovCssBoxN imgs:_ovCssImgs imgN:_ovCssImgN blurTex:_blurHalfTex
                         fullScissor:fullScissor curScissor:&curScissor rtW:rtW rtH:rtH drawCalls:drawCalls];
 
-        [self encodeLayerWithEnc:enc5 uniforms:fu instBuf:instBuf bufOffset:&bufOffset
-                       vecVtxBuf:vecVtxBuf vecVtxOffset:&vecVtxOffset
-                       vecIdxBuf:vecIdxBuf vecIdxOffset:&vecIdxOffset outSdfOff:NULL
+        [self encodeLayerWithEnc:enc5 uniforms:fu
+                         instBuf:instBuf instBufCap:instBufCap bufOffset:&bufOffset
+                       vecVtxBuf:vecVtxBuf vecVtxBufCap:vecVtxBufCap vecVtxOffset:&vecVtxOffset
+                       vecIdxBuf:vecIdxBuf vecIdxBufCap:vecIdxBufCap vecIdxOffset:&vecIdxOffset outSdfOff:NULL
                              rtW:rtW rtH:rtH fullScissor:fullScissor curScissor:&curScissor
                        drawCalls:drawCalls atlasDrawCalls:atlasDrawCalls vecDrawCalls:vecDrawCalls
                          blurTex:_blurHalfTex sdfFilterMode:3
@@ -3578,21 +3979,21 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     uint32_t vecDrawCalls = 0;
 
     dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    if (!cb) {
+        dispatch_semaphore_signal(_inFlightSem);
+        [self clearQueuedQuads];
+        return;
+    }
     double encodeStart = CACurrentMediaTime();
     NSUInteger slot = _bufSlot;
     _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
-    id<MTLBuffer> instBuf = _instBuf[slot];
-    id<MTLBuffer> vecVtxBuf = _vecVtxBuf[slot];
-    id<MTLBuffer> vecIdxBuf = _vecIdxBuf[slot];
 
-    id<MTLCommandBuffer> cb = [_queue commandBuffer];
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(now, 3600.0) };
     [self encodeFrameToTarget:drawable.texture
                    commandBuf:cb
                      uniforms:&fu
-                      instBuf:instBuf
-                    vecVtxBuf:vecVtxBuf
-                    vecIdxBuf:vecIdxBuf
+                         slot:slot
                     drawCalls:&drawCalls
                atlasDrawCalls:&atlasDrawCalls
                  vecDrawCalls:&vecDrawCalls];
@@ -3629,7 +4030,7 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
  * Offscreen Retina PNG Snapshot Helper (Headless Visual Regression Testing)
  * ========================================================================= */
 - (BOOL)renderSnapshotToPng:(NSString *)pngPath width:(int)ptW height:(int)ptH dt:(float)dt time:(double)nowSec {
-    if (!pngPath || ptW <= 0 || ptH <= 0) return NO;
+    if (!pngPath || ptW <= 0 || ptH <= 0 || ptW > 8192 || ptH > 8192 || !_device || !_queue) return NO;
     float savedW = _vpW, savedH = _vpH, savedScale = _scale;
     int savedClipDepth = _clipDepth;
     _vpW = (float)ptW;
@@ -3659,21 +4060,22 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     uint32_t vecDrawCalls = 0;
 
     dispatch_semaphore_wait(_inFlightSem, DISPATCH_TIME_FOREVER);
+    id<MTLCommandBuffer> cb = [_queue commandBuffer];
+    if (!cb) {
+        dispatch_semaphore_signal(_inFlightSem);
+        [self clearQueuedQuads];
+        _vpW = savedW; _vpH = savedH; _scale = savedScale; _clipDepth = savedClipDepth;
+        return NO;
+    }
     double encodeStart = CACurrentMediaTime();
     NSUInteger slot = _bufSlot;
     _bufSlot = (_bufSlot + 1) % MF_MAX_INFLIGHT;
-    id<MTLBuffer> instBuf = _instBuf[slot];
-    id<MTLBuffer> vecVtxBuf = _vecVtxBuf[slot];
-    id<MTLBuffer> vecIdxBuf = _vecIdxBuf[slot];
 
-    id<MTLCommandBuffer> cb = [_queue commandBuffer];
     MfFrameUniforms fu = { simd_make_float2(_vpW, _vpH), _scale, (float)fmod(nowSec, 3600.0) };
     [self encodeFrameToTarget:rt
                    commandBuf:cb
                      uniforms:&fu
-                      instBuf:instBuf
-                    vecVtxBuf:vecVtxBuf
-                    vecIdxBuf:vecIdxBuf
+                         slot:slot
                     drawCalls:&drawCalls
                atlasDrawCalls:&atlasDrawCalls
                  vecDrawCalls:&vecDrawCalls];
@@ -3704,9 +4106,10 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
     [rt getBytes:raw bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, (NSUInteger)pxW, (NSUInteger)pxH) mipmapLevel:0];
 
     BOOL ok = NO;
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef cg = CGBitmapContextCreate(raw, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
-                                            (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little));
+    CGColorSpaceRef cs = _rgbCS;
+    CGContextRef cg = cs ? CGBitmapContextCreate(raw, (size_t)pxW, (size_t)pxH, 8, bpr, cs,
+                                                 (CGBitmapInfo)(kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little))
+                         : NULL;
     if (cg) {
         CGImageRef img = CGBitmapContextCreateImage(cg);
         if (img) {
@@ -3717,7 +4120,6 @@ static inline void mf_polyline_connect_stations(uint32_t *idx, uint32_t *idxN,
         }
         CGContextRelease(cg);
     }
-    CGColorSpaceRelease(cs);
     free(raw);
 
     _vpW = savedW; _vpH = savedH; _scale = savedScale; _clipDepth = savedClipDepth;

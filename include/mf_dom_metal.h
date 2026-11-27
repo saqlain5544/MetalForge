@@ -31,12 +31,15 @@
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx;
 
-/* Register a GPU imageId (from MFMetalContext) under a logical name so HTML
- * `<img src="name" />` resolves directly with zero extra copies. */
+/* Register / unregister a GPU imageId under a logical name so HTML `<img src="name" />` resolves cleanly. */
 - (void)registerImageId:(uint32_t)imageId forName:(NSString *)name;
+- (void)unregisterImageForName:(NSString *)name;
 
-/* Reset the DOM tree, stylesheet, and listeners cleanly before mounting a new view. */
+/* Reset the DOM tree, stylesheet, listeners, and cached text textures cleanly. */
 - (void)resetDocument;
+
+/* Purge cached CSS text textures without clearing the DOM. */
+- (void)purgeCaches;
 
 /* Convenience wrappers to load CSS and mount declarative HTML directly. */
 - (uint32_t)loadCSS:(NSString *)css;
@@ -54,6 +57,12 @@
 - (BOOL)handleMouseDraggedAt:(NSPoint)pt;
 - (BOOL)handleMouseUpAt:(NSPoint)pt;
 - (BOOL)handleScrollEvent:(NSEvent *)event at:(NSPoint)pt;
+- (BOOL)handleScrollDeltaX:(CGFloat)deltaX
+                    deltaY:(CGFloat)deltaY
+                   precise:(BOOL)precise
+                     phase:(NSEventPhase)phase
+             momentumPhase:(NSEventPhase)momentumPhase
+                        at:(NSPoint)pt;
 - (BOOL)handleKeyDownEvent:(NSEvent *)event;
 - (BOOL)hasFocusedTextInput;
 
