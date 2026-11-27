@@ -24,6 +24,7 @@
 #include "mf_canvas.h"
 #include "mf_css.h"
 #include "mf_dom.h"
+#include "mf_dom_tools.h"
 
 #ifdef __OBJC__
 #include "mf_metal.h"

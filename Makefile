@@ -22,7 +22,7 @@ ZIG_SRCS    = src/root.zig src/anim.zig src/math.zig src/utf8.zig src/memory.zig
               src/svg.zig src/charts.zig src/style.zig src/canvas.zig \
               src/oklch.zig src/geom_physics.zig \
               src/css.zig src/css_types.zig src/css_grid.zig src/css_text.zig src/css_anim.zig \
-              src/css_parser.zig src/dom.zig \
+              src/css_parser.zig src/dom.zig src/dom_tools.zig \
               src/arm64_asm.S
 ZIG_LIB     = zig-out/lib/libmetalforge_zig.a
 LIB         = $(BUILD_DIR)/libmetalforge.a
@@ -35,6 +35,7 @@ TEST_C_BINS = $(BUILD_DIR)/test_math $(BUILD_DIR)/test_anim $(BUILD_DIR)/test_au
               $(BUILD_DIR)/test_text_buffer $(BUILD_DIR)/test_svg_charts_style \
               $(BUILD_DIR)/test_canvas $(BUILD_DIR)/test_oklch \
               $(BUILD_DIR)/test_geom_physics $(BUILD_DIR)/test_css $(BUILD_DIR)/test_dom \
+              $(BUILD_DIR)/test_dom_tools \
               $(BUILD_DIR)/test_ui_input $(BUILD_DIR)/test_css_render $(BUILD_DIR)/test_dom_render
 BENCH_BIN   = $(BUILD_DIR)/bench_core
 
@@ -123,6 +124,9 @@ $(BUILD_DIR)/test_css: tests/test_css.c include/mf_css.h $(ZIG_LIB) | $(BUILD_DI
 	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
 
 $(BUILD_DIR)/test_dom: tests/test_dom.c include/mf_dom.h include/mf_css.h $(ZIG_LIB) | $(BUILD_DIR)
+	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
+
+$(BUILD_DIR)/test_dom_tools: tests/test_dom_tools.c include/mf_dom_tools.h include/mf_dom.h $(ZIG_LIB) | $(BUILD_DIR)
 	$(CC) $(TEST_CFLAGS) $< $(ZIG_LIB) -lm -o $@
 
 $(BUILD_DIR)/test_ui_input: tests/test_ui_input.m include/mf_ui.h include/mf_metal.h $(OBJC_OBJS) $(ZIG_LIB) | $(BUILD_DIR)

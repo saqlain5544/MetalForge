@@ -41,7 +41,7 @@ pub fn build(b: *std.Build) void {
     const mkdir_bin = b.addSystemCommand(&.{ "mkdir", "-p", "zig-out/bin" });
 
     // 3b. C-ABI Integration Test Suites (`zig build test-c`)
-    const test_c_step = b.step("test-c", "Compile and run all 17 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
+    const test_c_step = b.step("test-c", "Compile and run all 18 C/ObjC test suites (-O2 -Wall -Wextra -Werror)");
 
     const c_tests = [_]struct {
         name: []const u8,
@@ -61,6 +61,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test_geom_physics", .src = "tests/test_geom_physics.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_css", .src = "tests/test_css.c", .extra_flags = &.{"-lm"} },
         .{ .name = "test_dom", .src = "tests/test_dom.c", .extra_flags = &.{"-lm"} },
+        .{ .name = "test_dom_tools", .src = "tests/test_dom_tools.c", .extra_flags = &.{"-lm"} },
     };
 
     for (c_tests) |tc| {

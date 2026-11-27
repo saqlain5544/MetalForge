@@ -20,6 +20,7 @@ pub const oklch = @import("oklch.zig");
 pub const geom_physics = @import("geom_physics.zig");
 pub const css = @import("css.zig");
 pub const dom = @import("dom.zig");
+pub const dom_tools = @import("dom_tools.zig");
 
 comptime {
     _ = anim;
@@ -44,6 +45,7 @@ comptime {
     _ = geom_physics;
     _ = css;
     _ = dom;
+    _ = dom_tools;
 }
 
 test {
