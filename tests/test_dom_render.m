@@ -997,6 +997,29 @@ int main(void) {
         CHECK(stV2.unbalancedClipPops == 0u);
         [[NSFileManager defaultManager] removeItemAtPath:v2Png error:nil];
 
+        /* G. Pure HTML/CSS zero-walk fast path + dynamic C-API <mf-modal> insertion invalidation */
+        [host resetDocument];
+        NSString *pureHtml =
+            @"<div id='pure-root' style='display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 12px; width: 100%; height: 100%; background: #0f172a;'>"
+             "<div style='background: #1e293b; border-radius: 8px; padding: 8px; color: #f8fafc;'>Pure A</div>"
+             "<div style='background: #1e293b; border-radius: 8px; padding: 8px; color: #f8fafc;'>Pure B</div>"
+             "<div style='background: #1e293b; border-radius: 8px; padding: 8px; color: #f8fafc;'>Pure C</div>"
+             "<div style='background: #1e293b; border-radius: 8px; padding: 8px; color: #f8fafc;'>Pure D</div>"
+             "</div>";
+        CHECK([host mountHTML:pureHtml] != MF_DOM_INVALID);
+        for (int f = 0; f < 4; f++) {
+            CHECK([host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:11.0 + f * 0.016] == NO);
+        }
+        /* Dynamically attach a closed <mf-modal> via pure C API -> must invalidate inventory & hide it */
+        uint32_t pureRoot = mf_dom_get_by_id(host.dom, "pure-root");
+        uint32_t dynMod = mf_dom_create_element(host.dom, MF_TAG_MF_MODAL);
+        CHECK(dynMod != MF_DOM_INVALID && mf_dom_append_child(host.dom, pureRoot, dynMod));
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:11.2];
+        CHECK(mf_dom_get_layout(host.dom, dynMod).visible == false);
+        mf_dom_set_attr(host.dom, dynMod, "open", "true");
+        [host updateAndRenderInRect:v2Rect dark:YES dt:(1.0f / 60.0f) time:11.3];
+        CHECK(mf_dom_get_layout(host.dom, dynMod).visible == true);
+
         /* Deterministic zero-leak teardown (triggers palette/editor/canvas/graph dtors!) */
         [host resetDocument];
 

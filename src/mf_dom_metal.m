@@ -31,6 +31,13 @@
 #define MF_DOM_MAX_SPECTRUM_SLOTS 8
 #define MF_DOM_MAX_SPLIT_CACHE    16
 #define MF_DOM_MAX_SCROLL_CACHE   16
+#define MF_DOM_MAX_PRELAYOUT_IDS  64u
+
+#define MF_DOM_INV_PRELAYOUT      (1u << 0)
+#define MF_DOM_INV_MF_TOOLS       (1u << 1)
+#define MF_DOM_INV_INTERACTIVE    (1u << 2)
+#define MF_DOM_INV_SCROLL_CHROME  (1u << 3)
+#define MF_DOM_INV_ANY_DRAW       (MF_DOM_INV_MF_TOOLS | MF_DOM_INV_INTERACTIVE | MF_DOM_INV_SCROLL_CHROME)
 
 typedef struct {
     MfSvgPoint        svgPts[MF_DOM_SVG_MAX_PTS];
@@ -591,6 +598,18 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     MfDomSpectrumSlot      _spectrumSlots[MF_DOM_MAX_SPECTRUM_SLOTS];
     MfDomSplitSyncSlot     _splitSyncSlots[MF_DOM_MAX_SPLIT_CACHE];
     MfDomScrollSlot        _scrollSlots[MF_DOM_MAX_SCROLL_CACHE];
+
+    /* Cached DOM tag-presence bitmask & compact pre-layout node inventory (zero extra walks on pure HTML/CSS!) */
+    uint32_t               _invRootId;
+    uint32_t               _invNodeCount;
+    uint32_t               _invLiveCount;
+    uint32_t               _invPaintCount;
+    uint32_t               _invTagMask;
+    uint32_t               _preLayoutIds[MF_DOM_MAX_PRELAYOUT_IDS];
+    uint32_t               _preLayoutCount;
+    BOOL                   _preLayoutOverflow;
+    BOOL                   _invValid;
+    BOOL                   _drawInvValid;
 }
 
 - (MFMetalContext *)metalContext { return _gfx; }
@@ -635,6 +654,15 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
         memset(_spectrumSlots, 0, sizeof(_spectrumSlots));
         memset(_splitSyncSlots, 0, sizeof(_splitSyncSlots));
         memset(_scrollSlots, 0, sizeof(_scrollSlots));
+        _invRootId = MF_DOM_INVALID;
+        _invNodeCount = 0;
+        _invLiveCount = 0;
+        _invPaintCount = 0;
+        _invTagMask = 0;
+        _preLayoutCount = 0;
+        _preLayoutOverflow = NO;
+        _invValid = NO;
+        _drawInvValid = NO;
         if (_dom) {
             mf_dom_set_measure_hook(_dom, mf_dom_host_measure_hook, (__bridge void *)_css);
             mf_dom_set_image_resolver(_dom, mf_dom_host_image_resolver, (__bridge void *)self);
@@ -706,6 +734,15 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
         memset(_spectrumSlots, 0, sizeof(_spectrumSlots));
         memset(_splitSyncSlots, 0, sizeof(_splitSyncSlots));
         memset(_scrollSlots, 0, sizeof(_scrollSlots));
+        _invRootId = MF_DOM_INVALID;
+        _invNodeCount = 0;
+        _invLiveCount = 0;
+        _invPaintCount = 0;
+        _invTagMask = 0;
+        _preLayoutCount = 0;
+        _preLayoutOverflow = NO;
+        _invValid = NO;
+        _drawInvValid = NO;
         [_css purgeTextCache];
         [_gfx wake];
     }
@@ -752,6 +789,7 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     const char *utf8 = css.UTF8String;
     if (!utf8) return 0;
     uint32_t r = mf_dom_load_css(_dom, utf8, strlen(utf8));
+    _drawInvValid = NO;
     [_gfx wake];
     return r;
 }
@@ -761,6 +799,8 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     const char *utf8 = html.UTF8String;
     if (!utf8) return MF_DOM_INVALID;
     uint32_t r = mf_dom_mount_html(_dom, MF_DOM_INVALID, utf8, strlen(utf8));
+    _invValid = NO;
+    _drawInvValid = NO;
     [_gfx wake];
     return r;
 }
@@ -1498,11 +1538,78 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
 }
 
 /* =========================================================================
- * Pre-Layout Sync Pass (Zero Clean-Frame Overhead)
+ * Pre-Layout Sync Pass & Tag Presence Inventory (Zero Clean-Frame Overhead)
  *   - Seeds lazy <mf-code-editor> buffers & strips duplicate raw node text
  *   - Syncs <mf-split-pane> direction/ratio CSS Grid tracks on change
  *   - Syncs <mf-modal>/<mf-drawer>/<mf-toast>/<mf-palette> `open` visibility
+ *   - Records compact tag bitmask + pre-layout IDs so pure HTML/CSS pages do
+ *     ZERO extra tree walk in _preLayoutSyncSubtree & _drawInteractiveWidgets
  * ========================================================================= */
+static inline BOOL mf_dom_tag_needs_prelayout(MfDomTag tag) {
+    return (tag == MF_TAG_MF_CODE_EDITOR ||
+            tag == MF_TAG_MF_CANVAS ||
+            tag == MF_TAG_MF_SPLIT_PANE ||
+            tag == MF_TAG_MF_MODAL ||
+            tag == MF_TAG_MF_DRAWER ||
+            tag == MF_TAG_MF_TOAST ||
+            tag == MF_TAG_MF_PALETTE);
+}
+
+- (void)_preLayoutSyncNode:(uint32_t)cur tag:(MfDomTag)tag {
+    if (tag == MF_TAG_MF_CODE_EDITOR) {
+        if (mf_dom_get_node_data_kind(_dom, cur) == MF_DOM_TOOL_KIND_NONE) {
+            (void)[self _ensureEditorForNode:cur];
+        }
+    } else if (tag == MF_TAG_MF_CANVAS) {
+        MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, cur, MF_DOM_TOOL_KIND_CANVAS);
+        if (cv) [self _syncCanvasAttributes:cur canvas:cv];
+    } else if (tag == MF_TAG_MF_SPLIT_PANE) {
+        const char *dirAttr = mf_dom_get_attr(_dom, cur, "direction");
+        BOOL vertical = (dirAttr && strcasecmp(dirAttr, "vertical") == 0);
+        float ratio = mf_dom_clampf(mf_dom_attr_f32(_dom, cur, "ratio", 0.5f), 0.12f, 0.88f);
+        MfDomSplitSyncSlot *sl = [self _splitSyncSlotForNode:cur];
+        if (sl->ratio < 0.0f || fabsf(sl->ratio - ratio) > 0.0005f || sl->vertical != vertical) {
+            char tpl[48];
+            snprintf(tpl, sizeof(tpl), "%.3ffr %.3ffr", ratio, 1.0f - ratio);
+            if (vertical) {
+                mf_dom_set_grid_layout(_dom, cur, "1fr", tpl, 10.0f);
+            } else {
+                mf_dom_set_grid_layout(_dom, cur, tpl, "1fr", 10.0f);
+            }
+            sl->ratio = ratio;
+            sl->vertical = vertical;
+        }
+    } else if (tag == MF_TAG_MF_MODAL || tag == MF_TAG_MF_DRAWER ||
+               tag == MF_TAG_MF_TOAST || tag == MF_TAG_MF_PALETTE) {
+        BOOL isOpen = mf_dom_attr_is_open(_dom, cur);
+        const MfCssStyle *inl = mf_dom_get_inline_style(_dom, cur);
+        BOOL currentlyHidden = (inl != NULL && inl->visibility == MF_CSS_VIS_HIDDEN);
+        if (!isOpen && !currentlyHidden) {
+            mf_dom_set_visibility(_dom, cur, false, 0.0f);
+        } else if (isOpen && currentlyHidden) {
+            mf_dom_set_visibility(_dom, cur, true, 1.0f);
+        }
+        if (tag == MF_TAG_MF_PALETTE) {
+            MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, cur, MF_DOM_HOST_KIND_PALETTE);
+            if (att) {
+                if (isOpen && !att->wasOpen) {
+                    att->query[0] = '\0';
+                    att->queryLen = 0;
+                    att->selectedIndex = 0;
+                    att->scrollY = 0.0f;
+                    att->wasOpen = YES;
+                    mf_dom_focus(_dom, cur);
+                } else if (!isOpen && att->wasOpen) {
+                    att->wasOpen = NO;
+                    if (mf_dom_focused_node(_dom) == cur) {
+                        mf_dom_focus(_dom, MF_DOM_INVALID);
+                    }
+                }
+            }
+        }
+    }
+}
+
 - (void)_preLayoutSyncSubtree:(uint32_t)did {
     if (did == MF_DOM_INVALID) return;
     uint32_t stack[MF_DOM_MAX_NODES];
@@ -1510,62 +1617,32 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
     stack[sp++] = did;
     uint32_t visited = 0;
 
+    _invTagMask = 0;
+    _preLayoutCount = 0;
+    _preLayoutOverflow = NO;
+
     while (sp > 0 && visited < MF_DOM_MAX_NODES) {
         uint32_t cur = stack[--sp];
         visited++;
         MfDomTag tag = mf_dom_get_tag(_dom, cur);
 
-        if (tag == MF_TAG_MF_CODE_EDITOR) {
-            if (mf_dom_get_node_data_kind(_dom, cur) == MF_DOM_TOOL_KIND_NONE) {
-                (void)[self _ensureEditorForNode:cur];
-            }
-        } else if (tag == MF_TAG_MF_CANVAS) {
-            MfCanvas *cv = (MfCanvas *)mf_dom_get_node_data(_dom, cur, MF_DOM_TOOL_KIND_CANVAS);
-            if (cv) [self _syncCanvasAttributes:cur canvas:cv];
-        } else if (tag == MF_TAG_MF_SPLIT_PANE) {
-            const char *dirAttr = mf_dom_get_attr(_dom, cur, "direction");
-            BOOL vertical = (dirAttr && strcasecmp(dirAttr, "vertical") == 0);
-            float ratio = mf_dom_clampf(mf_dom_attr_f32(_dom, cur, "ratio", 0.5f), 0.12f, 0.88f);
-            MfDomSplitSyncSlot *sl = [self _splitSyncSlotForNode:cur];
-            if (sl->ratio < 0.0f || fabsf(sl->ratio - ratio) > 0.0005f || sl->vertical != vertical) {
-                char tpl[48];
-                snprintf(tpl, sizeof(tpl), "%.3ffr %.3ffr", ratio, 1.0f - ratio);
-                if (vertical) {
-                    mf_dom_set_grid_layout(_dom, cur, "1fr", tpl, 10.0f);
+        if (tag >= MF_TAG_MF_SVG && tag <= MF_TAG_MF_PALETTE) {
+            _invTagMask |= MF_DOM_INV_MF_TOOLS;
+            if (mf_dom_tag_needs_prelayout(tag)) {
+                _invTagMask |= MF_DOM_INV_PRELAYOUT;
+                if (_preLayoutCount < MF_DOM_MAX_PRELAYOUT_IDS) {
+                    _preLayoutIds[_preLayoutCount++] = cur;
                 } else {
-                    mf_dom_set_grid_layout(_dom, cur, tpl, "1fr", 10.0f);
+                    _preLayoutOverflow = YES;
                 }
-                sl->ratio = ratio;
-                sl->vertical = vertical;
+                [self _preLayoutSyncNode:cur tag:tag];
             }
-        } else if (tag == MF_TAG_MF_MODAL || tag == MF_TAG_MF_DRAWER ||
-                   tag == MF_TAG_MF_TOAST || tag == MF_TAG_MF_PALETTE) {
-            BOOL isOpen = mf_dom_attr_is_open(_dom, cur);
-            const MfCssStyle *inl = mf_dom_get_inline_style(_dom, cur);
-            BOOL currentlyHidden = (inl != NULL && inl->visibility == MF_CSS_VIS_HIDDEN);
-            if (!isOpen && !currentlyHidden) {
-                mf_dom_set_visibility(_dom, cur, false, 0.0f);
-            } else if (isOpen && currentlyHidden) {
-                mf_dom_set_visibility(_dom, cur, true, 1.0f);
-            }
-            if (tag == MF_TAG_MF_PALETTE) {
-                MfDomPaletteAttach *att = (MfDomPaletteAttach *)mf_dom_get_node_data(_dom, cur, MF_DOM_HOST_KIND_PALETTE);
-                if (att) {
-                    if (isOpen && !att->wasOpen) {
-                        att->query[0] = '\0';
-                        att->queryLen = 0;
-                        att->selectedIndex = 0;
-                        att->scrollY = 0.0f;
-                        att->wasOpen = YES;
-                        mf_dom_focus(_dom, cur);
-                    } else if (!isOpen && att->wasOpen) {
-                        att->wasOpen = NO;
-                        if (mf_dom_focused_node(_dom) == cur) {
-                            mf_dom_focus(_dom, MF_DOM_INVALID);
-                        }
-                    }
-                }
-            }
+        } else if (tag == MF_TAG_SWITCH || tag == MF_TAG_CHECKBOX ||
+                   tag == MF_TAG_SLIDER || tag == MF_TAG_PROGRESS ||
+                   tag == MF_TAG_INPUT  || tag == MF_TAG_TEXTAREA) {
+            _invTagMask |= MF_DOM_INV_INTERACTIVE;
+        } else if (tag == MF_TAG_SCROLL) {
+            _invTagMask |= MF_DOM_INV_SCROLL_CHROME;
         }
 
         uint32_t ch = mf_dom_first_child(_dom, cur);
@@ -1582,18 +1659,24 @@ static uint32_t mf_dom_host_image_resolver(const char *src, size_t len,
  * ========================================================================= */
 static inline MfCssBoxUniforms mf_dom_simple_box(MfCssMat4 wm, simd_float4 rect,
                                                  simd_float4 fill, float radius, float opacity) {
+    simd_float4 z4 = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     MfCssBoxUniforms b;
-    memset(&b, 0, sizeof(b));
     b.world_matrix.columns[0] = simd_make_float4(wm.m[0],  wm.m[1],  wm.m[2],  wm.m[3]);
     b.world_matrix.columns[1] = simd_make_float4(wm.m[4],  wm.m[5],  wm.m[6],  wm.m[7]);
     b.world_matrix.columns[2] = simd_make_float4(wm.m[8],  wm.m[9],  wm.m[10], wm.m[11]);
     b.world_matrix.columns[3] = simd_make_float4(wm.m[12], wm.m[13], wm.m[14], wm.m[15]);
-    b.rect = rect;
-    b.radii = simd_make_float4(radius, radius, radius, radius);
-    b.bg_color = fill;
+    b.rect          = rect;
+    b.radii         = simd_make_float4(radius, radius, radius, radius);
+    b.border_widths = z4;
+    b.bg_color      = fill;
+    b.grad_params   = z4;
     b.shadow_params = simd_make_float4(0.0f, 0.0f, 0.0f, 2.0f);
     b.shadow_offset = simd_make_float4(0.0f, 0.0f, opacity, 2.0f);
-    b.filter_matrix = matrix_identity_float4x4;
+    b.clip_params   = z4;
+    b.clip_meta     = z4;
+    b.rclip_rect    = z4;
+    b.rclip_params  = z4;
+    b.filter_bias   = z4;
     return b;
 }
 
@@ -3554,9 +3637,15 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     uint32_t paintCount = mf_css_tree_paint_order(tree, &items);
     if (!items || paintCount == 0) return NO;
 
+    /* Pure HTML/CSS zero-walk fast path: skip entire paint-order scan when no interactive/tool/scroll nodes exist */
+    if (_drawInvValid && paintCount == _invPaintCount && (_invTagMask & MF_DOM_INV_ANY_DRAW) == 0u) {
+        return NO;
+    }
+
     uint32_t focusedId = mf_dom_focused_node(_dom);
     BOOL inOverlay = NO;
     BOOL anyAnim = NO;
+    BOOL foundScrollChrome = NO;
 
     for (uint32_t pi = 0; pi < paintCount; pi++) {
         uint32_t cid = items[pi].node_id;
@@ -3576,6 +3665,7 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
                                        tag == MF_TAG_SCROLL) &&
                                 tag != MF_TAG_MF_VIRTUAL_LIST &&
                                 tag != MF_TAG_MF_CODE_EDITOR);
+        if (hasScrollChrome) foundScrollChrome = YES;
         BOOL isInteractive = (tag == MF_TAG_SWITCH ||
                               tag == MF_TAG_CHECKBOX ||
                               tag == MF_TAG_SLIDER ||
@@ -3786,6 +3876,9 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
         }
     }
 
+    if (foundScrollChrome) _invTagMask |= MF_DOM_INV_SCROLL_CHROME;
+    _invPaintCount = paintCount;
+    _drawInvValid = YES;
     return anyAnim;
 }
 
@@ -3809,7 +3902,40 @@ static simd_float4 mf_dom_graph_type_col(uint32_t tid) {
     BOOL scrollAnim = [self _stepScrollPhysicsWithDt:dt];
     uint32_t rootId = mf_dom_root(_dom);
     if (rootId != MF_DOM_INVALID) {
-        [self _preLayoutSyncSubtree:rootId];
+        uint32_t nodeCount = mf_dom_node_count(_dom);
+        uint32_t liveCount = mf_dom_live_node_count(_dom);
+        if (!_invValid || rootId != _invRootId ||
+            nodeCount != _invNodeCount || liveCount != _invLiveCount) {
+            [self _preLayoutSyncSubtree:rootId];
+            _invRootId = rootId;
+            _invNodeCount = nodeCount;
+            _invLiveCount = liveCount;
+            _invValid = YES;
+            _drawInvValid = NO;
+        } else if (_invTagMask & MF_DOM_INV_PRELAYOUT) {
+            if (!_preLayoutOverflow) {
+                BOOL needRebuild = NO;
+                for (uint32_t i = 0; i < _preLayoutCount; i++) {
+                    uint32_t nid = _preLayoutIds[i];
+                    MfDomTag tag = mf_dom_get_tag(_dom, nid);
+                    if (mf_dom_tag_needs_prelayout(tag)) {
+                        [self _preLayoutSyncNode:nid tag:tag];
+                    } else {
+                        needRebuild = YES;
+                        break;
+                    }
+                }
+                if (needRebuild) {
+                    [self _preLayoutSyncSubtree:rootId];
+                    _drawInvValid = NO;
+                }
+            } else {
+                [self _preLayoutSyncSubtree:rootId];
+            }
+        }
+    } else {
+        _invValid = NO;
+        _drawInvValid = NO;
     }
 
     MfCssEnv env = mf_css_env_default(rect.z, rect.w);

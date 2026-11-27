@@ -43,6 +43,17 @@ static inline float mf_ui_clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
 }
 
+static inline void mf_ui_copy_str(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src || !*src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t len = strnlen(src, cap - 1u);
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+}
+
 static inline simd_float4 mf_c4_to_f4(MfColor4 c) {
     return simd_make_float4(c.r, c.g, c.b, c.a);
 }
@@ -103,7 +114,6 @@ static MfTheme mf_ui_theme_from_spec(const MfThemeSpec *spec) {
 
 MfBoxStyle mf_box_style_from_theme(const MfThemeSpec *spec) {
     MfBoxStyle out;
-    memset(&out, 0, sizeof(out));
     if (!spec) {
         mf_safety_record_fault(MF_FAULT_NULL_GUARD);
         MfThemeSpec fallback = mf_style_preset(MF_STYLE_LIQUID_GLASS);
@@ -382,8 +392,8 @@ typedef struct {
     int                  _scrollOverflow;
     float                _scrollThumbGrabOffset;
 
-    /* Embedded reusable zero-alloc 2-pass CSS Flexbox tree */
-    MfFlexTree _flexTree;
+    /* Lazily allocated reusable 2-pass CSS Flexbox tree (0 B upfront until first flex call) */
+    MfFlexTree *_flexTree;
 
     MfToast _toasts[MF_UI_MAX_TOASTS];
 
@@ -485,9 +495,20 @@ typedef struct {
     float         _canvasLastPressure;
 }
 
+- (MfFlexTree *)_ensureFlexTree {
+    if (!_flexTree) {
+        _flexTree = (MfFlexTree *)calloc(1, sizeof(MfFlexTree));
+        if (_flexTree) {
+            mf_flex_init(_flexTree);
+            mf_flex_set_backing_scale(_flexTree, _gfx ? _gfx.backingScale : 2.0f);
+        }
+    }
+    return _flexTree;
+}
+
 - (BOOL)needsAnimation { return _needsAnim; }
 - (MfA11yTree *)a11yTree { return &_a11y; }
-- (MfFlexTree *)flexTree { return &_flexTree; }
+- (MfFlexTree *)flexTree { return [self _ensureFlexTree]; }
 - (float)scrollDeltaX { return _scrollDeltaX; }
 - (float)scrollDeltaY { return _scrollDeltaY; }
 
@@ -576,8 +597,7 @@ typedef struct {
         for (uint32_t i = 0; i < MF_UI_WIDGET_HASH_SIZE; i++) {
             _stateHash[i] = MF_UI_HASH_EMPTY;
         }
-        mf_flex_init(&_flexTree);
-        mf_flex_set_backing_scale(&_flexTree, gfx ? gfx.backingScale : 2.0f);
+        _flexTree = NULL;
         mf_a11y_init(&_a11y);
         [self syncOsAccessibilityPrefs];
         gfx.view.a11yTree = &_a11y;
@@ -597,6 +617,8 @@ typedef struct {
     if (gfx && gfx.view.a11yTree == &_a11y) {
         gfx.view.a11yTree = NULL;
     }
+    free(_flexTree);
+    _flexTree = NULL;
     [self releaseScratchBuffers];
 }
 
@@ -712,17 +734,19 @@ typedef struct {
                  label:(const char *)lbl valueText:(const char *)vtxt
                    num:(float)num min:(float)minV max:(float)maxV
                checked:(BOOL)chk selected:(BOOL)sel {
+    if (_a11y.count >= MF_A11Y_MAX_NODES) return;
     MfA11yNode n;
-    memset(&n, 0, sizeof(n));
     n.id = wid;
     n.role = role;
     n.x = r.x; n.y = r.y; n.w = r.z; n.h = r.w;
-    if (lbl) snprintf(n.label, sizeof(n.label), "%s", lbl);
-    if (vtxt) snprintf(n.value_text, sizeof(n.value_text), "%s", vtxt);
+    mf_ui_copy_str(n.label, sizeof(n.label), lbl);
+    mf_ui_copy_str(n.value_text, sizeof(n.value_text), vtxt);
+    n.help_text[0] = '\0';
     n.numeric_value = num;
     n.min_value = minV;
     n.max_value = maxV;
     n.focusable = (role != MF_A11Y_STATIC_TEXT && role != MF_A11Y_GROUP && role != MF_A11Y_PROGRESS);
+    n.disabled = false;
     n.checked = chk ? true : false;
     n.selected = sel ? true : false;
     mf_a11y_push_node(&_a11y, &n);
@@ -3531,7 +3555,7 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
 - (void)setTooltip:(const char *)text forRect:(simd_float4)r {
     if (!text || !*text) return;
     if ([self hitTestRect:r]) {
-        snprintf(_tooltipText, sizeof(_tooltipText), "%s", text);
+        mf_ui_copy_str(_tooltipText, sizeof(_tooltipText), text);
         _tooltipAnchor = r;
         _hasTooltip = YES;
     }
@@ -3564,7 +3588,7 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
     }
     if (slot < 0) slot = oldestSlot;
     MfToast *t = &_toasts[slot];
-    snprintf(t->message, sizeof(t->message), "%s", message);
+    mf_ui_copy_str(t->message, sizeof(t->message), message);
     t->accent_hex = hex ? hex : 0x0284C7;
     t->age = 0.0f;
     t->duration = sec > 0.5f ? sec : 2.8f;
@@ -3723,26 +3747,34 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
  * 16. Declarative 2-Pass Zero-Alloc Flexbox Integration (MfFlexTree)
  * ========================================================================= */
 - (void)flexReset {
-    mf_flex_reset(&_flexTree);
-    mf_flex_set_backing_scale(&_flexTree, _gfx ? _gfx.backingScale : 2.0f);
+    MfFlexTree *ft = [self _ensureFlexTree];
+    if (!ft) return;
+    mf_flex_reset(ft);
+    mf_flex_set_backing_scale(ft, _gfx ? _gfx.backingScale : 2.0f);
 }
 
 - (uint32_t)flexAddNode:(const MfFlexStyle *)style parent:(uint32_t)parentId {
-    return mf_flex_add_node(&_flexTree, parentId, style);
+    MfFlexTree *ft = [self _ensureFlexTree];
+    return ft ? mf_flex_add_node(ft, parentId, style) : MF_FLEX_INVALID;
 }
 
 - (void)flexSolveRoot:(uint32_t)rootId width:(float)width height:(float)height {
+    MfFlexTree *ft = [self _ensureFlexTree];
+    if (!ft) return;
     float scale = _gfx ? _gfx.backingScale : 2.0f;
-    mf_flex_solve_ex(&_flexTree, rootId, 0.0f, 0.0f, width, height, scale);
+    mf_flex_solve_ex(ft, rootId, 0.0f, 0.0f, width, height, scale);
 }
 
 - (void)flexSolveRoot:(uint32_t)rootId origin:(simd_float2)origin width:(float)width height:(float)height {
+    MfFlexTree *ft = [self _ensureFlexTree];
+    if (!ft) return;
     float scale = _gfx ? _gfx.backingScale : 2.0f;
-    mf_flex_solve_ex(&_flexTree, rootId, origin.x, origin.y, width, height, scale);
+    mf_flex_solve_ex(ft, rootId, origin.x, origin.y, width, height, scale);
 }
 
 - (simd_float4)flexRectForNode:(uint32_t)nodeId {
-    MfRect r = mf_flex_get_rect(&_flexTree, nodeId);
+    if (!_flexTree) return simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    MfRect r = mf_flex_get_rect(_flexTree, nodeId);
     return simd_make_float4(r.x, r.y, r.w, r.h);
 }
 

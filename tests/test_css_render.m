@@ -467,6 +467,24 @@ int main(void) {
         [gfx releaseImage:scene.imageId];
         CHECK([gfx textureForImageId:scene.imageId] == nil);
 
+        /* Verify justified ellipsis + C word-slice text baking & large-bake scratch non-pinning */
+        MfCssTree *justTree = mf_css_tree_create();
+        MfCssStyle jRoot = mf_css_style_default();
+        mf_css_set_size(&jRoot, mf_css_px(240.0f), mf_css_px(48.0f));
+        jRoot.typo.font_size = mf_css_px(13.0f);
+        jRoot.typo.color = mf_css_color_hex(0xFFFFFF, 1.0f);
+        jRoot.typo.text_align = MF_CSS_TEXT_ALIGN_JUSTIFY;
+        jRoot.typo.line_clamp = 2;
+        jRoot.typo.text_overflow = MF_CSS_TEXT_OVERFLOW_ELLIPSIS;
+        uint32_t jId = mf_css_tree_add_node(justTree, MF_CSS_INVALID, &jRoot);
+        [css setText:"Zero allocation C word scanner handles justified multi-word lines with trailing ellipsis cleanly."
+             forNode:jId inTree:justTree];
+        [css renderTree:justTree root:jId origin:simd_make_float2(0, 0)
+                   size:simd_make_float2(240, 48) animator:NULL dt:(1.0f / 60.0f)];
+        CHECK(css.textCacheCount == 1 && css.textCacheBytes > 0);
+        [css purgeTextCache];
+        mf_css_tree_destroy(justTree);
+
         mf_css_animator_destroy(anim);
         mf_css_tree_destroy(tree);
         MfMemBudgetStats ms = mf_mem_budget_stats(NULL);
