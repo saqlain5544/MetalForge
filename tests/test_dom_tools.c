@@ -632,6 +632,28 @@ static void test_dom_core_subsystems(void) {
     CHECK(mf_dom_math_ring_pop(&rb, &popped) && fabsf(popped - 10.0f) < 1e-4f);
     CHECK(!mf_dom_math_ring_pop(&rb, &popped));
 
+    /* Wrap-around regression: cap=4, push 10..50, pop 50 => remaining [20,30,40], mean=30 */
+    MfRingBuf rbw;
+    mf_dom_math_ring_init(&rbw, 4, 0.25f);
+    mf_dom_math_ring_push(&rbw, 10.0f);
+    mf_dom_math_ring_push(&rbw, 20.0f);
+    mf_dom_math_ring_push(&rbw, 30.0f);
+    mf_dom_math_ring_push(&rbw, 40.0f);
+    mf_dom_math_ring_push(&rbw, 50.0f);
+    CHECK(mf_dom_math_ring_pop(&rbw, &popped) && fabsf(popped - 50.0f) < 1e-4f);
+    CHECK_NEAR(mf_dom_math_ring_mean(&rbw), 30.0f, 1e-4f);
+    /* Second pop => [20,30], mean=25; push 60 => [20,30,60], mean=36.6667 */
+    CHECK(mf_dom_math_ring_pop(&rbw, &popped) && fabsf(popped - 40.0f) < 1e-4f);
+    CHECK_NEAR(mf_dom_math_ring_mean(&rbw), 25.0f, 1e-4f);
+    mf_dom_math_ring_push(&rbw, 60.0f);
+    CHECK_NEAR(mf_dom_math_ring_mean(&rbw), 110.0f / 3.0f, 1e-3f);
+    /* Drain completely to verify clean reset */
+    CHECK(mf_dom_math_ring_pop(&rbw, &popped) && fabsf(popped - 60.0f) < 1e-4f);
+    CHECK(mf_dom_math_ring_pop(&rbw, &popped) && fabsf(popped - 30.0f) < 1e-4f);
+    CHECK(mf_dom_math_ring_pop(&rbw, &popped) && fabsf(popped - 20.0f) < 1e-4f);
+    CHECK(!mf_dom_math_ring_pop(&rbw, &popped));
+    CHECK(rbw.count == 0 && rbw.head == 0 && !rbw.ewma_init);
+
     /* UTF-8 (Arabic Harakat + Emoji ZWJ) */
     const char *mixed = "Hi \xD8\xA8\xD9\x90 \xF0\x9F\x91\xA8\xE2\x80\x8D\xF0\x9F\x91\xA9";
     size_t mlen = strlen(mixed);

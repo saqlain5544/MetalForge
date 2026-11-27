@@ -1116,14 +1116,39 @@ static inline void mf_dom_math_ring_push(MfRingBuf *rb, float v) {
     mf_ring_push(rb, v);
 }
 
-/* Pops the most recently pushed value from `rb` (returns false if empty or NULL). */
+/* Pops the most recently pushed value from `rb` (returns false if empty or NULL).
+ * Keeps live samples contiguous in `rb->data[0..rb->count]` after wrap-around so
+ * `mf_ring_mean`/`mf_ring_stddev`/`mf_ring_cv` remain exact. */
 static inline bool mf_dom_math_ring_pop(MfRingBuf *rb, float *out_val) {
     if (!rb || rb->capacity <= 0 || rb->count <= 0) return false;
     int cap = rb->capacity < MF_RING_MAX ? rb->capacity : MF_RING_MAX;
-    int prev = ((rb->head % cap) + cap - 1) % cap;
+    int cnt = rb->count < cap ? rb->count : cap;
+    int h = rb->head % cap;
+    if (h < 0) h += cap;
+    int prev = (h + cap - 1) % cap;
     if (out_val) *out_val = rb->data[prev];
-    rb->head = prev;
-    rb->count -= 1;
+    cnt -= 1;
+    if (cnt == 0) {
+        rb->count = 0;
+        rb->head = 0;
+        rb->ewma = 0.0f;
+        rb->ewma_init = false;
+        return true;
+    }
+    if (prev != cnt) {
+        float tmp[MF_RING_MAX];
+        int start = (prev - cnt + cap) % cap;
+        for (int i = 0; i < cnt; i++) {
+            tmp[i] = rb->data[(start + i) % cap];
+        }
+        for (int i = 0; i < cnt; i++) {
+            rb->data[i] = tmp[i];
+        }
+        rb->head = cnt;
+    } else {
+        rb->head = prev;
+    }
+    rb->count = cnt;
     return true;
 }
 
