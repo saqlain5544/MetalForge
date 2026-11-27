@@ -53,7 +53,7 @@ void   mf_simd_spring_step4_crit(float x4[4], float v4[4], const float target4[4
 
 /* =========================================================================
  * Hand-Tuned Apple Silicon ARM64 NEON Assembly Kernels (src/arm64_asm.S)
- * 19 pure-leaf Darwin Mach-O arm64 kernels, strict AAPCS64 discipline
+ * 28 pure-leaf Darwin Mach-O arm64 kernels, strict AAPCS64 discipline
  * (caller-saved x0-x15, v0-v7, v16-v31 only; never touches x18-x28 or d8-d15).
  * ========================================================================= */
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -120,6 +120,44 @@ bool     mf_asm_ascii_advance_f32(const uint8_t *utf8, size_t len, const float l
 
 /* 19. 128-byte/iter stp q0,q0 cache-line zeroing with 64/16/8/4/1-byte tails. */
 void     mf_asm_mem_zero_128(void *ptr, size_t bytes);
+
+/* 4b. 8-rect/4-rect ld4 NEON AoS MfRect {x,y,w,h} frustum culling; writes 1/0 to out_vis (nullable). */
+size_t   mf_asm_cull_rects_aos(const float *rects_xywh, size_t count,
+                               float cx, float cy, float cw, float ch,
+                               uint8_t *out_vis);
+
+/* 20. 64-byte/iter NEON ASCII fast-skip + non-continuation byte count ((b & 0xC0) != 0x80). */
+size_t   mf_asm_utf8_count_cp(const uint8_t *src, size_t len);
+
+/* 21. 4-wide NEON BVH AABB-vs-rect inclusive overlap returning 4-bit mask (bits 0..3). */
+uint32_t mf_asm_bvh_aabb_test4_f32(const float *min_x4, const float *min_y4,
+                                   const float *max_x4, const float *max_y4,
+                                   float qmin_x, float qmin_y,
+                                   float qmax_x, float qmax_y);
+
+/* 22. 4-wide NEON BVH Kay-Kajiya ray-slab test returning 4-bit hit mask & writing 4 t_near values. */
+uint32_t mf_asm_bvh_ray_slab4_f32(const float *min_x4, const float *min_y4,
+                                  const float *max_x4, const float *max_y4,
+                                  float ox, float oy, float inv_dx, float inv_dy,
+                                  float t_max, float *out_tnear4);
+
+/* 23. 4-wide NEON LTTB bucket max-triangle-area index finder (deterministic lowest-index tie-break). */
+size_t   mf_asm_lttb_bucket_f32(const float *xs, const float *ys, size_t n,
+                                float ax, float ay, float avg_x, float avg_y);
+
+/* 24. 4x unrolled (16 f32/iter) NEON elementwise multiply dst[i] = a[i] * b[i] (in-place safe). */
+void     mf_asm_mul_f32(float *dst, const float *a, const float *b, size_t n);
+
+/* 25. 4x unrolled (16 f32/iter) NEON mono-to-stereo FMA pan mix (out_l += in*gl; out_r += in*gr). */
+void     mf_asm_stereo_gain_pan_f32(float *out_l, float *out_r,
+                                    const float *in_mono, size_t n,
+                                    float gain_l, float gain_r);
+
+/* 26. 8/4-wide NEON Pade [3/2] tanh approximation clamped to [-3, 3] (returns +/-1 outside [-3, 3]). */
+void     mf_asm_tanh_approx_f32(float *dst, const float *src, size_t n);
+
+/* 27. 8/4-wide NEON sRGB->linear transfer curve (linear toe + degree-5 minimax poly, max err < 2.2e-5). */
+void     mf_asm_srgb_to_linear_f32(float *dst, const float *src, size_t n);
 #endif
 
 #ifdef __cplusplus

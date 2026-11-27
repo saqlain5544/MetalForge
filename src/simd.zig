@@ -23,6 +23,58 @@ const arm64_asm = struct {
         ch: f32,
         out_vis: ?[*]u8,
     ) usize;
+    extern "c" fn mf_asm_cull_rects_aos(
+        rects_xywh: ?[*]const f32,
+        count: usize,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        out_vis: ?[*]u8,
+    ) usize;
+    extern "c" fn mf_asm_utf8_count_cp(src: ?[*]const u8, len: usize) usize;
+    extern "c" fn mf_asm_bvh_aabb_test4_f32(
+        min_x4: ?[*]const f32,
+        min_y4: ?[*]const f32,
+        max_x4: ?[*]const f32,
+        max_y4: ?[*]const f32,
+        qmin_x: f32,
+        qmin_y: f32,
+        qmax_x: f32,
+        qmax_y: f32,
+    ) u32;
+    extern "c" fn mf_asm_bvh_ray_slab4_f32(
+        min_x4: ?[*]const f32,
+        min_y4: ?[*]const f32,
+        max_x4: ?[*]const f32,
+        max_y4: ?[*]const f32,
+        ox: f32,
+        oy: f32,
+        inv_dx: f32,
+        inv_dy: f32,
+        t_max: f32,
+        out_tnear4: ?[*]f32,
+    ) u32;
+    extern "c" fn mf_asm_lttb_bucket_f32(
+        xs: ?[*]const f32,
+        ys: ?[*]const f32,
+        n: usize,
+        ax: f32,
+        ay: f32,
+        avg_x: f32,
+        avg_y: f32,
+    ) usize;
+    extern "c" fn mf_asm_mul_f32(dst: ?[*]f32, a: ?[*]const f32, b: ?[*]const f32, n: usize) void;
+    extern "c" fn mf_asm_stereo_gain_pan_f32(
+        out_l: ?[*]f32,
+        out_r: ?[*]f32,
+        in_mono: ?[*]const f32,
+        n: usize,
+        gain_l: f32,
+        gain_r: f32,
+    ) void;
+    extern "c" fn mf_asm_tanh_approx_f32(dst: ?[*]f32, src: ?[*]const f32, n: usize) void;
+    extern "c" fn mf_asm_srgb_to_linear_f32(dst: ?[*]f32, src: ?[*]const f32, n: usize) void;
 };
 
 pub const Vec4 = @Vector(4, f32);
@@ -242,6 +294,22 @@ pub fn premultiplyBatch(colors: []Color4) void {
 pub fn cullRects(rects: []const Rect, clip: Rect, out_visible: ?[]u8) usize {
     const n = rects.len;
     if (n == 0) return 0;
+
+    if (comptime use_arm64_asm) {
+        if (out_visible == null or out_visible.?.len >= n) {
+            const vis_ptr: ?[*]u8 = if (out_visible) |v| v.ptr else null;
+            return arm64_asm.mf_asm_cull_rects_aos(
+                @ptrCast(rects.ptr),
+                n,
+                clip.x,
+                clip.y,
+                clip.w,
+                clip.h,
+                vis_ptr,
+            );
+        }
+    }
+
     if (!math.isFinite(clip.x) or !math.isFinite(clip.y) or
         !math.isFinite(clip.w) or !math.isFinite(clip.h) or
         clip.w <= 0.0 or clip.h <= 0.0)
@@ -656,6 +724,178 @@ pub fn springStep4Crit(x4: *[4]f32, v4: *[4]f32, target4: *const [4]f32, omega: 
     v4.* = (vel - c2 * (wv * dtv)) * ev;
 }
 
+/// 64-byte unrolled NEON UTF-8 codepoint counter (`(b & 0xC0) != 0x80`).
+pub fn utf8CountCodepoints(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_utf8_count_cp(bytes.ptr, bytes.len);
+    }
+    var count: usize = 0;
+    for (bytes) |b| {
+        if ((b & 0xC0) != 0x80) count += 1;
+    }
+    return count;
+}
+
+/// 4-wide NEON BVH AABB-vs-rect inclusive overlap returning 4-bit mask (bits 0..3).
+pub fn bvhAabbTest4(
+    min_x4: *const [4]f32,
+    min_y4: *const [4]f32,
+    max_x4: *const [4]f32,
+    max_y4: *const [4]f32,
+    qmin_x: f32,
+    qmin_y: f32,
+    qmax_x: f32,
+    qmax_y: f32,
+) u32 {
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_bvh_aabb_test4_f32(
+            min_x4,
+            min_y4,
+            max_x4,
+            max_y4,
+            qmin_x,
+            qmin_y,
+            qmax_x,
+            qmax_y,
+        );
+    }
+    var mask: u32 = 0;
+    for (0..4) |i| {
+        if (max_x4[i] >= qmin_x and min_x4[i] <= qmax_x and
+            max_y4[i] >= qmin_y and min_y4[i] <= qmax_y)
+        {
+            mask |= (@as(u32, 1) << @intCast(i));
+        }
+    }
+    return mask;
+}
+
+/// 4-wide NEON BVH Kay-Kajiya ray-slab test returning 4-bit hit mask and optional 4 t_near values.
+pub fn bvhRaySlab4(
+    min_x4: *const [4]f32,
+    min_y4: *const [4]f32,
+    max_x4: *const [4]f32,
+    max_y4: *const [4]f32,
+    ox: f32,
+    oy: f32,
+    inv_dx: f32,
+    inv_dy: f32,
+    t_max: f32,
+    out_tnear4: ?*[4]f32,
+) u32 {
+    if (comptime use_arm64_asm) {
+        const out_ptr: ?[*]f32 = if (out_tnear4) |p| p else null;
+        return arm64_asm.mf_asm_bvh_ray_slab4_f32(
+            min_x4,
+            min_y4,
+            max_x4,
+            max_y4,
+            ox,
+            oy,
+            inv_dx,
+            inv_dy,
+            t_max,
+            out_ptr,
+        );
+    }
+    var mask: u32 = 0;
+    for (0..4) |i| {
+        const tx1 = (min_x4[i] - ox) * inv_dx;
+        const tx2 = (max_x4[i] - ox) * inv_dx;
+        const tmin_x = @min(tx1, tx2);
+        const tmax_x = @max(tx1, tx2);
+        const ty1 = (min_y4[i] - oy) * inv_dy;
+        const ty2 = (max_y4[i] - oy) * inv_dy;
+        const tmin_y = @min(ty1, ty2);
+        const tmax_y = @max(ty1, ty2);
+        const t_enter = @max(@max(tmin_x, tmin_y), 0.0);
+        const t_exit = @min(@min(tmax_x, tmax_y), t_max);
+        if (out_tnear4) |p| p[i] = t_enter;
+        if (t_exit >= t_enter) mask |= (@as(u32, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+/// 4-wide NEON LTTB bucket max-triangle-area index finder.
+pub fn lttbBucketMaxIdx(xs: []const f32, ys: []const f32, ax: f32, ay: f32, avg_x: f32, avg_y: f32) usize {
+    const n = @min(xs.len, ys.len);
+    if (n <= 1) return 0;
+    if (comptime use_arm64_asm) {
+        return arm64_asm.mf_asm_lttb_bucket_f32(xs.ptr, ys.ptr, n, ax, ay, avg_x, avg_y);
+    }
+    const dx = ax - avg_x;
+    const dy = avg_y - ay;
+    var best_area: f32 = -1.0;
+    var best_idx: usize = 0;
+    for (0..n) |i| {
+        const area = @abs(dx * (ys[i] - ay) - (ax - xs[i]) * dy);
+        if (area > best_area) {
+            best_area = area;
+            best_idx = i;
+        }
+    }
+    return best_idx;
+}
+
+/// 16-float/iter NEON elementwise multiply `dst[i] = a[i] * b[i]`.
+pub fn mulF32(dst: []f32, a: []const f32, b: []const f32) void {
+    const n = @min(dst.len, @min(a.len, b.len));
+    if (n == 0) return;
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_mul_f32(dst.ptr, a.ptr, b.ptr, n);
+        return;
+    }
+    for (0..n) |i| dst[i] = a[i] * b[i];
+}
+
+/// 16-float/iter NEON mono-to-stereo FMA pan mix (`out_l += in*gl; out_r += in*gr`).
+pub fn stereoGainPanF32(out_l: []f32, out_r: []f32, in_mono: []const f32, gain_l: f32, gain_r: f32) void {
+    const n = @min(@min(out_l.len, out_r.len), in_mono.len);
+    if (n == 0) return;
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_stereo_gain_pan_f32(out_l.ptr, out_r.ptr, in_mono.ptr, n, gain_l, gain_r);
+        return;
+    }
+    for (0..n) |i| {
+        out_l[i] = @mulAdd(f32, in_mono[i], gain_l, out_l[i]);
+        out_r[i] = @mulAdd(f32, in_mono[i], gain_r, out_r[i]);
+    }
+}
+
+/// 8/4-wide NEON Pade [3/2] tanh approximation clamped to [-3, 3].
+pub fn tanhApproxF32(dst: []f32, src: []const f32) void {
+    const n = @min(dst.len, src.len);
+    if (n == 0) return;
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_tanh_approx_f32(dst.ptr, src.ptr, n);
+        return;
+    }
+    for (0..n) |i| {
+        const x = src[i];
+        if (math.isNan(x)) {
+            dst[i] = x;
+        } else {
+            const xc = @min(@as(f32, 3.0), @max(@as(f32, -3.0), x));
+            const x2 = xc * xc;
+            dst[i] = xc * (27.0 + x2) / (27.0 + 9.0 * x2);
+        }
+    }
+}
+
+/// 8/4-wide NEON sRGB->linear transfer curve (linear toe + degree-5 minimax polynomial).
+pub fn srgbToLinearBatchF32(dst: []f32, src: []const f32) void {
+    const n = @min(dst.len, src.len);
+    if (n == 0) return;
+    if (comptime use_arm64_asm) {
+        arm64_asm.mf_asm_srgb_to_linear_f32(dst.ptr, src.ptr, n);
+        return;
+    }
+    for (0..n) |i| {
+        dst[i] = srgbChanToLinear(src[i]);
+    }
+}
+
 // =========================================================================
 // C-ABI Exports (mf_simd.h)
 // =========================================================================
@@ -925,5 +1165,70 @@ test "NEON cullRectsAabbSoa and springStep4Crit parity with AoS and scalar" {
     }
     for (x4) |x| {
         try std.testing.expectApproxEqAbs(@as(f32, 1.0), x, 1e-3);
+    }
+}
+
+test "Stage 5a ARM64 NEON v2 kernels via Zig wrappers" {
+    // 1. utf8CountCodepoints
+    const utf8_mix = "MetalForge 🚀 بِالْعَمَلِ 0123456789 ASCII fast-skip test padding 01234567890123456789!";
+    var ref_cp: usize = 0;
+    for (utf8_mix) |b| {
+        if ((b & 0xC0) != 0x80) ref_cp += 1;
+    }
+    try std.testing.expectEqual(ref_cp, utf8CountCodepoints(utf8_mix));
+
+    // 2. bvhAabbTest4 & bvhRaySlab4
+    const mnx = [4]f32{ 0, 10, 20, -5 };
+    const mny = [4]f32{ 0, 10, 20, -5 };
+    const mxx = [4]f32{ 5, 15, 25, 1 };
+    const mxy = [4]f32{ 5, 15, 25, 1 };
+    try std.testing.expectEqual(@as(u32, 0b1001), bvhAabbTest4(&mnx, &mny, &mxx, &mxy, -1, -1, 2, 2));
+
+    var tnear: [4]f32 = undefined;
+    const hit_mask = bvhRaySlab4(&mnx, &mny, &mxx, &mxy, -2, 2, 1.0, 1e6, 50.0, &tnear);
+    try std.testing.expectEqual(@as(u32, 0b0001), hit_mask);
+    try std.testing.expectApproxEqAbs(@as(f32, 2.0), tnear[0], 1e-4);
+
+    // 3. lttbBucketMaxIdx
+    const lxs = [_]f32{ 1, 2, 3, 4, 5, 6, 7 };
+    const lys = [_]f32{ 0, 1, 0, 9, 0, 2, 0 };
+    try std.testing.expectEqual(@as(usize, 3), lttbBucketMaxIdx(&lxs, &lys, 0, 0, 8, 0));
+
+    // 4. mulF32 & stereoGainPanF32
+    var mdst: [19]f32 = undefined;
+    var ma: [19]f32 = undefined;
+    var mb: [19]f32 = undefined;
+    var out_l: [19]f32 = @splat(1.0);
+    var out_r: [19]f32 = @splat(2.0);
+    for (0..19) |i| {
+        ma[i] = @as(f32, @floatFromInt(i)) + 0.5;
+        mb[i] = 2.0;
+    }
+    mulF32(&mdst, &ma, &mb);
+    stereoGainPanF32(&out_l, &out_r, &ma, 0.25, 0.75);
+    for (0..19) |i| {
+        try std.testing.expectApproxEqAbs(ma[i] * 2.0, mdst[i], 1e-5);
+        try std.testing.expectApproxEqAbs(1.0 + ma[i] * 0.25, out_l[i], 1e-5);
+        try std.testing.expectApproxEqAbs(2.0 + ma[i] * 0.75, out_r[i], 1e-5);
+    }
+
+    // 5. tanhApproxF32
+    const tin = [_]f32{ -10.0, -3.0, -1.0, 0.0, 1.0, 3.0, 10.0 };
+    var tout: [7]f32 = undefined;
+    tanhApproxF32(&tout, &tin);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), tout[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, -1.0), tout[1], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), tout[3], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tout[5], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), tout[6], 1e-6);
+
+    // 6. srgbToLinearBatchF32
+    var sin_buf: [65]f32 = undefined;
+    var sout_buf: [65]f32 = undefined;
+    for (0..65) |i| sin_buf[i] = @as(f32, @floatFromInt(i)) / 64.0;
+    srgbToLinearBatchF32(&sout_buf, &sin_buf);
+    for (0..65) |i| {
+        const ref = srgbChanToLinear(sin_buf[i]);
+        try std.testing.expectApproxEqAbs(ref, sout_buf[i], 1e-4);
     }
 }
