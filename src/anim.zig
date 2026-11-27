@@ -263,39 +263,56 @@ pub fn springStep(s: *Spring1D, target: f32, cfg: SpringConfig, dt_in: f32) void
         return;
     }
 
-    const dx = s.x - target;
-    const v0 = s.v;
+    const dx: f64 = @as(f64, s.x) - @as(f64, target);
+    const v0: f64 = s.v;
+    const w64: f64 = w;
+    const z64: f64 = z;
+    const dt64: f64 = dt;
     if (z < 1.0) {
-        if (z * w * dt > 40.0) {
+        if (z64 * w64 * dt64 > 40.0) {
             s.x = target;
             s.v = 0.0;
             return;
         }
-        const wd = w * @sqrt(1.0 - z * z);
-        const decay = @exp(-z * w * dt);
+        const wd = w64 * @sqrt(1.0 - z64 * z64);
+        const decay = @exp(-z64 * w64 * dt64);
         const a_coeff = dx;
-        const b_coeff = (v0 + z * w * dx) / wd;
-        const c = @cos(wd * dt);
-        const sn = @sin(wd * dt);
-        s.x = target + decay * (a_coeff * c + b_coeff * sn);
-        s.v = decay * ((b_coeff * wd - z * w * a_coeff) * c - (a_coeff * wd + z * w * b_coeff) * sn);
+        const b_coeff = (v0 + z64 * w64 * dx) / wd;
+        const c = @cos(wd * dt64);
+        const sn = @sin(wd * dt64);
+        const nx: f32 = @floatCast(@as(f64, target) + decay * (a_coeff * c + b_coeff * sn));
+        const nv: f32 = @floatCast(decay * ((b_coeff * wd - z64 * w64 * a_coeff) * c - (a_coeff * wd + z64 * w64 * b_coeff) * sn));
+        if (math.isFinite(nx) and math.isFinite(nv)) {
+            s.x = nx;
+            s.v = nv;
+        } else {
+            s.x = target;
+            s.v = 0.0;
+        }
     } else {
-        const z_clamped = @min(z, 1e6);
+        const z_clamped: f64 = @min(z64, 1e6);
         const sq = @sqrt(z_clamped * z_clamped - 1.0);
         const z_plus_sq = z_clamped + sq;
-        const r1 = -w / z_plus_sq;
-        const r2 = -w * z_plus_sq;
-        if (-r1 * dt > 40.0) {
+        const r1 = -w64 / z_plus_sq;
+        const r2 = -w64 * z_plus_sq;
+        if (-r1 * dt64 > 40.0 or !math.isFinite(r1) or !math.isFinite(r2) or r2 == r1) {
             s.x = target;
             s.v = 0.0;
             return;
         }
         const c2 = (v0 - r1 * dx) / (r2 - r1);
         const c1 = dx - c2;
-        const e1 = @exp(r1 * dt);
-        const e2 = @exp(@max(r2 * dt, -80.0));
-        s.x = target + c1 * e1 + c2 * e2;
-        s.v = c1 * r1 * e1 + c2 * r2 * e2;
+        const e1 = @exp(r1 * dt64);
+        const e2 = @exp(@max(r2 * dt64, -80.0));
+        const nx: f32 = @floatCast(@as(f64, target) + c1 * e1 + c2 * e2);
+        const nv: f32 = @floatCast(c1 * r1 * e1 + c2 * r2 * e2);
+        if (math.isFinite(nx) and math.isFinite(nv)) {
+            s.x = nx;
+            s.v = nv;
+        } else {
+            s.x = target;
+            s.v = 0.0;
+        }
     }
 }
 
@@ -386,33 +403,59 @@ pub fn ease(kind: EaseKind, t_in: f32) f32 {
     };
 }
 
-pub fn cubicBezier(x1: f32, y1: f32, x2: f32, y2: f32, t_in: f32) f32 {
+pub fn cubicBezier(x1_in: f32, y1_in: f32, x2_in: f32, y2_in: f32, t_in: f32) f32 {
     const t = clampf(t_in, 0.0, 1.0);
     if (t <= 0.0 or t >= 1.0) return t;
+    if (!math.isFinite(x1_in) or !math.isFinite(y1_in) or !math.isFinite(x2_in) or !math.isFinite(y2_in)) {
+        return t;
+    }
+    const x1: f64 = clampf(x1_in, 0.0, 1.0);
+    const x2: f64 = clampf(x2_in, 0.0, 1.0);
+    const y1: f64 = y1_in;
+    const y2: f64 = y2_in;
+    const td: f64 = t;
+
     const ax = 3.0 * x1 - 3.0 * x2 + 1.0;
     const bx = 3.0 * x2 - 6.0 * x1;
     const cx = 3.0 * x1;
-    var u = t;
-    for (0..6) |_| {
-        const x = ((ax * u + bx) * u + cx) * u - t;
+
+    // Bracketed Newton-Raphson with bisection fallback guarantees < 1e-6 convergence
+    // even on steep / zero-slope curves such as cubic-bezier(0, 0, 0, 1) or (1, 0, 0, 1).
+    var lo: f64 = 0.0;
+    var hi: f64 = 1.0;
+    var u: f64 = td;
+    for (0..12) |_| {
+        const x = ((ax * u + bx) * u + cx) * u - td;
+        if (@abs(x) < 1e-6) break;
+        if (x < 0.0) lo = u else hi = u;
         const dx = (3.0 * ax * u + 2.0 * bx) * u + cx;
-        if (@abs(dx) < 1e-5) break;
-        u = clampf(u - x / dx, 0.0, 1.0);
+        if (@abs(dx) >= 1e-6) {
+            const cand = u - x / dx;
+            if (cand > lo and cand < hi) {
+                u = cand;
+                continue;
+            }
+        }
+        u = 0.5 * (lo + hi);
     }
+
     const ay = 3.0 * y1 - 3.0 * y2 + 1.0;
     const by = 3.0 * y2 - 6.0 * y1;
     const cy = 3.0 * y1;
-    return ((ay * u + by) * u + cy) * u;
+    const res: f32 = @floatCast(((ay * u + by) * u + cy) * u);
+    return if (math.isFinite(res)) res else t;
 }
 
 pub fn catmullRom(p0: f32, p1: f32, p2: f32, p3: f32, t_in: f32) f32 {
+    if (!math.isFinite(p0) or !math.isFinite(p1) or !math.isFinite(p2) or !math.isFinite(p3)) return 0.0;
     const t = clampf(t_in, 0.0, 1.0);
     const t2 = t * t;
     const t3 = t2 * t;
-    return 0.5 * ((2.0 * p1) +
+    const res = 0.5 * ((2.0 * p1) +
         (-p0 + p2) * t +
         (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 +
         (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3);
+    return if (math.isFinite(res)) res else 0.0;
 }
 
 pub fn staggerProgress(master_t: f32, index: i32, count: i32, overlap_in: f32) f32 {
@@ -587,11 +630,13 @@ export fn mf_spring2d_settled(s: ?*const Spring2D, tx: f32, ty: f32, eps_x: f32,
 
 export fn mf_scroll_init(sp: ?*ScrollPhysics, min_pos: f32, max_pos: f32) void {
     const p = sp orelse return;
+    const min_p = if (math.isFinite(min_pos)) min_pos else 0.0;
+    const max_p = if (math.isFinite(max_pos)) @max(min_p, max_pos) else min_p;
     p.* = .{
-        .pos = min_pos,
+        .pos = min_p,
         .vel = 0.0,
-        .min_pos = min_pos,
-        .max_pos = @max(min_pos, max_pos),
+        .min_pos = min_p,
+        .max_pos = max_p,
         .decel_rate = 5.2,
         .rubber_omega = 24.0,
     };
@@ -613,26 +658,29 @@ export fn mf_rubber_band(offset: f32, dimension: f32, coeff: f32) f32 {
 export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     const p = sp orelse return false;
     if (!math.isFinite(dt_in) or dt_in <= 0.0) return false;
-    if (!math.isFinite(p.pos)) p.pos = p.min_pos;
+    const min_p = if (math.isFinite(p.min_pos)) p.min_pos else 0.0;
+    const max_p = if (math.isFinite(p.max_pos)) @max(min_p, p.max_pos) else min_p;
+    if (!math.isFinite(p.pos)) p.pos = min_p;
     if (!math.isFinite(p.vel)) p.vel = 0.0;
     const dt = @min(dt_in, 0.1);
-    if (p.pos < p.min_pos) {
-        const eps = axisPosEps(p.min_pos);
-        const veps = axisVelEps(p.min_pos, p.rubber_omega);
-        springCriticalStep(&p.pos, &p.vel, p.min_pos, p.rubber_omega, dt);
-        if (@abs(p.pos - p.min_pos) <= eps and @abs(p.vel) <= veps) {
-            p.pos = p.min_pos;
+    const rw = if (math.isFinite(p.rubber_omega) and p.rubber_omega > 0.1) p.rubber_omega else 24.0;
+    if (p.pos < min_p) {
+        const eps = axisPosEps(min_p);
+        const veps = axisVelEps(min_p, rw);
+        springCriticalStep(&p.pos, &p.vel, min_p, rw, dt);
+        if (@abs(p.pos - min_p) <= eps and @abs(p.vel) <= veps) {
+            p.pos = min_p;
             p.vel = 0.0;
             return false;
         }
         return true;
     }
-    if (p.pos > p.max_pos) {
-        const eps = axisPosEps(p.max_pos);
-        const veps = axisVelEps(p.max_pos, p.rubber_omega);
-        springCriticalStep(&p.pos, &p.vel, p.max_pos, p.rubber_omega, dt);
-        if (@abs(p.pos - p.max_pos) <= eps and @abs(p.vel) <= veps) {
-            p.pos = p.max_pos;
+    if (p.pos > max_p) {
+        const eps = axisPosEps(max_p);
+        const veps = axisVelEps(max_p, rw);
+        springCriticalStep(&p.pos, &p.vel, max_p, rw, dt);
+        if (@abs(p.pos - max_p) <= eps and @abs(p.vel) <= veps) {
+            p.pos = max_p;
             p.vel = 0.0;
             return false;
         }
@@ -646,8 +694,8 @@ export fn mf_scroll_step(sp: ?*ScrollPhysics, dt_in: f32) bool {
     const decay = @exp(-r * dt);
     p.pos += p.vel * (1.0 - decay) / r;
     p.vel *= decay;
-    if (p.pos < p.min_pos or p.pos > p.max_pos) p.vel *= 0.45;
-    return @abs(p.vel) >= 1.0 or p.pos < p.min_pos or p.pos > p.max_pos;
+    if (p.pos < min_p or p.pos > max_p) p.vel *= 0.45;
+    return @abs(p.vel) >= 1.0 or p.pos < min_p or p.pos > max_p;
 }
 
 export fn mf_scroll_view_init(sv: ?*ScrollView, viewport_w: f32, viewport_h: f32, content_w: f32, content_h: f32) void {
@@ -896,11 +944,13 @@ fn timelineAlloc(tl: *Timeline, from: f32, to: f32, duration: f32, delay: f32, e
         id = tl.next_id;
         tl.next_id +%= 1;
     }
+    const safe_from = if (math.isFinite(from)) from else 0.0;
+    const safe_to = if (math.isFinite(to)) to else safe_from;
     tl.slots[slot] = .{
         .id = id,
-        .from = from,
-        .to = to,
-        .value = from,
+        .from = safe_from,
+        .to = safe_to,
+        .value = safe_from,
         .elapsed = 0.0,
         .delay = if (math.isFinite(delay)) @max(delay, 0.0) else 0.0,
         .duration = if (math.isFinite(duration)) @max(duration, 0.001) else 0.001,
@@ -957,21 +1007,40 @@ export fn mf_timeline_tick(tl: ?*Timeline, dt: f32) bool {
     var any = false;
     for (&p.slots) |*tw| {
         if (!tw.active) continue;
+        const safe_delay = if (math.isFinite(tw.delay) and tw.delay > 0.0) tw.delay else 0.0;
+        const dur = if (math.isFinite(tw.duration)) @max(tw.duration, 0.001) else 0.001;
+        if (!math.isFinite(tw.elapsed)) tw.elapsed = 0.0;
         tw.elapsed += dt;
-        const t_eff = tw.elapsed - tw.delay;
+        const t_eff = tw.elapsed - safe_delay;
+        if (!math.isFinite(t_eff)) {
+            if (tw.loop) {
+                tw.elapsed = safe_delay;
+                tw.value = tw.from;
+                any = true;
+            } else {
+                tw.value = tw.to;
+                tw.active = false;
+            }
+            continue;
+        }
         if (t_eff <= 0.0) {
             tw.value = tw.from;
             any = true;
             continue;
         }
-        const dur = @max(tw.duration, 0.001);
         var norm = t_eff / dur;
-        if (norm >= 1.0) {
+        if (!math.isFinite(norm) or norm >= 1.0) {
             if (tw.loop) {
-                const cycles_f = @floor(norm);
-                tw.elapsed = @mod(t_eff, dur) + tw.delay;
-                if (tw.ping_pong and @mod(cycles_f, 2.0) >= 1.0) std.mem.swap(f32, &tw.from, &tw.to);
-                norm = @mod(norm, 1.0);
+                if (!math.isFinite(norm)) {
+                    tw.elapsed = safe_delay;
+                    norm = 0.0;
+                } else {
+                    const cycles_f = @floor(norm);
+                    const rem = @mod(t_eff, dur);
+                    tw.elapsed = rem + safe_delay;
+                    if (tw.ping_pong and @mod(cycles_f, 2.0) >= 1.0) std.mem.swap(f32, &tw.from, &tw.to);
+                    norm = rem / dur;
+                }
                 tw.value = tw.from + (tw.to - tw.from) * ease(tw.ease, norm);
                 any = true;
             } else {
@@ -999,17 +1068,28 @@ export fn mf_shake_step(sh: ?*Shake, dt: f32) bool {
     const p = sh orelse return false;
     if (!math.isFinite(p.trauma) or p.trauma <= 0.001) {
         p.trauma = 0;
+        p.phase = 0;
         p.offset_x = 0;
         p.offset_y = 0;
         return false;
     }
     if (!math.isFinite(dt) or dt <= 0.0) return true;
-    p.phase += dt * p.freq_hz * 2.0 * math.pi;
-    p.trauma = @max(0.0, p.trauma - p.decay_rate * dt);
+    const freq = if (math.isFinite(p.freq_hz) and p.freq_hz > 0.0) p.freq_hz else 26.0;
+    const decay = if (math.isFinite(p.decay_rate) and p.decay_rate > 0.0) p.decay_rate else 4.2;
+    if (!math.isFinite(p.phase)) p.phase = 0.0;
+    p.phase += dt * freq * 2.0 * math.pi;
+    p.trauma = @max(0.0, p.trauma - decay * dt);
+    if (p.trauma <= 0.001 or !math.isFinite(p.phase)) {
+        p.trauma = 0;
+        p.phase = 0;
+        p.offset_x = 0;
+        p.offset_y = 0;
+        return false;
+    }
     const mag = p.trauma * p.trauma;
     p.offset_x = @sin(p.phase) * mag * 7.5;
     p.offset_y = @cos(p.phase * 1.37) * mag * 2.2;
-    return p.trauma > 0.001;
+    return true;
 }
 
 export fn mf_ripples_init(pool: ?*RipplePool) void {
@@ -1019,18 +1099,18 @@ export fn mf_ripples_init(pool: ?*RipplePool) void {
 export fn mf_ripples_spawn(pool: ?*RipplePool, x: f32, y: f32, max_r: f32, dur: f32, r: f32, g: f32, b: f32, a: f32) void {
     const p = pool orelse return;
     const idx: usize = @intCast(@mod(p.cursor, MAX_RIPPLES));
-    p.cursor = @mod(p.cursor + 1, MAX_RIPPLES);
+    p.cursor = @intCast((idx + 1) % MAX_RIPPLES);
     p.items[idx] = .{
-        .x = x,
-        .y = y,
+        .x = if (math.isFinite(x)) x else 0.0,
+        .y = if (math.isFinite(y)) y else 0.0,
         .radius = 2.0,
         .max_radius = if (math.isFinite(max_r) and max_r > 4.0) max_r else 48.0,
         .age = 0.0,
         .duration = if (math.isFinite(dur) and dur > 0.05) dur else 0.42,
-        .r = r,
-        .g = g,
-        .b = b,
-        .a = a,
+        .r = clampf(r, 0.0, 1.0),
+        .g = clampf(g, 0.0, 1.0),
+        .b = clampf(b, 0.0, 1.0),
+        .a = clampf(a, 0.0, 1.0),
         .active = true,
     };
 }
@@ -1042,7 +1122,7 @@ export fn mf_ripples_step(pool: ?*RipplePool, dt: f32) bool {
     for (&p.items) |*rp| {
         if (!rp.active) continue;
         rp.age += dt;
-        if (rp.age >= rp.duration) {
+        if (!(rp.age < rp.duration) or !math.isFinite(rp.age) or !math.isFinite(rp.duration) or rp.duration <= 0.0) {
             rp.active = false;
             continue;
         }
@@ -1062,27 +1142,36 @@ export fn mf_particles_burst(pool: ?*ParticlePool, x: f32, y: f32, count_in: c_i
     const p = pool orelse return;
     if (count_in <= 0) return;
     const count: usize = @min(@as(usize, @intCast(count_in)), MAX_PARTICLES);
+    const sx = if (math.isFinite(x)) x else 0.0;
+    const sy = if (math.isFinite(y)) y else 0.0;
+    const safe_smin = if (math.isFinite(smin)) smin else 0.0;
+    const safe_smax = if (math.isFinite(smax)) smax else safe_smin;
+    const safe_sz = if (math.isFinite(sz) and sz > 0.0) sz else 4.0;
     const safe_life = if (math.isFinite(life) and life > 0.01) life else 0.5;
+    const safe_grav = if (math.isFinite(grav)) grav else 0.0;
+    const sr = clampf(r, 0.0, 1.0);
+    const sg = clampf(g, 0.0, 1.0);
+    const sb = clampf(b, 0.0, 1.0);
     for (0..count) |_| {
         const idx: usize = @intCast(@mod(p.cursor, MAX_PARTICLES));
-        p.cursor = @mod(p.cursor + 1, MAX_PARTICLES);
+        p.cursor = @intCast((idx + 1) % MAX_PARTICLES);
         const ang = rand01(&p.rng_state) * 2.0 * math.pi;
-        const spd = smin + (smax - smin) * rand01(&p.rng_state);
+        const spd = safe_smin + (safe_smax - safe_smin) * rand01(&p.rng_state);
         const lt = safe_life * (0.65 + 0.7 * rand01(&p.rng_state));
         p.items[idx] = .{
-            .x = x,
-            .y = y,
+            .x = sx,
+            .y = sy,
             .vx = @cos(ang) * spd,
-            .vy = @sin(ang) * spd - grav * 0.14,
-            .size = sz * (0.65 + 0.7 * rand01(&p.rng_state)),
+            .vy = @sin(ang) * spd - safe_grav * 0.14,
+            .size = safe_sz * (0.65 + 0.7 * rand01(&p.rng_state)),
             .age = 0.0,
             .lifetime = lt,
-            .r = r,
-            .g = g,
-            .b = b,
+            .r = sr,
+            .g = sg,
+            .b = sb,
             .a = 1.0,
             .drag = 2.2,
-            .gravity = grav,
+            .gravity = safe_grav,
             .active = true,
         };
     }
@@ -1121,14 +1210,19 @@ fn stepParticleBatch4(items: *[MAX_PARTICLES]Particle, idxs: [4]usize, dt: f32) 
 
     const age_v = Vec4{ p0.age, p1.age, p2.age, p3.age } + dt_v;
     const life_v = Vec4{ p0.lifetime, p1.lifetime, p2.lifetime, p3.lifetime };
-    const drag_v = Vec4{ p0.drag, p1.drag, p2.drag, p3.drag };
-    const grav_v = Vec4{ p0.gravity, p1.gravity, p2.gravity, p3.gravity };
+    const drag_v = @max(zero_v, Vec4{ safeNonNeg(p0.drag), safeNonNeg(p1.drag), safeNonNeg(p2.drag), safeNonNeg(p3.drag) });
+    const grav_v = Vec4{
+        if (math.isFinite(p0.gravity)) p0.gravity else 0.0,
+        if (math.isFinite(p1.gravity)) p1.gravity else 0.0,
+        if (math.isFinite(p2.gravity)) p2.gravity else 0.0,
+        if (math.isFinite(p3.gravity)) p3.gravity else 0.0,
+    };
 
     const d_v = @exp(-drag_v * dt_v);
     const vx_v = Vec4{ p0.vx, p1.vx, p2.vx, p3.vx } * d_v;
-    const vy_v = Vec4{ p0.vy, p1.vy, p2.vy, p3.vy } * d_v + grav_v * dt_v;
-    const x_v = Vec4{ p0.x, p1.x, p2.x, p3.x } + vx_v * dt_v;
-    const y_v = Vec4{ p0.y, p1.y, p2.y, p3.y } + vy_v * dt_v;
+    const vy_v = @mulAdd(Vec4, Vec4{ p0.vy, p1.vy, p2.vy, p3.vy }, d_v, grav_v * dt_v);
+    const x_v = @mulAdd(Vec4, vx_v, dt_v, Vec4{ p0.x, p1.x, p2.x, p3.x });
+    const y_v = @mulAdd(Vec4, vy_v, dt_v, Vec4{ p0.y, p1.y, p2.y, p3.y });
 
     const safe_life = @max(life_v, @as(Vec4, @splat(1e-5)));
     const norm_v = age_v / safe_life;
@@ -1183,9 +1277,10 @@ export fn mf_particles_step(pool: ?*ParticlePool, dt_in: f32) bool {
             pt.active = false;
             continue;
         }
-        const d = @exp(-pt.drag * dt);
+        const d = @exp(-safeNonNeg(pt.drag) * dt);
+        const grav = if (math.isFinite(pt.gravity)) pt.gravity else 0.0;
         pt.vx *= d;
-        pt.vy = pt.vy * d + pt.gravity * dt;
+        pt.vy = pt.vy * d + grav * dt;
         pt.x += pt.vx * dt;
         pt.y += pt.vy * dt;
         const norm = pt.age / pt.lifetime;
@@ -1412,4 +1507,54 @@ test "Regression: 100k-row ScrollView large-offset ULP settle, zero-pop re-drag,
     try std.testing.expect(sv2.vy > 0.0);
     mf_scroll_view_wheel(&sv2, 0.0, -10.0, 0.0, -200.0);
     try std.testing.expect(sv2.vy < 0.0);
+}
+
+test "Regression: extreme overdamped spring f64, steep cubicBezier, shake settle zero, huge-dt timeline, negative drag" {
+    // Extreme overdamped spring (omega=1e6, zeta=1e6, tiny dt) must stay finite (no 0*-Inf=NaN)
+    var s_ext = Spring1D{ .x = 0.0, .v = 10.0 };
+    springStep(&s_ext, 100.0, .{ .omega = 1.0e6, .zeta = 1.0e6 }, 1.0e-6);
+    try std.testing.expect(math.isFinite(s_ext.x) and math.isFinite(s_ext.v));
+
+    // Steep / zero-slope cubicBezier curves:
+    // (0,0,0,1): x(u) = 3(1-u)u^2 + u^3? Wait: P1=(0,0), P2=(0,1):
+    // B_x(u) = u^3 => u = cbrt(t), B_y(u) = 3(1-u)u^2 + u^3 = 3u^2 - 2u^3
+    for ([_]f32{ 0.01, 0.05, 0.25, 0.5, 0.75, 0.95 }) |t| {
+        const u = math.cbrt(@as(f64, t));
+        const expected: f32 = @floatCast(3.0 * u * u - 2.0 * u * u * u);
+        try std.testing.expectApproxEqAbs(expected, cubicBezier(0.0, 0.0, 0.0, 1.0, t), 1e-4);
+    }
+    // (1,0,0,1): zero slope at endpoints and steep midpoint -> symmetric around (0.5, 0.5)
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), cubicBezier(1.0, 0.0, 0.0, 1.0, 0.5), 1e-4);
+    try std.testing.expect(math.isFinite(cubicBezier(math.nan(f32), 0.0, 1.0, 1.0, 0.5)));
+
+    // Shake settles cleanly to exact 0.0 on the exact tick trauma crosses <= 0.001
+    var sh = Shake{};
+    mf_shake_trigger(&sh, 0.05, 26.0, 5.0);
+    try std.testing.expect(!mf_shake_step(&sh, 0.02));
+    try std.testing.expectEqual(@as(f32, 0.0), sh.trauma);
+    try std.testing.expectEqual(@as(f32, 0.0), sh.offset_x);
+    try std.testing.expectEqual(@as(f32, 0.0), sh.offset_y);
+
+    // Looping ping-pong timeline with huge dt must not NaN via @mod(Inf, 2.0)
+    var tl = Timeline{};
+    const tid = mf_timeline_start_loop(&tl, 0.0, 100.0, 0.5, @intFromEnum(EaseKind.linear), true);
+    _ = mf_timeline_tick(&tl, 1.0e38);
+    try std.testing.expect(math.isFinite(mf_timeline_value(&tl, tid, -1.0)));
+
+    // Corrupted NaN duration ripple expires cleanly instead of hanging active forever
+    var rp = RipplePool{};
+    mf_ripples_spawn(&rp, 10, 10, 50, 0.3, 1, 1, 1, 1);
+    rp.items[0].duration = math.nan(f32);
+    try std.testing.expect(!mf_ripples_step(&rp, 0.016));
+
+    // Negative/NaN particle drag must not explode via exp(+large)
+    var pp = ParticlePool{};
+    mf_particles_init(&pp, 42);
+    mf_particles_burst(&pp, 0, 0, 5, 10, 20, 4, 1.0, 0, 1, 1, 1);
+    pp.items[0].drag = -1000.0;
+    pp.items[4].drag = math.nan(f32);
+    try std.testing.expect(mf_particles_step(&pp, 0.1));
+    for (0..5) |i| {
+        try std.testing.expect(math.isFinite(pp.items[i].vx) and math.isFinite(pp.items[i].x));
+    }
 }

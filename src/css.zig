@@ -258,6 +258,9 @@ export fn mf_css_sheet_resolve(
     const sels: []const u64 = if (selector_hashes) |p| p[0..selector_count] else &.{};
     return anim.sheetResolve(s, b, sels, state_flags, e);
 }
+export fn mf_css_sheet_memory_bytes(_: ?*const types.CssStyleSheet) usize {
+    return @sizeOf(types.CssStyleSheet);
+}
 export fn mf_css_parse_declarations(
     css_ptr: ?[*]const u8,
     len: usize,
@@ -296,6 +299,13 @@ export fn mf_css_animator_set_reduced_motion(a_opt: ?*types.CssAnimator, rm: boo
     const a = a_opt orelse return;
     a.reduced_motion = rm;
 }
+export fn mf_css_animator_is_reduced_motion(a_opt: ?*const types.CssAnimator) bool {
+    const a = a_opt orelse return false;
+    return a.reduced_motion;
+}
+export fn mf_css_animator_memory_bytes(_: ?*const types.CssAnimator) usize {
+    return @sizeOf(types.CssAnimator);
+}
 export fn mf_css_animator_register_keyframes(a_opt: ?*types.CssAnimator, frames: ?[*]const types.CssKeyframe, count: u32) u32 {
     const a = a_opt orelse return 0;
     const fp = frames orelse return 0;
@@ -332,6 +342,7 @@ export fn mf_css_tree_create() ?*grid.CssTree {
 }
 export fn mf_css_tree_destroy(t_opt: ?*grid.CssTree) void {
     const t = t_opt orelse return;
+    t.deinit();
     c_alloc.destroy(t);
 }
 export fn mf_css_tree_reset(t_opt: ?*grid.CssTree) void {
@@ -350,7 +361,7 @@ export fn mf_css_tree_set_text(t_opt: ?*grid.CssTree, node_id: u32, utf8_ptr: ?[
     const t = t_opt orelse return;
     if (node_id >= t.node_count) return;
     t.text_ptrs[node_id] = utf8_ptr;
-    t.text_lens[node_id] = if (utf8_ptr != null) len else 0;
+    t.text_lens[node_id] = if (utf8_ptr != null) @intCast(@min(len, std.math.maxInt(u32))) else 0;
 }
 export fn mf_css_tree_get_text(t_opt: ?*const grid.CssTree, node_id: u32, out_len: ?*usize) ?[*]const u8 {
     const t = t_opt orelse return null;
@@ -387,23 +398,29 @@ export fn mf_css_tree_add_grid_area(
 export fn mf_css_tree_set_style(t_opt: ?*grid.CssTree, node_id: u32, style_in: ?*const types.CssStyle) bool {
     const t = t_opt orelse return false;
     const s = style_in orelse return false;
-    if (node_id >= t.node_count) return false;
-    t.styles[node_id] = s.*;
-    return true;
+    return t.setNodeStyle(node_id, s);
 }
 export fn mf_css_tree_get_style(t_opt: ?*const grid.CssTree, node_id: u32) ?*const types.CssStyle {
     const t = t_opt orelse return null;
     if (node_id >= t.node_count) return null;
-    return &t.styles[node_id];
+    return t.styleAt(node_id);
 }
 export fn mf_css_tree_get_computed_style(t_opt: ?*const grid.CssTree, node_id: u32) ?*const types.CssStyle {
     const t = t_opt orelse return null;
     if (node_id >= t.node_count) return null;
-    return &t.computed[node_id];
+    return t.computedAt(node_id);
 }
 export fn mf_css_tree_node_count(t_opt: ?*const grid.CssTree) u32 {
     const t = t_opt orelse return 0;
     return t.node_count;
+}
+export fn mf_css_tree_unique_style_count(t_opt: ?*const grid.CssTree) u32 {
+    const t = t_opt orelse return 0;
+    return t.style_live_count;
+}
+export fn mf_css_tree_memory_bytes(t_opt: ?*const grid.CssTree) usize {
+    const t = t_opt orelse return @sizeOf(grid.CssTree);
+    return t.memoryBytes();
 }
 export fn mf_css_tree_parent(t_opt: ?*const grid.CssTree, node_id: u32) u32 {
     const t = t_opt orelse return types.INVALID;
@@ -427,7 +444,7 @@ export fn mf_css_tree_solve(t_opt: ?*grid.CssTree, root_id: u32, ox: f32, oy: f3
 export fn mf_css_tree_get_layout(t_opt: ?*const grid.CssTree, node_id: u32) types.CssLayoutResult {
     const t = t_opt orelse return .{};
     if (node_id >= t.node_count) return .{};
-    return t.layouts[node_id];
+    return t.layoutAt(node_id).*;
 }
 export fn mf_css_tree_paint_order(t_opt: ?*const grid.CssTree, out_items: ?*?*const types.CssPaintItem) u32 {
     const t = t_opt orelse return 0;

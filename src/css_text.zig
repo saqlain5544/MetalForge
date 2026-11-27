@@ -47,11 +47,21 @@ fn measureRun(
     return base_w;
 }
 
+/// Clamp `n` down to a valid UTF-8 codepoint boundary so truncation never produces invalid UTF-8.
+fn clampUtf8Boundary(src: []const u8, max_bytes: usize) usize {
+    var n = @min(src.len, max_bytes);
+    if (n < src.len) {
+        while (n > 0 and (src[n] & 0xC0) == 0x80) : (n -= 1) {}
+    }
+    return n;
+}
+
 /// Apply CSS text-transform (UPPERCASE / LOWERCASE / CAPITALIZE) into `out_buf`.
+/// Safe on multi-byte UTF-8: truncation always snaps to a codepoint boundary.
 pub fn transformText(src: []const u8, mode: u32, out_buf: []u8) usize {
     if (out_buf.len == 0) return 0;
     const cap = out_buf.len - 1;
-    const n = @min(src.len, cap);
+    const n = clampUtf8Boundary(src, cap);
     var prev_sep = true;
     for (0..n) |i| {
         var ch = src[i];
@@ -104,8 +114,8 @@ pub fn breakLines(
     const clamp_n: usize = if (typo.line_clamp > 0) @min(typo.line_clamp, T.MAX_LINES) else T.MAX_LINES;
     const want_ellipsis = (typo.text_overflow == 1);
 
-    // Fast path: white-space: nowrap
-    if (ws == 1 or max_w == math.inf(f32)) {
+    // Fast path: white-space: nowrap, OR unconstrained normal text without hard newlines
+    if (ws == 1 or (ws == 0 and max_w == math.inf(f32) and std.mem.indexOfScalar(u8, text, '\n') == null)) {
         const w = measureRun(text, typo, advance_fn, advance_ctx);
         res.line_count = 1;
         res.lines[0] = .{
@@ -122,6 +132,7 @@ pub fn breakLines(
     // Fast path: white-space: pre (break strictly on '\n')
     if (ws == 2) {
         var pos: usize = 0;
+        var clamped = false;
         while (pos <= text.len and res.line_count < clamp_n) {
             const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse text.len;
             const run = text[pos..nl];
@@ -137,6 +148,13 @@ pub fn breakLines(
             res.max_line_width = @max(res.max_line_width, w);
             if (nl >= text.len) break;
             pos = nl + 1;
+            if (res.line_count >= clamp_n) {
+                clamped = true;
+                break;
+            }
+        }
+        if (clamped and want_ellipsis and res.line_count > 0) {
+            res.lines[res.line_count - 1].truncated_ellipsis = true;
         }
         res.total_height = @as(f32, @floatFromInt(res.line_count)) * line_h;
         return res;
@@ -144,6 +162,7 @@ pub fn breakLines(
 
     // Tokenize into paragraphs separated by hard newlines ('\n')
     const space_w = @max(1.0, measureRun(" ", typo, advance_fn, advance_ctx) + T.finiteOr(typo.word_spacing, 0.0));
+    const preserve_spaces = (ws == 3); // white-space: pre-wrap
     var para_start: usize = 0;
     var truncated_any = false;
 
@@ -163,9 +182,32 @@ pub fn breakLines(
             (typo.overflow_wrap == 0 and max_w > fs * 1.5));
 
         while (p < para.len and wn < MAX_WORDS) {
+            const ws_start = p;
             while (p < para.len and (para[p] == ' ' or para[p] == '\t' or para[p] == '\r')) p += 1;
-            if (p >= para.len) break;
-            const wstart = p;
+            if (p >= para.len) {
+                // Preserve whitespace-only line in pre-wrap
+                if (preserve_spaces and p > ws_start and wn == 0) {
+                    const ws_slice = para[ws_start..p];
+                    words[wn] = .{
+                        .start = @intCast(para_start + ws_start),
+                        .end = @intCast(para_start + p),
+                        .width = measureRun(ws_slice, typo, advance_fn, advance_ctx),
+                        .space_after = 0.0,
+                    };
+                    wn += 1;
+                }
+                break;
+            }
+            // In pre-wrap, attach leading indentation spaces to the first word so indentation is preserved
+            const wstart = if (preserve_spaces and wn == 0) ws_start else p;
+            if (preserve_spaces and wn > 0 and p > ws_start) {
+                // Exact preserved inter-word whitespace width (spaces & tabs)
+                var gap_w: f32 = 0.0;
+                for (para[ws_start..p]) |ch| {
+                    if (ch == '\t') gap_w += space_w * 4.0 else if (ch == ' ') gap_w += space_w;
+                }
+                words[wn - 1].space_after = @max(space_w, gap_w);
+            }
             while (p < para.len and para[p] != ' ' and para[p] != '\t' and para[p] != '\r') p += 1;
             const wend = p;
             const word_slice = para[wstart..wend];
@@ -224,6 +266,7 @@ pub fn breakLines(
                 wn += 1;
             }
         }
+        if (p < para.len) truncated_any = true;
 
         if (wn == 0) {
             // Blank line in pre-wrap / pre-line
@@ -231,7 +274,7 @@ pub fn breakLines(
                 res.lines[res.line_count] = .{ .start_byte = @intCast(para_start), .len_bytes = 0, .width = 0.0 };
                 res.line_count += 1;
             }
-        } else if (typo.optimal_wrapping and wn > 1) {
+        } else if (typo.optimal_wrapping and wn > 1 and max_w < math.inf(f32)) {
             // Knuth-Plass Optimal Dynamic Programming Paragraph Line-Breaking
             var dp_cost: [MAX_WORDS + 1]f32 = @splat(math.inf(f32));
             var dp_prev: [MAX_WORDS + 1]u16 = @splat(0);
@@ -278,6 +321,7 @@ pub fn breakLines(
             var cur: usize = wn;
             while (cur > 0 and ln_cnt < MAX_WORDS) {
                 const prev = dp_prev[cur];
+                if (prev >= cur) break;
                 rev_starts[ln_cnt] = prev;
                 rev_ends[ln_cnt] = @intCast(cur);
                 ln_cnt += 1;
@@ -330,7 +374,7 @@ pub fn breakLines(
                 }
                 const gaps = (w1 - w0) - 1;
                 const is_last_line = (w1 == wn);
-                const extra_ws: f32 = if (typo.text_align == 5 and !is_last_line and gaps > 0 and lw < max_w)
+                const extra_ws: f32 = if (typo.text_align == 5 and !is_last_line and gaps > 0 and lw < max_w and max_w < math.inf(f32))
                     (max_w - lw) / @as(f32, @floatFromInt(gaps))
                 else
                     0.0;
@@ -369,8 +413,6 @@ fn fixedWidthAdvance(_: ?[*]const u8, len: usize, _: ?*anyopaque) callconv(.c) f
 }
 
 test "Knuth-Plass DP produces strictly more balanced lines than greedy breaking" {
-    // Classic paragraph where greedy packs line 1 full and leaves a tiny ragged line 2,
-    // while Knuth-Plass balances line lengths evenly across both lines.
     const txt = "alpha beta gamma delta epsilon";
     var typo_kp = T.CssTypography{};
     typo_kp.optimal_wrapping = true;
@@ -382,23 +424,35 @@ test "Knuth-Plass DP produces strictly more balanced lines than greedy breaking"
     try std.testing.expectEqual(@as(u32, 2), r_kp.line_count);
     try std.testing.expectEqual(@as(u32, 2), r_gr.line_count);
 
-    // Greedy puts "alpha beta gamma delta" (220px) + "epsilon" (70px) => diff = 150px
-    // Knuth-Plass balances "alpha beta gamma" (160px) + "delta epsilon" (130px) => diff = 30px!
     const diff_kp = @abs(r_kp.lines[0].width - r_kp.lines[1].width);
     const diff_gr = @abs(r_gr.lines[0].width - r_gr.lines[1].width);
     try std.testing.expect(diff_kp < diff_gr);
 
-    // Text transform check
+    // Text transform check + UTF-8 truncation boundary safety
     var buf: [64]u8 = undefined;
     const n = transformText("hello world-test", 3, &buf);
     try std.testing.expectEqualStrings("Hello World-Test", buf[0..n]);
+
+    // 4-byte emoji truncated at cap=5 (out_buf len 6) must NOT split the emoji mid-sequence!
+    var small: [6]u8 = undefined;
+    const utf8_str = "Hi\xF0\x9F\x9A\x80"; // "Hi🚀" (2 + 4 = 6 bytes)
+    const tn = transformText(utf8_str, 1, &small);
+    try std.testing.expectEqual(@as(usize, 2), tn);
+    try std.testing.expectEqualStrings("HI", small[0..tn]);
+
+    // pre-wrap preserves newlines even under infinite width & preserves leading indentation!
+    var pre_t = T.CssTypography{};
+    pre_t.white_space = 3; // pre-wrap
+    const pre_res = breakLines("    line1\n  line2", -1.0, &pre_t, &fixedWidthAdvance, null);
+    try std.testing.expectEqual(@as(u32, 2), pre_res.line_count);
+    try std.testing.expectEqual(@as(u32, 0), pre_res.lines[0].start_byte);
+    try std.testing.expectEqual(@as(u32, 9), pre_res.lines[0].len_bytes);
 }
 
 test "Oversized single word automatically wraps across lines without horizontal overflow" {
     const long_word = "Supercalifragilisticexpialidocious";
     var typo = T.CssTypography{};
     typo.overflow_wrap = 1; // break-word
-    // Each char = 10px, container = 100px => 10 chars/line => 4 lines
     const r = breakLines(long_word, 100.0, &typo, &fixedWidthAdvance, null);
     try std.testing.expectEqual(@as(u32, 4), r.line_count);
     for (0..r.line_count) |i| {

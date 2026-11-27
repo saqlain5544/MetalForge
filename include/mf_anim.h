@@ -29,7 +29,9 @@ typedef struct {
     float zeta;     /* Damping ratio: 1.0 = critical, <1.0 = bouncy, >1.0 = sluggish */
 } MfSpringConfig;
 
-/* Preset spring curves */
+/* Preset spring curves & constructors */
+static inline MfSpring1D     mf_spring1d_make(float x)           { return (MfSpring1D){ x, 0.0f }; }
+static inline MfSpring2D     mf_spring2d_make(float x, float y)  { return (MfSpring2D){ x, y, 0.0f, 0.0f }; }
 static inline MfSpringConfig mf_spring_snappy(void)  { return (MfSpringConfig){ 32.0f, 1.0f }; }
 static inline MfSpringConfig mf_spring_smooth(void)  { return (MfSpringConfig){ 20.0f, 1.0f }; }
 static inline MfSpringConfig mf_spring_bouncy(void)  { return (MfSpringConfig){ 24.0f, 0.62f }; }
@@ -106,6 +108,18 @@ void mf_scroll_view_scroll_to(MfScrollView *sv, float target_x, float target_y, 
 /* Returns true while animating, false when fully settled (0% idle sleep) */
 bool mf_scroll_view_step(MfScrollView *sv, float dt);
 bool mf_scroll_view_is_active(const MfScrollView *sv);
+
+static inline float mf_scroll_view_max_x(const MfScrollView *sv) {
+    if (!sv) return 0.0f;
+    float diff = sv->content_w - sv->viewport_w;
+    return diff > 0.0f ? diff : 0.0f;
+}
+
+static inline float mf_scroll_view_max_y(const MfScrollView *sv) {
+    if (!sv) return 0.0f;
+    float diff = sv->content_h - sv->viewport_h;
+    return diff > 0.0f ? diff : 0.0f;
+}
 
 /* =========================================================================
  * 3. Easing Curves & Splines (Cubic Bezier, Catmull-Rom, Stagger)

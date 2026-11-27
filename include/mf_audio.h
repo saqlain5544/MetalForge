@@ -92,6 +92,16 @@ bool mf_audio_sample_is_valid(MfSampleHandle h);
 void mf_audio_sample_play(MfSampleHandle h, MfAudioBus bus, float gain,
                           float pan, float rate, bool loop);
 bool mf_audio_sample_info(MfSampleHandle h, uint32_t *out_frames, uint32_t *out_channels);
+uint32_t mf_audio_sample_pool_free_frames(void);
+
+static inline MfSampleHandle mf_audio_sample_invalid(void) {
+    MfSampleHandle h = { 0u, 0u };
+    return h;
+}
+
+static inline bool mf_audio_sample_handle_is_null(MfSampleHandle h) {
+    return h.gen == 0u;
+}
 
 /* Generates a rich stereo 48kHz 16-bit drum + Cmaj9 chord loop WAV in memory (zero heap alloc).
  * Pass out_buf == NULL to query the exact required byte size via *out_len. */

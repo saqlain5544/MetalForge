@@ -78,11 +78,12 @@ typedef struct {
 } MfDiagnostic;
 
 typedef struct {
-    bool found;
     uint32_t open_byte;
     uint32_t close_byte;
-    uint8_t open_char;
-    uint8_t close_char;
+    uint8_t  open_char;
+    uint8_t  close_char;
+    bool     found;
+    uint8_t  _pad;
 } MfBracketMatch;
 
 typedef struct {
@@ -119,6 +120,19 @@ bool mf_textbuf_set_text(MfTextBuffer *buf, const char *utf8, size_t len);
 
 size_t mf_textbuf_len(const MfTextBuffer *buf);
 size_t mf_textbuf_capacity(const MfTextBuffer *buf);
+/* Returns exact sizeof(TextBuffer) from Zig side for memory/ABI introspection. */
+size_t mf_textbuf_struct_size(void);
+
+/* Ergonomic inline C helpers (zero ABI impact) */
+static inline bool mf_textbuf_is_empty(const MfTextBuffer *buf) {
+    return mf_textbuf_len(buf) == 0;
+}
+
+static inline size_t mf_textbuf_remaining_capacity(const MfTextBuffer *buf) {
+    size_t cap = mf_textbuf_capacity(buf);
+    size_t len = mf_textbuf_len(buf);
+    return (cap >= len) ? (cap - len) : 0;
+}
 
 /* Copies the entire document into `out_buf` (NUL-terminated if `out_cap > 0`).
  * Returns number of content bytes copied (excluding NUL). */

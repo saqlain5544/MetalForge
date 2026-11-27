@@ -313,6 +313,41 @@ int main(void) {
     }
 #endif
 
+    /* 10. C-ABI struct parity, new helpers & regression guards */
+    _Static_assert(sizeof(MfColor4) == 16, "MfColor4 ABI size");
+    _Static_assert(sizeof(MfScriptInfo) == 16, "MfScriptInfo ABI size");
+    _Static_assert(sizeof(MfSpanRecord) == 56, "MfSpanRecord ABI size");
+    _Static_assert(sizeof(MfProfilerStats) == 64, "MfProfilerStats ABI size");
+    _Static_assert(sizeof(MfMemBudgetStats) == 64, "MfMemBudgetStats ABI size");
+
+    /* Hebrew Niqqud combining marks must NOT count as strong RTL letters */
+    const char *heb_niqqud = "\xD7\x90\xD6\xB0\xD6\xB1\xD6\xB2\xD6\xB3""AB";
+    MfScriptInfo hi = mf_utf8_analyze(heb_niqqud, strlen(heb_niqqud));
+    CHECK(hi.has_rtl && hi.has_combining_marks && !hi.rtl_dominant && hi.cluster_count == 3,
+          "Hebrew Niqqud combining marks excluded from strong RTL count");
+
+    /* mf_mem_budget_has_leaks helper & failed free rollback */
+    MfMemBudget mb2;
+    mf_mem_budget_init(&mb2, 512);
+    CHECK(!mf_mem_budget_has_leaks(&mb2), "fresh budget has no leaks");
+    CHECK(mf_mem_budget_track_alloc(&mb2, 64), "alloc 64");
+    CHECK(mf_mem_budget_has_leaks(&mb2), "active alloc reports leak");
+    CHECK(!mf_mem_budget_track_free(&mb2, 256), "over-free fails");
+    CHECK(mf_mem_budget_stats(&mb2).live_objects == 1, "over-free rolls back live_objects cleanly");
+    CHECK(mf_mem_budget_track_free(&mb2, 64) && !mf_mem_budget_has_leaks(&mb2), "balanced free clears leaks");
+
+    /* Corrupted NaN directly inside profiler frame_times_ms[] safely handled in stats() */
+    MfFrameProfiler pbad;
+    mf_profiler_init(&pbad);
+    pbad.frame_times_ms[0] = 6.0f;
+    pbad.frame_times_ms[1] = NAN;
+    pbad.frame_times_ms[2] = 10.0f;
+    pbad.frame_times_ms[3] = INFINITY;
+    pbad.count = 4;
+    MfProfilerStats pbst = mf_profiler_stats(&pbad);
+    CHECK(isfinite(pbst.p50_ms) && isfinite(pbst.p99_ms) && isfinite(pbst.avg_ms),
+          "profiler stats sanitizes corrupted NaN/Inf samples before sort");
+
     printf("test_simd_telemetry: %d checks PASSED\n", g_pass);
     return 0;
 }

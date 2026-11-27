@@ -58,6 +58,10 @@ pub const Tree = extern struct {
         if (self.count >= MAX_NODES) return -1;
         const idx = self.count;
         self.nodes[idx] = node;
+        // Guarantee C-string NUL termination for VoiceOver/AppKit consumers
+        self.nodes[idx].label[self.nodes[idx].label.len - 1] = 0;
+        self.nodes[idx].value_text[self.nodes[idx].value_text.len - 1] = 0;
+        self.nodes[idx].help_text[self.nodes[idx].help_text.len - 1] = 0;
         self.count += 1;
         return @intCast(idx);
     }
@@ -109,11 +113,15 @@ pub const Tree = extern struct {
     }
 
     pub fn hitTest(self: *const Tree, x: f32, y: f32) i32 {
+        if (!std.math.isFinite(x) or !std.math.isFinite(y)) return -1;
         var i: usize = @min(self.count, MAX_NODES);
         while (i > 0) {
             i -= 1;
             const n = &self.nodes[i];
-            if (n.w > 0 and n.h > 0 and x >= n.x and x <= n.x + n.w and y >= n.y and y <= n.y + n.h) {
+            if (std.math.isFinite(n.x) and std.math.isFinite(n.y) and
+                std.math.isFinite(n.w) and std.math.isFinite(n.h) and
+                n.w > 0 and n.h > 0 and x >= n.x and x <= n.x + n.w and y >= n.y and y <= n.y + n.h)
+            {
                 return @intCast(i);
             }
         }
@@ -149,6 +157,9 @@ export fn mf_a11y_focus_prev(tree: ?*Tree) u64 {
 
 export fn mf_a11y_set_focus(tree: ?*Tree, id: u64, show_ring: bool) void {
     const t = tree orelse return;
+    if (t.focused_id != id) {
+        t.pending_step_delta = 0;
+    }
     t.focused_id = id;
     t.keyboard_nav_active = show_ring;
 }
@@ -156,6 +167,7 @@ export fn mf_a11y_set_focus(tree: ?*Tree, id: u64, show_ring: bool) void {
 export fn mf_a11y_clear_focus(tree: ?*Tree) void {
     const t = tree orelse return;
     t.focused_id = 0;
+    t.pending_step_delta = 0;
     t.keyboard_nav_active = false;
 }
 
@@ -166,7 +178,7 @@ export fn mf_a11y_trigger_focused(tree: ?*Tree) void {
 
 export fn mf_a11y_step_focused(tree: ?*Tree, delta: i32) void {
     const t = tree orelse return;
-    if (t.focused_id != 0) t.pending_step_delta = delta;
+    if (t.focused_id != 0) t.pending_step_delta +|= delta;
 }
 
 export fn mf_a11y_consume_activation(tree: ?*Tree, id: u64) bool {
@@ -227,4 +239,31 @@ test "Regression: a11y skips id=0 nodes in focus traversal and zero-area nodes i
     try std.testing.expectEqual(@as(u64, 99), tree.focusPrev());
     try std.testing.expectEqual(@as(i32, -1), tree.hitTest(0, 0));
     try std.testing.expectEqual(@as(i32, 1), tree.hitTest(20, 20));
+}
+
+test "Regression: a11y NUL-termination, NaN hitTest, step accumulation & focus-change reset" {
+    var tree = Tree{};
+    var raw = Node{ .id = 7, .role = .slider, .x = 10, .y = 10, .w = 100, .h = 20, .focusable = true };
+    @memset(&raw.label, 'A');
+    @memset(&raw.value_text, 'B');
+    @memset(&raw.help_text, 'C');
+    const idx = tree.push(raw);
+    try std.testing.expectEqual(@as(i32, 0), idx);
+    try std.testing.expectEqual(@as(u8, 0), tree.nodes[0].label[127]);
+    try std.testing.expectEqual(@as(u8, 0), tree.nodes[0].value_text[127]);
+    try std.testing.expectEqual(@as(u8, 0), tree.nodes[0].help_text[127]);
+
+    _ = tree.push(.{ .id = 8, .role = .button, .x = std.math.nan(f32), .y = 0, .w = 50, .h = 50, .focusable = true });
+    try std.testing.expectEqual(@as(i32, -1), tree.hitTest(std.math.nan(f32), 15));
+    try std.testing.expectEqual(@as(i32, 0), tree.hitTest(50, 15));
+
+    // Rapid steps accumulate instead of overwriting, and focus change clears stale delta
+    mf_a11y_set_focus(&tree, 7, true);
+    mf_a11y_step_focused(&tree, 1);
+    mf_a11y_step_focused(&tree, 2);
+    try std.testing.expectEqual(@as(i32, 3), mf_a11y_consume_step(&tree, 7));
+
+    mf_a11y_step_focused(&tree, 5);
+    mf_a11y_set_focus(&tree, 8, true);
+    try std.testing.expectEqual(@as(i32, 0), mf_a11y_consume_step(&tree, 8));
 }

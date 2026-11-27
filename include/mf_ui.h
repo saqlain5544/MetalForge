@@ -276,9 +276,11 @@ typedef struct {
 @property (nonatomic, readonly) MfFlexTree *flexTree;
 @property (nonatomic, readonly) float scrollDeltaX;
 @property (nonatomic, readonly) float scrollDeltaY;
+@property (nonatomic, readonly) size_t scratchMemoryBytes;
 
 - (void)syncOsAccessibilityPrefs;
 - (void)announce:(const char *)utf8;
+- (void)releaseScratchBuffers;
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)gfx;
 

@@ -8,9 +8,15 @@ struct MfFrameUniforms {
 };
 
 static inline float mf_sd_rbox(float2 p, float2 b, float r) {
-    float rr = min(r, min(b.x, b.y));
-    float2 q = abs(p) - b + float2(rr);
+    float2 hb = max(b, float2(0.0f));
+    float rr = clamp(r, 0.0f, min(hb.x, hb.y));
+    float2 q = abs(p) - hb + float2(rr);
     return length(max(q, float2(0.0f))) + min(max(q.x, q.y), 0.0f) - rr;
+}
+
+static inline float2 mf_px_to_ndc(float2 px, float2 viewport_size) {
+    float2 inv_vp = 2.0f / max(viewport_size, float2(1.0f));
+    return float2(px.x * inv_vp.x - 1.0f, 1.0f - px.y * inv_vp.y);
 }
 
 static inline float mf_rounded_clip_alpha(float2 screen_px, float4 rclip_rect, float rclip_radius) {
@@ -175,13 +181,12 @@ vertex MfSdfOut mf_sdf_vs(uint vid [[vertex_id]],
         pad = max(pad, amp + thk + 2.0f);
     }
 
-    float2 half_sz = inst.rect.zw * 0.5f;
+    float2 half_sz = max(inst.rect.zw * 0.5f, float2(0.0f));
     float2 center  = inst.rect.xy + half_sz;
     float2 local   = corners[vid] * (half_sz + float2(pad));
     float2 pos_px  = center + local;
 
-    float2 ndc = float2((pos_px.x / u.viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (pos_px.y / u.viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(pos_px, u.viewport_size);
 
     MfSdfOut out;
     out.position        = float4(ndc, 0.0f, 1.0f);
@@ -242,16 +247,17 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
     /* Mode 8: GPU SDF Radial Progress Ring */
     if (mode == 8) {
         float progress = clamp(in.extra.x, 0.0f, 1.0f);
-        float rw = max(2.0f, in.extra.y);
         float outer_r = min(in.half_size.x, in.half_size.y) - 1.0f;
-        float mid_r = outer_r - rw * 0.5f;
+        if (outer_r <= 0.5f) discard_fragment();
+        float rw = clamp(in.extra.y, 1.0f, outer_r * 2.0f);
+        float mid_r = max(0.0f, outer_r - rw * 0.5f);
         float dist_center = length(in.local_px);
         float ring_d = abs(dist_center - mid_r) - rw * 0.5f;
         float ring_a = 1.0f - smoothstep(-0.65f, 0.65f, ring_d);
         if (ring_a <= 0.002f) discard_fragment();
 
         /* Clockwise angle starting from 12 o'clock (0..1) */
-        float ang = atan2(in.local_px.x, -in.local_px.y);
+        float ang = (dist_center > 1e-5f) ? atan2(in.local_px.x, -in.local_px.y) : 0.0f;
         if (ang < 0.0f) ang += 6.2831853f;
         float norm_ang = ang / 6.2831853f;
 
@@ -282,7 +288,7 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
 
         float max_r = max(4.0f, min(in.half_size.x, in.half_size.y) - 2.0f);
         float r     = length(in.local_px);
-        float ang   = atan2(in.local_px.y, in.local_px.x);
+        float ang   = (r > 1e-5f) ? atan2(in.local_px.y, in.local_px.x) : 0.0f;
 
         float wave1 = sin(ang * harmonics + phase * 2.4f);
         float wave2 = 0.5f * cos(ang * (harmonics * 2.0f) - phase * 3.6f);
@@ -352,7 +358,7 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
 
         float outer_r = max(4.0f, min(in.half_size.x, in.half_size.y) - 1.5f);
         float r       = length(in.local_px);
-        float ang     = atan2(in.local_px.y, in.local_px.x);
+        float ang     = (r > 1e-5f) ? atan2(in.local_px.y, in.local_px.x) : 0.0f;
 
         float wheel_a = 0.0f;
         float3 rgb    = float3(0.0f);
@@ -362,13 +368,15 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
             /* Style 0: Full Hue-Chroma Disc (chroma 0 at center -> max_c at rim) */
             float d_disc = r - outer_r;
             wheel_a = 1.0f - smoothstep(-0.65f, 0.65f, d_disc);
-            float norm_r = clamp(r / outer_r, 0.0f, 1.0f);
-            float C = max_c * norm_r;
-            rgb = mf_oklch_to_srgb(L, C, ang);
-            if (border_w > 0.01f && in.border_color.a > 0.001f) {
-                float rim_in = 1.0f - smoothstep(-0.55f, 0.55f, d_disc + border_w);
-                float rim_m  = clamp(1.0f - rim_in, 0.0f, 1.0f) * in.border_color.a;
-                rgb = mix(rgb, in.border_color.rgb, rim_m);
+            if (wheel_a > 0.001f) {
+                float norm_r = clamp(r / outer_r, 0.0f, 1.0f);
+                float C = max_c * norm_r;
+                rgb = mf_oklch_to_srgb(L, C, ang);
+                if (border_w > 0.01f && in.border_color.a > 0.001f) {
+                    float rim_in = 1.0f - smoothstep(-0.55f, 0.55f, d_disc + border_w);
+                    float rim_m  = clamp(1.0f - rim_in, 0.0f, 1.0f) * in.border_color.a;
+                    rgb = mix(rgb, in.border_color.rgb, rim_m);
+                }
             }
             handle_r = outer_r * 0.78f;
         } else if (style < 1.5f) {
@@ -383,10 +391,12 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
             float d_swatch = r - swatch_r;
             float a_swatch = 1.0f - smoothstep(-0.65f, 0.65f, d_swatch);
 
-            float3 ring_rgb   = mf_oklch_to_srgb(L, max_c, ang);
-            float3 swatch_rgb = mf_oklch_to_srgb(L, max_c, sel_hue_rad);
             wheel_a = max(a_ring, a_swatch);
-            rgb = mix(ring_rgb, swatch_rgb, clamp(a_swatch / max(wheel_a, 1e-4f), 0.0f, 1.0f));
+            if (wheel_a > 0.001f) {
+                float3 ring_rgb   = (a_ring > 0.001f) ? mf_oklch_to_srgb(L, max_c, ang) : float3(0.0f);
+                float3 swatch_rgb = (a_swatch > 0.001f) ? mf_oklch_to_srgb(L, max_c, sel_hue_rad) : ring_rgb;
+                rgb = mix(ring_rgb, swatch_rgb, clamp(a_swatch / max(wheel_a, 1e-4f), 0.0f, 1.0f));
+            }
             handle_r = ring_mid;
         } else {
             /* Style 2: Pure Annular Hue Ring (transparent center) */
@@ -395,7 +405,9 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
             float ring_half_w  = (outer_r - inner_ring_r) * 0.5f;
             float d_ring       = abs(r - ring_mid) - ring_half_w;
             wheel_a = 1.0f - smoothstep(-0.65f, 0.65f, d_ring);
-            rgb = mf_oklch_to_srgb(L, max_c, ang);
+            if (wheel_a > 0.001f) {
+                rgb = mf_oklch_to_srgb(L, max_c, ang);
+            }
             handle_r = ring_mid;
         }
 
@@ -404,12 +416,12 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         float handle_rad  = clamp(outer_r * 0.095f, 3.0f, 9.0f);
         float d_handle    = length(in.local_px - handle_pos);
         float a_h_outer   = 1.0f - smoothstep(-0.6f, 0.6f, d_handle - (handle_rad + 1.4f));
-        float a_h_ring    = (1.0f - smoothstep(-0.55f, 0.55f, abs(d_handle - handle_rad) - 1.15f));
-        float a_h_core    = 1.0f - smoothstep(-0.55f, 0.55f, d_handle - max(1.0f, handle_rad - 1.15f));
-        float3 sel_rgb    = mf_oklch_to_srgb(L, max_c, sel_hue_rad);
 
         if (a_h_outer > 0.002f) {
-            float3 h_col = mix(float3(0.06f, 0.08f, 0.12f), float3(1.0f), a_h_ring);
+            float a_h_ring = 1.0f - smoothstep(-0.55f, 0.55f, abs(d_handle - handle_rad) - 1.15f);
+            float a_h_core = 1.0f - smoothstep(-0.55f, 0.55f, d_handle - max(1.0f, handle_rad - 1.15f));
+            float3 sel_rgb = mf_oklch_to_srgb(L, max_c, sel_hue_rad);
+            float3 h_col   = mix(float3(0.06f, 0.08f, 0.12f), float3(1.0f), a_h_ring);
             h_col = mix(h_col, sel_rgb, a_h_core);
             rgb = mix(rgb, h_col, a_h_outer);
             wheel_a = max(wheel_a, a_h_outer);
@@ -450,14 +462,14 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         float side_grad = (0.5f - abs(uv.x - 0.5f)) * 0.025f;
         col.rgb = clamp(col.rgb + float3(sheen + side_grad + top_rim * 0.08f), 0.0f, 1.0f);
     } else if (mode == 5) {
-        /* Frosted glass highlight + subtle diagonal sheen + micro-dither */
+        /* Frosted glass highlight + subtle diagonal sheen + IGN micro-dither */
         float sheen = (1.0f - uv.y) * 0.08f + (1.0f - smoothstep(0.0f, 2.0f, (in.local_px.y + in.half_size.y))) * 0.10f;
-        float hash = fract(sin(dot(floor(in.screen_px), float2(12.9898f, 78.233f))) * 43758.5453f);
-        col.rgb = clamp(col.rgb + float3(sheen + (hash - 0.5f) * 0.012f), 0.0f, 1.0f);
+        col.rgb = clamp(col.rgb + float3(sheen + mf_ign_dither(in.screen_px) * 3.0f), 0.0f, 1.0f);
     } else if (mode == 9) {
         /* Animated diagonal shimmer highlight */
         float sweep = fract(in.time_sec * 0.65f) * 2.4f - 0.7f;
-        float band = exp(-pow((uv.x - uv.y * 0.25f - sweep) * 4.5f, 2.0f));
+        float sd = (uv.x - uv.y * 0.25f - sweep) * 4.5f;
+        float band = exp(-(sd * sd));
         col.rgb = clamp(col.rgb + float3(band * 0.22f), 0.0f, 1.0f);
     } else if (mode == 10) {
         /* Mode 10: Smooth 4-corner perceptual Oklab iridescent aurora mesh gradient + IGN micro-dither */
@@ -466,24 +478,24 @@ fragment float4 mf_sdf_fs(MfSdfOut in [[stage_in]]) {
         float wx = clamp(uvc.x + 0.14f * sin(uvc.y * 3.14159265f + phase), 0.0f, 1.0f);
         float wy = clamp(uvc.y + 0.14f * cos(uvc.x * 3.14159265f - phase * 0.8f), 0.0f, 1.0f);
 
-        float3 c00 = in.fill_color.rgb;
-        float3 c11 = in.secondary_color.rgb;
-        float3 mid = oklab_mix(c00, c11, 0.5f);
+        float3 lab00 = linear_to_oklab(srgb_to_linear(in.fill_color.rgb));
+        float3 lab11 = linear_to_oklab(srgb_to_linear(in.secondary_color.rgb));
+        float3 mid = linear_to_srgb(oklab_to_linear(mix(lab00, lab11, 0.5f)));
         float3 c10 = clamp(mid + float3(0.12f * sin(phase),
                                         0.10f * sin(phase + 2.094395f),
                                         0.14f * sin(phase + 4.188790f)), 0.0f, 1.0f);
-        float3 c01 = clamp(oklab_mix(c11, c00, 0.35f) + float3(0.10f * cos(phase * 0.7f + 1.0f),
-                                                               0.12f * cos(phase * 0.7f + 3.1f),
-                                                               0.10f * cos(phase * 0.7f + 5.2f)), 0.0f, 1.0f);
+        float3 c01 = clamp(linear_to_srgb(oklab_to_linear(mix(lab11, lab00, 0.35f))) +
+                           float3(0.10f * cos(phase * 0.7f + 1.0f),
+                                  0.12f * cos(phase * 0.7f + 3.1f),
+                                  0.10f * cos(phase * 0.7f + 5.2f)), 0.0f, 1.0f);
 
-        float3 lab00 = linear_to_oklab(srgb_to_linear(c00));
         float3 lab10 = linear_to_oklab(srgb_to_linear(c10));
         float3 lab01 = linear_to_oklab(srgb_to_linear(c01));
-        float3 lab11 = linear_to_oklab(srgb_to_linear(c11));
         float3 lab_mesh = mix(mix(lab00, lab10, wx), mix(lab01, lab11, wx), wy);
         float3 mesh_rgb = linear_to_srgb(oklab_to_linear(lab_mesh));
 
-        float ribbon = exp(-pow((uvc.y - 0.5f - 0.22f * sin(uvc.x * 4.2f + phase)) * 4.0f, 2.0f));
+        float rd = (uvc.y - 0.5f - 0.22f * sin(uvc.x * 4.2f + phase)) * 4.0f;
+        float ribbon = exp(-(rd * rd));
         mesh_rgb += float3(0.09f, 0.11f, 0.14f) * ribbon;
 
         /* Interleaved Gradient Noise (blue-noise-like micro-dither eliminates 8-bit banding) */
@@ -707,8 +719,7 @@ vertex MfQuadOut mf_quad_vs(uint vid [[vertex_id]],
     };
     float2 f = kPos[vid];
     float2 px = q.rect.xy + f * q.rect.zw;
-    float2 ndc = float2((px.x / u.viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (px.y / u.viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(px, u.viewport_size);
     MfQuadOut out;
     out.position     = float4(ndc, 0.0f, 1.0f);
     out.uv           = mix(q.uv_rect.xy, q.uv_rect.zw, f);
@@ -779,8 +790,7 @@ vertex MfGlyphOut mf_atlas_text_vs(uint vid [[vertex_id]],
     MfGlyphInstance g = glyphs[iid];
     float2 f = kPos[vid];
     float2 px = g.pos_size.xy + f * g.pos_size.zw;
-    float2 ndc = float2((px.x / u.viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (px.y / u.viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(px, u.viewport_size);
 
     MfGlyphOut out;
     out.position     = float4(ndc, 0.0f, 1.0f);
@@ -855,10 +865,11 @@ vertex MfLineOut mf_line_vs(uint vid [[vertex_id]],
     MfLineInstance ln = lines[iid];
     float2 p0 = ln.pts.xy, p1 = ln.pts.zw;
     float2 d = p1 - p0;
-    float len = max(0.001f, length(d));
-    float2 dir = d / len;
+    float raw_len = length(d);
+    float2 dir = (raw_len > 1e-4f) ? (d / raw_len) : float2(1.0f, 0.0f);
     float2 nrm = float2(-dir.y, dir.x);
-    float ht = ln.thickness * 0.5f;
+    float len = raw_len;
+    float ht = max(0.0f, ln.thickness * 0.5f);
     float pad = ht + 1.6f;
 
     const float2 quad[6] = {
@@ -869,8 +880,7 @@ vertex MfLineOut mf_line_vs(uint vid [[vertex_id]],
     float along = mix(-pad, len + pad, q.x);
     float perp  = q.y * pad;
     float2 px   = p0 + dir * along + nrm * perp;
-    float2 ndc  = float2((px.x / u.viewport_size.x) * 2.0f - 1.0f,
-                         1.0f - (px.y / u.viewport_size.y) * 2.0f);
+    float2 ndc  = mf_px_to_ndc(px, u.viewport_size);
 
     MfLineOut out;
     out.position     = float4(ndc, 0.0f, 1.0f);
@@ -938,8 +948,7 @@ vertex MfParticleOut mf_particle_vs(uint vid [[vertex_id]],
     float pad = max(r * 1.25f + 1.0f, r + pt.pos_size.w * 0.5f + 2.0f);
     float2 local = corners[vid] * pad;
     float2 px = pt.pos_size.xy + local;
-    float2 ndc = float2((px.x / u.viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (px.y / u.viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(px, u.viewport_size);
 
     MfParticleOut out;
     out.position     = float4(ndc, 0.0f, 1.0f);
@@ -1001,8 +1010,7 @@ vertex MfVecOut mf_vec_vs(uint vid [[vertex_id]],
                           constant MfFrameUniforms &u [[buffer(0)]],
                           const device MfVecVertex *verts [[buffer(1)]]) {
     MfVecVertex v = verts[vid];
-    float2 ndc = float2((v.pos.x / u.viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (v.pos.y / u.viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(v.pos, u.viewport_size);
     MfVecOut out;
     out.position  = float4(ndc, 0.0f, 1.0f);
     out.screen_px = v.pos;
@@ -1044,17 +1052,23 @@ static inline float mf_erf_approx(float x) {
 
 static inline float mf_sd_rbox4(float2 p, float2 b, float4 radii, float squircle_n) {
     /* radii: x=TL, y=TR, z=BR, w=BL */
+    float2 hb = max(b, float2(0.0f));
     float r_top = (p.x > 0.0f) ? radii.y : radii.x;
     float r_bot = (p.x > 0.0f) ? radii.z : radii.w;
-    float r = (p.y > 0.0f) ? r_bot : r_top;
-    r = min(r, min(b.x, b.y));
-    float2 q = abs(p) - b + float2(r);
+    float r = clamp((p.y > 0.0f) ? r_bot : r_top, 0.0f, min(hb.x, hb.y));
+    float2 q = abs(p) - hb + float2(r);
     float2 qpos = max(q, float2(0.0f));
     float corner_d;
     if (squircle_n > 2.05f && r > 0.5f && (qpos.x > 0.0f || qpos.y > 0.0f)) {
-        float pn = clamp(squircle_n, 2.0f, 6.0f);
         float2 u = qpos / r;
-        corner_d = pow(pow(u.x, pn) + pow(u.y, pn), 1.0f / pn) * r;
+        if (u.x <= 1e-6f) {
+            corner_d = qpos.y;
+        } else if (u.y <= 1e-6f) {
+            corner_d = qpos.x;
+        } else {
+            float pn = clamp(squircle_n, 2.0f, 6.0f);
+            corner_d = pow(pow(u.x, pn) + pow(u.y, pn), 1.0f / pn) * r;
+        }
     } else {
         corner_d = length(qpos);
     }
@@ -1096,7 +1110,6 @@ static inline float mf_css_clip_path_alpha(float2 local_px, float2 half_sz, floa
     int kind = (int)round(clip_meta.x);
     if (kind == 0) return 1.0f;
     float2 sz = half_sz * 2.0f;
-    float2 p01 = (local_px + half_sz) / max(sz, float2(1.0f));
     if (kind == 1) {
         /* inset(top, right, bottom, left round radius) */
         float2 cmin = -half_sz + float2(clip_params.w, clip_params.x);
@@ -1122,7 +1135,6 @@ static inline float mf_css_clip_path_alpha(float2 local_px, float2 half_sz, floa
         float d = (k0 > 1e-5f) ? (k0 * (k0 - 1.0f) / max(k1, 1e-5f)) : -min(rad.x, rad.y);
         return 1.0f - smoothstep(-aa_w, aa_w, d);
     }
-    (void)p01;
     return 1.0f;
 }
 
@@ -1131,8 +1143,7 @@ static inline float4 mf_css_project_pos(float2 logical_px, float4x4 world_m, flo
     float w = (abs(wp.w) > 1e-5f) ? wp.w : 1.0f;
     out_screen_px = wp.xy / w;
     /* Preserve clip-space w so Metal executes hardware perspective-correct interpolation for 3D transforms */
-    float2 ndc = float2((out_screen_px.x / viewport_size.x) * 2.0f - 1.0f,
-                        1.0f - (out_screen_px.y / viewport_size.y) * 2.0f);
+    float2 ndc = mf_px_to_ndc(out_screen_px, viewport_size);
     return float4(ndc * w, 0.0f, w);
 }
 
@@ -1165,16 +1176,19 @@ struct MfCssBoxOut {
     float2 half_size;
     float2 screen_px;
     float2 viewport_size;
+    uint   box_idx [[flat]];
 };
 
 vertex MfCssBoxOut mf_css_box_vs(uint vid [[vertex_id]],
+                                 uint iid [[instance_id]],
                                  constant MfFrameUniforms &u [[buffer(0)]],
-                                 constant MfCssBoxUniforms &b [[buffer(1)]]) {
+                                 const device MfCssBoxUniforms *boxes [[buffer(1)]]) {
     const float2 corners[6] = {
         float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
         float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
     };
-    float2 half_sz = b.rect.zw * 0.5f;
+    const device MfCssBoxUniforms &b = boxes[iid];
+    float2 half_sz = max(b.rect.zw * 0.5f, float2(0.0f));
     float2 center  = b.rect.xy + half_sz;
     float pad = max(2.0f, b.shadow_offset.w);
     float2 local = corners[vid] * (half_sz + float2(pad));
@@ -1187,10 +1201,11 @@ vertex MfCssBoxOut mf_css_box_vs(uint vid [[vertex_id]],
     out.half_size     = half_sz;
     out.screen_px     = screen_px;
     out.viewport_size = u.viewport_size;
+    out.box_idx       = iid;
     return out;
 }
 
-static inline float4 mf_css_sample_gradient(float2 local_px, float2 half_sz, float2 screen_px, constant MfCssBoxUniforms &b) {
+static inline float4 mf_css_sample_gradient(float2 local_px, float2 half_sz, float2 screen_px, const device MfCssBoxUniforms &b) {
     int gtype = (int)round(b.grad_params.x);
     int scount = clamp((int)round(b.grad_extra.z), 0, 8);
     if (gtype == 0 || scount <= 0) return float4(0.0f);
@@ -1216,7 +1231,7 @@ static inline float4 mf_css_sample_gradient(float2 local_px, float2 half_sz, flo
         /* CSS conic-gradient: 0deg = 12 o'clock clockwise */
         float2 ctr = (float2(b.grad_params.z, b.grad_params.w) - 0.5f) * sz;
         float2 d = local_px - ctr;
-        float ang = atan2(d.x, -d.y) - b.grad_params.y;
+        float ang = ((dot(d, d) > 1e-10f) ? atan2(d.x, -d.y) : 0.0f) - b.grad_params.y;
         t = fract(ang / 6.28318530718f);
     }
 
@@ -1263,7 +1278,8 @@ static inline float4 mf_css_sample_gradient(float2 local_px, float2 half_sz, flo
 }
 
 fragment float4 mf_css_box_fs(MfCssBoxOut in [[stage_in]],
-                              constant MfCssBoxUniforms &b [[buffer(0)]]) {
+                              const device MfCssBoxUniforms *boxes [[buffer(0)]]) {
+    const device MfCssBoxUniforms &b = boxes[in.box_idx];
     float rclip_a = mf_rounded_clip_alpha(in.screen_px, b.rclip_rect, b.rclip_params.x);
     if (rclip_a <= 0.002f) discard_fragment();
 
@@ -1413,18 +1429,21 @@ struct MfCssImageOut {
     float2 box_local_px;
     float2 box_half_size;
     float2 screen_px;
+    uint   img_idx [[flat]];
 };
 
 vertex MfCssImageOut mf_css_image_vs(uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
                                      constant MfFrameUniforms &u [[buffer(0)]],
-                                     constant MfCssImageUniforms &img [[buffer(1)]]) {
+                                     const device MfCssImageUniforms *imgs [[buffer(1)]]) {
     const float2 kPos[6] = {
         float2(0.0, 0.0), float2(1.0, 0.0), float2(1.0, 1.0),
         float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)
     };
+    const device MfCssImageUniforms &img = imgs[iid];
     float2 f = kPos[vid];
     float2 px = img.dest_rect.xy + f * img.dest_rect.zw;
-    float2 box_half = img.box_rect.zw * 0.5f;
+    float2 box_half = max(img.box_rect.zw * 0.5f, float2(0.0f));
     float2 box_ctr  = img.box_rect.xy + box_half;
 
     float2 screen_px;
@@ -1434,12 +1453,14 @@ vertex MfCssImageOut mf_css_image_vs(uint vid [[vertex_id]],
     out.box_local_px  = px - box_ctr;
     out.box_half_size = box_half;
     out.screen_px     = screen_px;
+    out.img_idx       = iid;
     return out;
 }
 
 fragment float4 mf_css_image_fs(MfCssImageOut in [[stage_in]],
-                                constant MfCssImageUniforms &img [[buffer(0)]],
+                                const device MfCssImageUniforms *imgs [[buffer(0)]],
                                 texture2d<float> tex [[texture(0)]]) {
+    const device MfCssImageUniforms &img = imgs[in.img_idx];
     float rclip_a = mf_rounded_clip_alpha(in.screen_px, img.rclip_rect, img.rclip_params.x);
     if (rclip_a <= 0.002f) discard_fragment();
 
@@ -1466,23 +1487,27 @@ fragment float4 mf_css_image_fs(MfCssImageOut in [[stage_in]],
         texel = tex.sample(s_lin, uv);
     }
 
-    /* Convert premultiplied texture sample to straight RGB if needed for filter matrix */
-    float3 rgb = (texel.a > 1e-4f) ? clamp(texel.rgb / texel.a, 0.0f, 1.0f) : texel.rgb;
+    float mask = clamp(img.params.x * box_a * clip_a * rclip_a, 0.0f, 1.0f);
+    float out_a = clamp(texel.a * mask, 0.0f, 1.0f);
+    if (out_a <= 0.002f) discard_fragment();
+
     if (img.filter_bias.w > 0.5f) {
+        /* Convert premultiplied texture sample to straight RGB only when applying CSS filter matrix */
+        float3 rgb = (texel.a > 1e-4f) ? clamp(texel.rgb / texel.a, 0.0f, 1.0f) : texel.rgb;
         float4 fc = img.filter_matrix * float4(rgb, 1.0f) + float4(img.filter_bias.rgb, 0.0f);
         rgb = clamp(fc.rgb, 0.0f, 1.0f);
+        return float4(rgb * out_a, out_a);
     }
-    float out_a = clamp(texel.a * img.params.x * box_a * clip_a * rclip_a, 0.0f, 1.0f);
-    if (out_a <= 0.002f) discard_fragment();
-    return float4(rgb * out_a, out_a);
+    return float4(texel.rgb * mask, out_a);
 }
 
 /* =========================================================================
  * 6C. CSS Transformed 4-Corner Dual-Kawase Backdrop Filter Pipeline
  * ========================================================================= */
 fragment float4 mf_css_backdrop_fs(MfCssBoxOut in [[stage_in]],
-                                   constant MfCssBoxUniforms &b [[buffer(0)]],
+                                   const device MfCssBoxUniforms *boxes [[buffer(0)]],
                                    texture2d<float> blurTex [[texture(0)]]) {
+    const device MfCssBoxUniforms &b = boxes[in.box_idx];
     float rclip_a = mf_rounded_clip_alpha(in.screen_px, b.rclip_rect, b.rclip_params.x);
     if (rclip_a <= 0.002f) discard_fragment();
 

@@ -99,6 +99,11 @@ bool             mf_mem_budget_track_free(MfMemBudget *b, size_t bytes);
 void             mf_mem_budget_record_bounds_fail(MfMemBudget *b);
 MfMemBudgetStats mf_mem_budget_stats(const MfMemBudget *b);
 
+static inline bool mf_mem_budget_has_leaks(const MfMemBudget *b) {
+    MfMemBudgetStats st = mf_mem_budget_stats(b);
+    return st.live_objects > 0 || st.current_bytes > 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

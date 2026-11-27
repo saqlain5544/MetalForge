@@ -26,6 +26,7 @@ void mf_a11y_announce(const char *utf8_message) {
     NSString *msg = [NSString stringWithUTF8String:utf8_message];
     if (!msg) return;
     id target = [NSApp mainWindow] ?: (id)NSApp;
+    if (!target) return;
     NSDictionary *info = @{
         NSAccessibilityAnnouncementKey: msg,
         NSAccessibilityPriorityKey: @(NSAccessibilityPriorityMedium)
@@ -64,12 +65,19 @@ static NSAccessibilityRole mf_ns_role(MfA11yRole r) {
 
 @protocol MFMetalViewHost <NSObject>
 - (id<MFMetalWakeTarget>)metalContext;
+@optional
+- (MfA11yTree *)a11yTree;
 @end
 
 @implementation MFA11yElement
 
 - (const MfA11yNode *)liveNode {
-    if (_tree) {
+    NSView *v = _hostView;
+    if (_tree && v) {
+        if ([v respondsToSelector:@selector(a11yTree)] &&
+            [(id<MFMetalViewHost>)v a11yTree] != _tree) {
+            return &_snapshot;
+        }
         int idx = mf_a11y_find_by_id(_tree, _nodeId);
         if (idx >= 0 && (uint32_t)idx < _tree->count) {
             return &_tree->nodes[idx];

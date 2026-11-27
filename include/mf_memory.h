@@ -33,6 +33,12 @@ void   mf_frame_arena_rewind(MfFrameArena *fa, size_t mark);
 size_t mf_frame_arena_used(const MfFrameArena *fa);
 size_t mf_frame_arena_peak(const MfFrameArena *fa);
 
+static inline size_t mf_frame_arena_remaining(const MfFrameArena *fa) {
+    if (!fa) return 0;
+    size_t u = mf_frame_arena_used(fa);
+    return u < fa->capacity_per_frame ? (fa->capacity_per_frame - u) : 0;
+}
+
 /* Comptime-baked O(1) easing LUT & 4-wide SIMD NEON spring batch stepper */
 float mf_ease_fast(int ease_kind, float t);
 void  mf_spring_batch_step(float *x, float *v, const float *targets, size_t count, float omega, float dt);
@@ -86,6 +92,13 @@ uint32_t          mf_intern_str(MfStringInterner *si, const char *str, size_t le
 const char       *mf_intern_get(const MfStringInterner *si, uint32_t id, size_t *out_len);
 uint32_t          mf_intern_count(const MfStringInterner *si);
 void              mf_intern_reset(MfStringInterner *si);
+
+static inline uint32_t mf_intern_cstr(MfStringInterner *si, const char *cstr) {
+    if (!si || !cstr) return MF_INTERN_INVALID;
+    size_t n = 0;
+    while (cstr[n] != '\0') n++;
+    return mf_intern_str(si, cstr, n);
+}
 
 /* =========================================================================
  * 4. Segregated Size-Class Fixed-Arena SmallBlockPool (Zero System malloc)

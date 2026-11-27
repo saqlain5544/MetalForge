@@ -27,6 +27,9 @@
 @interface MFCssRenderer : NSObject
 
 @property (nonatomic, readonly, weak) MFMetalContext *metalContext;
+@property (nonatomic, readonly) size_t textCacheBytes;
+@property (nonatomic, readonly) uint32_t textCacheCount;
+@property (nonatomic, assign)   size_t textCacheMaxBytes;
 
 - (instancetype)initWithMetalContext:(MFMetalContext *)ctx;
 

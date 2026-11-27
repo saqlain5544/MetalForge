@@ -110,17 +110,26 @@ var g_nan_guard_hits = std.atomic.Value(u64).init(0);
 var g_stale_handle_rejects = std.atomic.Value(u64).init(0);
 var g_total_faults = std.atomic.Value(u64).init(0);
 
+var g_fault_seq = std.atomic.Value(u64).init(0);
+var g_fault_write_lock = std.atomic.Value(u32).init(0);
 var g_fault_cb = std.atomic.Value(usize).init(0);
 var g_fault_user_data = std.atomic.Value(usize).init(0);
 threadlocal var g_in_fault_cb: bool = false;
 
-/// Registers (or clears with `null`) a lock-free telemetry callback fired on
-/// every `MF_FAULT_*` event without crashing.
+/// Registers (or clears with `null`) a lock-free-read telemetry callback fired on
+/// every `MF_FAULT_*` event without crashing. Uses a seqlock so concurrent readers
+/// never observe a mismatched `(callback, user_data)` pair.
 pub fn safetySetFaultCallback(cb: ?FaultCallback, user_data: ?*anyopaque) void {
-    // Disarm callback before updating user_data so concurrent readers never observe mismatched pairs.
-    g_fault_cb.store(0, .release);
-    g_fault_user_data.store(if (user_data) |p| @intFromPtr(p) else 0, .release);
+    while (g_fault_write_lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+    defer g_fault_write_lock.store(0, .release);
+
+    const seq = g_fault_seq.load(.monotonic);
+    g_fault_seq.store(seq +% 1, .release); // odd => update in progress
     g_fault_cb.store(if (cb) |f| @intFromPtr(f) else 0, .release);
+    g_fault_user_data.store(if (user_data) |p| @intFromPtr(p) else 0, .release);
+    g_fault_seq.store(seq +% 2, .release); // even => consistent snapshot
 }
 
 pub fn safetyRecordFault(fault_kind: u32) void {
@@ -134,9 +143,26 @@ pub fn safetyRecordFault(fault_kind: u32) void {
     }
     _ = g_total_faults.fetchAdd(1, .monotonic);
 
-    const cb_addr = g_fault_cb.load(.acquire);
-    if (cb_addr != 0 and !g_in_fault_cb) {
-        const ud_addr = g_fault_user_data.load(.acquire);
+    if (g_in_fault_cb) return;
+
+    // Lock-free seqlock snapshot of (cb, user_data) pair
+    var cb_addr: usize = 0;
+    var ud_addr: usize = 0;
+    var attempts: u32 = 0;
+    while (attempts < 16) : (attempts += 1) {
+        const s1 = g_fault_seq.load(.acquire);
+        if ((s1 & 1) != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        cb_addr = g_fault_cb.load(.acquire);
+        ud_addr = g_fault_user_data.load(.acquire);
+        const s2 = g_fault_seq.load(.acquire);
+        if (s1 == s2) break;
+        cb_addr = 0;
+    }
+
+    if (cb_addr != 0) {
         const cb: FaultCallback = @ptrFromInt(cb_addr);
         const ud: ?*anyopaque = if (ud_addr != 0) @ptrFromInt(ud_addr) else null;
         g_in_fault_cb = true;
@@ -615,7 +641,7 @@ pub fn stackPush(stack: *StyleStack, theme: *const ThemeSpec) bool {
 }
 
 pub fn stackPop(stack: *StyleStack) bool {
-    if (stack.depth <= 1) {
+    if (stack.depth <= 1 or stack.depth > STACK_MAX_DEPTH) {
         stack.underflow_count +%= 1;
         safetyRecordFault(@intFromEnum(SafetyFaultKind.unbalanced_scope));
         return false;
@@ -899,4 +925,65 @@ test "Scoped StyleStack tracks overflow/underflow safely and global SafetyStats 
     try std.testing.expectEqual(@as(u64, 0), st.live_resources);
     try std.testing.expect(st.stale_handle_rejects >= 1);
     try std.testing.expect(st.unbalanced_scopes >= 2);
+}
+
+test "Regression: StyleStack corrupted depth guard & seqlock fault callback pair consistency" {
+    safetyReset();
+    var stack: StyleStack = undefined;
+    stackInit(&stack, null);
+    stack.depth = STACK_MAX_DEPTH + 10; // Corrupted depth from C caller
+    try std.testing.expect(!stackPop(&stack));
+    try std.testing.expectEqual(@as(u32, 1), stack.underflow_count);
+
+    // Concurrent callback swap + fault recording must NEVER deliver mismatched (cb, ctx) pair
+    const PairCtx = struct {
+        magic: u64,
+        mismatches: u32 = 0,
+    };
+    const cbA = struct {
+        fn run(_: u32, raw: ?*anyopaque) callconv(.c) void {
+            const c: *PairCtx = @ptrCast(@alignCast(raw orelse return));
+            if (c.magic != 0xAAAA_1111) _ = @atomicRmw(u32, &c.mismatches, .Add, 1, .monotonic);
+        }
+    }.run;
+    const cbB = struct {
+        fn run(_: u32, raw: ?*anyopaque) callconv(.c) void {
+            const c: *PairCtx = @ptrCast(@alignCast(raw orelse return));
+            if (c.magic != 0xBBBB_2222) _ = @atomicRmw(u32, &c.mismatches, .Add, 1, .monotonic);
+        }
+    }.run;
+
+    var ctx_a = PairCtx{ .magic = 0xAAAA_1111 };
+    var ctx_b = PairCtx{ .magic = 0xBBBB_2222 };
+    var stop: u32 = 0;
+
+    safetySetFaultCallback(cbA, &ctx_a);
+    defer safetySetFaultCallback(null, null);
+
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(a: *PairCtx, b: *PairCtx, flag: *u32) void {
+            for (0..2000) |i| {
+                if ((i & 1) == 0) {
+                    safetySetFaultCallback(cbA, a);
+                } else {
+                    safetySetFaultCallback(cbB, b);
+                }
+            }
+            @atomicStore(u32, flag, 1, .release);
+        }
+    }.run, .{ &ctx_a, &ctx_b, &stop });
+
+    while (@atomicLoad(u32, &stop, .acquire) == 0) {
+        safetyRecordFault(@intFromEnum(SafetyFaultKind.nan_guard));
+    }
+    writer.join();
+    try std.testing.expectEqual(@as(u32, 0), @atomicLoad(u32, &ctx_a.mismatches, .acquire));
+    try std.testing.expectEqual(@as(u32, 0), @atomicLoad(u32, &ctx_b.mismatches, .acquire));
+
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_oklch.c)
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(oklch.Oklch));
+    try std.testing.expectEqual(@as(usize, 240), @sizeOf(oklch.OklchPalette));
+    try std.testing.expectEqual(@as(usize, 300), @sizeOf(ThemeSpec));
+    try std.testing.expectEqual(@as(usize, 4812), @sizeOf(StyleStack));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(SafetyStats));
 }

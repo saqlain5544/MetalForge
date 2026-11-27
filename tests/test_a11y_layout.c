@@ -78,6 +78,43 @@ int main(void) {
     unlink(tmpPath);
     CHECK(rn == strlen(payload) && strcmp(rbuf, payload) == 0, "atomic file content exact");
 
+    /* 6. C-ABI struct parity, new inline helpers & regression guards */
+    _Static_assert(sizeof(MfRect) == 16, "MfRect ABI size");
+    _Static_assert(sizeof(MfEdgeInsets) == 16, "MfEdgeInsets ABI size");
+    _Static_assert(sizeof(MfVirtualRange) == 16, "MfVirtualRange ABI size");
+    _Static_assert(sizeof(MfSplitPaneResult) == 52, "MfSplitPaneResult ABI size");
+
+    /* a11y helpers, NUL-termination, step accumulation & focus-change reset */
+    const MfA11yNode *got_n = mf_a11y_get_node(&tree, 1);
+    CHECK(got_n != NULL && got_n->id == 102 && mf_a11y_is_focused(&tree, 102) && !mf_a11y_is_focused(&tree, 101),
+          "mf_a11y_get_node & mf_a11y_is_focused helpers");
+    CHECK(mf_a11y_get_node(&tree, -1) == NULL && mf_a11y_get_node(&tree, 999) == NULL, "mf_a11y_get_node bounds");
+
+    mf_a11y_step_focused(&tree, 1);
+    mf_a11y_step_focused(&tree, 2);
+    CHECK(mf_a11y_consume_step(&tree, 102) == 3, "a11y accumulates rapid steps");
+    mf_a11y_step_focused(&tree, 4);
+    mf_a11y_set_focus(&tree, 101, true);
+    CHECK(mf_a11y_consume_step(&tree, 101) == 0, "a11y clears stale step on focus change");
+
+    MfA11yNode unterminated = { .id = 103, .role = MF_A11Y_BUTTON, .x = 0, .y = 0, .w = 10, .h = 10, .focusable = true };
+    memset(unterminated.label, 'X', sizeof(unterminated.label));
+    int32_t uidx = mf_a11y_push_node(&tree, &unterminated);
+    CHECK(uidx == 2 && tree.nodes[uidx].label[127] == '\0', "a11y guarantees NUL termination");
+
+    /* Layout inline helpers & huge-weight f64 hstack */
+    CHECK(mf_rect_is_empty((MfRect){ 0, 0, 0, 10 }) && !mf_rect_is_empty(ra), "mf_rect_is_empty helper");
+    CHECK(mf_rect_contains(ra, 10, 10) && mf_rect_contains(ra, 50, 50) && !mf_rect_contains(ra, 110, 50),
+          "mf_rect_contains helper");
+    MfRect uni = mf_rect_union(ra, rb);
+    CHECK(fabsf(uni.x - 10.0f) < 1e-4f && fabsf(uni.y - 10.0f) < 1e-4f &&
+          fabsf(uni.w - 150.0f) < 1e-4f && fabsf(uni.h - 140.0f) < 1e-4f, "mf_rect_union helper");
+    MfRect huge_cols[2];
+    float huge_w[2] = { 3.0e38f, 3.0e38f };
+    mf_layout_hstack((MfRect){ 0, 0, 200, 50 }, huge_w, 2, 0, huge_cols);
+    CHECK(fabsf(huge_cols[0].w - 100.0f) < 1e-3f && fabsf(huge_cols[1].w - 100.0f) < 1e-3f,
+          "hstack f64 weights avoid f32 Inf overflow");
+
     printf("test_a11y_layout: %d checks PASSED\n", g_pass);
     return 0;
 }

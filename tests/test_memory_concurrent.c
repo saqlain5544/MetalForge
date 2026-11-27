@@ -345,9 +345,39 @@ int main(void) {
               "scan_exclusive_f32 in-place exact");
     }
 
-    /* 13. Version & ABI contract */
+    /* 13. Version, ABI contract, struct parity, inline helpers & regression guards */
+    _Static_assert(sizeof(MfFrameArena) == 64, "MfFrameArena ABI size");
+    _Static_assert(sizeof(MfSlabHandle) == 8, "MfSlabHandle ABI size");
+    _Static_assert(sizeof(MfSlabStats) == 48, "MfSlabStats ABI size");
+    _Static_assert(sizeof(MfSmallBlockStats) == 96, "MfSmallBlockStats ABI size");
+    _Static_assert(sizeof(MfEvent) == 24, "MfEvent ABI size");
+    _Static_assert(sizeof(MfMpscMsg) == 24, "MfMpscMsg ABI size");
+
     CHECK(strcmp(mf_version_string(), MF_VERSION_STRING) == 0 && mf_abi_is_compatible(),
           "version & ABI contract match 6.0.0 / 60000");
+
+    /* mf_frame_arena_remaining & mf_intern_cstr inline helpers */
+    MfFrameArena fa2;
+    CHECK(mf_frame_arena_init(&fa2, 512), "fa2 init");
+    CHECK(mf_frame_arena_remaining(&fa2) == 512, "frame arena remaining full at start");
+    CHECK(mf_frame_arena_alloc(&fa2, 128, 64) != NULL, "fa2 alloc 128");
+    CHECK(mf_frame_arena_remaining(&fa2) == 384 && mf_frame_arena_remaining(NULL) == 0, "frame arena remaining exact");
+    mf_frame_arena_destroy(&fa2);
+
+    MfStringInterner *si2 = mf_intern_create(128, 8);
+    CHECK(si2 != NULL, "si2 created");
+    uint32_t cid1 = mf_intern_cstr(si2, "hello_world");
+    uint32_t cid2 = mf_intern_cstr(si2, "hello_world");
+    CHECK(cid1 != MF_INTERN_INVALID && cid1 == cid2 && mf_intern_cstr(si2, NULL) == MF_INTERN_INVALID,
+          "mf_intern_cstr dedup and NULL safety");
+    mf_intern_destroy(si2);
+
+    /* SmallBlockPool overflow guard & radix sort alias guard */
+    CHECK(mf_sballoc_create(UINT32_MAX) == NULL, "sballoc rejects UINT32_MAX blocks_per_class overflow");
+    uint32_t alias_k[4] = { 9, 2, 7, 1 };
+    uint32_t alias_p[4] = { 1, 2, 3, 4 };
+    mf_radix_sort_u32_pairs(alias_k, alias_p, 4, alias_k, alias_p);
+    CHECK(alias_k[0] == 9 && alias_k[3] == 1, "radix sort guards aliased keys/scratch cleanly");
 
     printf("test_memory_concurrent: %d checks PASSED\n", g_pass);
     return 0;

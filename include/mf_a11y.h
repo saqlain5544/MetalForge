@@ -74,6 +74,18 @@ int32_t  mf_a11y_consume_step(MfA11yTree *tree, uint64_t id);
 int      mf_a11y_find_by_id(const MfA11yTree *tree, uint64_t id);
 int      mf_a11y_hit_test(const MfA11yTree *tree, float x, float y);
 
+/* Bounds-checked inline accessors */
+static inline const MfA11yNode *mf_a11y_get_node(const MfA11yTree *tree, int idx) {
+    if (!tree || idx < 0) return NULL;
+    uint32_t limit = tree->count < MF_A11Y_MAX_NODES ? tree->count : MF_A11Y_MAX_NODES;
+    if ((uint32_t)idx >= limit) return NULL;
+    return &tree->nodes[idx];
+}
+
+static inline bool mf_a11y_is_focused(const MfA11yTree *tree, uint64_t id) {
+    return tree != NULL && id != 0 && tree->focused_id == id;
+}
+
 /* macOS System Accessibility Integration (mf_platform.m) */
 MfA11yPrefs mf_a11y_query_os_prefs(void);
 void        mf_a11y_announce(const char *utf8_message);

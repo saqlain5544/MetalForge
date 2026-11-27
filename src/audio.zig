@@ -9,7 +9,8 @@ comptime {
 pub const SAMPLE_RATE: f32 = 48000.0;
 pub const MAX_VOICES = 32;
 pub const MAX_PLUCKS = 4;
-pub const PLUCK_MAX_LEN = 2048;
+// MIDI 24 (32.703 Hz) @ 48kHz has max delay period 1468 samples; 1536 leaves ample headroom.
+pub const PLUCK_MAX_LEN = 1536;
 pub const NOISE_LEN = 2048;
 pub const SCOPE_LEN = 256;
 pub const DELAY_MAX_FRAMES = 24000; // 500ms @ 48kHz
@@ -61,63 +62,102 @@ pub const INVALID_SAMPLE = SampleHandle{ .index = 0, .gen = 0 };
 //   5 = 2-operator FM synthesizer (play_fm)
 //   6 = 3-oscillator detuned stereo supersaw pad + dual-channel SVF (play_pad)
 //   7 = generational SampleBank voice with 4-point Hermite pitch/rate & looping (sample_play)
-const Voice = struct {
-    active: u32 = 0,
-    mode: u8 = 0,
-    wave: u8 = 0,
-    bus: u8 = @intFromEnum(AudioBus.sfx),
-    svf_enabled: bool = false,
-    delay_samples: i32 = 0,
-    pos: i32 = 0,
-    total_samples: i32 = 0,
-    gain_l: f32 = 0.70710678,
-    gain_r: f32 = 0.70710678,
+const SfxPayload = struct {
+    f_start: f32 = 0,
+    f_end: f32 = 0,
+    phase: f32 = 0,
     noise_gain: f32 = 0,
-    noise_decay: f32 = 0.002,
-    noise_offset: usize = 0,
+    noise_decay: f32 = 0,
+    body_len: i32 = 0,
     b0: f32 = 0,
-    b1: f32 = 0,
     b2: f32 = 0,
     a1: f32 = 0,
     a2: f32 = 0,
-    a3: f32 = 0,
     x1: f32 = 0,
     x2: f32 = 0,
     y1: f32 = 0,
     y2: f32 = 0,
-    // Secondary SVF channel state (for stereo supersaw pad)
-    y1_r: f32 = 0,
-    y2_r: f32 = 0,
-    f_start: f32 = 220,
-    f_end: f32 = 110,
-    body_gain: f32 = 0,
+    noise_offset: u16 = 0,
+};
+
+const NotePayload = struct {
+    dt_ph: f32 = 0,
+    phase: f32 = 0,
+    atk_samples: i32 = 0,
+    dec_samples: i32 = 0,
+    gate_samples: i32 = 0,
+    rel_samples: i32 = 0,
+    sustain_level: f32 = 0,
+    env_rel_start: f32 = 0,
+    a1: f32 = 0,
+    a2: f32 = 0,
+    a3: f32 = 0,
+    y1: f32 = 0,
+    y2: f32 = 0,
+    svf_enabled: bool = false,
+};
+
+const FmPayload = struct {
+    dt_car: f32 = 0,
+    dt_mod: f32 = 0,
+    phase: f32 = 0,
+    phase2: f32 = 0,
+    mod_index: f32 = 0,
+    decay_inv: f32 = 0,
+    mod_decay_inv: f32 = 0,
+};
+
+const PadPayload = struct {
+    dt_c: f32 = 0,
+    dt_lo: f32 = 0,
+    dt_hi: f32 = 0,
     phase: f32 = 0,
     phase2: f32 = 0,
     phase3: f32 = 0,
-    body_len: i32 = 0,
-    // ADSR / FM / Pad parameters
-    atk_samples: i32 = 240,
-    dec_samples: i32 = 2400,
-    gate_samples: i32 = 9600,
-    rel_samples: i32 = 3840,
-    sustain_level: f32 = 0.7,
-    env_rel_start: f32 = 0.7,
-    // FM & Supersaw detune parameters
-    mod_ratio: f32 = 1.0,
-    mod_index: f32 = 2.0,
-    decay_inv: f32 = 1.0 / (SAMPLE_RATE * 0.4),
-    mod_decay_inv: f32 = 1.0 / (SAMPLE_RATE * 0.25),
-    f_detune_lo: f32 = 220,
-    f_detune_hi: f32 = 220,
-    // Generational SampleBank voice parameters (mode == 7)
-    sample_index: u32 = 0,
-    sample_gen: u32 = 0,
-    sample_pool_offset: u32 = 0,
-    sample_frames: u32 = 0,
-    sample_channels: u16 = 1,
-    sample_loop: bool = false,
-    sample_pos: f64 = 0.0,
-    sample_rate_inc: f64 = 1.0,
+    atk_samples: i32 = 0,
+    gate_samples: i32 = 0,
+    env_rel_start: f32 = 0,
+    a1: f32 = 0,
+    a2: f32 = 0,
+    a3: f32 = 0,
+    y1: f32 = 0,
+    y2: f32 = 0,
+    y1_r: f32 = 0,
+    y2_r: f32 = 0,
+};
+
+const SamplePayload = struct {
+    pos: f64 = 0.0,
+    rate_inc: f64 = 0.0,
+    pool_offset: u32 = 0,
+    frames: u32 = 0,
+    gen: u32 = 0,
+    index: u16 = 0,
+    channels: u8 = 0,
+    loop: bool = false,
+};
+
+const VoicePayload = union {
+    sfx: SfxPayload,
+    note: NotePayload,
+    fm: FmPayload,
+    pad: PadPayload,
+    sample: SamplePayload,
+};
+
+// Compact 96-byte zero-init Voice (all-zero defaults keep g_voices in zero-fill __bss).
+const Voice = struct {
+    u: VoicePayload = .{ .sfx = .{} },
+    delay_samples: i32 = 0,
+    pos: i32 = 0,
+    total_samples: i32 = 0,
+    gain_l: f32 = 0.0,
+    gain_r: f32 = 0.0,
+    body_gain: f32 = 0.0,
+    active: u8 = 0,
+    mode: u8 = 0,
+    wave: u8 = 0, // WaveKind for mode 4; svf_enabled flag (0/1) for mode 6
+    bus: u8 = 0,
 };
 
 const PluckParams = struct {
@@ -126,23 +166,24 @@ const PluckParams = struct {
     brightness: f32,
     gain_l: f32,
     gain_r: f32,
-    noise_offset: usize,
+    noise_offset: u16,
 };
 
+// All-zero defaults keep g_plucks (~24 KiB) in zero-fill __bss instead of on-disk __data.
 const PluckVoice = struct {
     active: u32 = 0,
-    len: usize = 128,
-    idx: usize = 0,
+    len: u32 = 0,
+    idx: u32 = 0,
     pos: u32 = 0,
-    max_samples: u32 = 48000 * 6,
-    gain_l: f32 = 0.5,
-    gain_r: f32 = 0.5,
-    decay_factor: f32 = 0.996,
-    bright_w: f32 = 0.65,
+    max_samples: u32 = 0,
+    gain_l: f32 = 0.0,
+    gain_r: f32 = 0.0,
+    decay_factor: f32 = 0.0,
+    bright_w: f32 = 0.0,
     ap_c: f32 = 0.0,
     ap_x1: f32 = 0.0,
     ap_y1: f32 = 0.0,
-    energy_env: f32 = 1.0,
+    energy_env: f32 = 0.0,
     buf: [PLUCK_MAX_LEN]f32 = @splat(0.0),
 };
 
@@ -236,19 +277,23 @@ var g_pool_initialized: bool = false;
 
 // =========================================================================
 // Lock-Free Streaming Stereo PCM Ring (32768 stereo frames ~682ms @ 48kHz)
+// Dekker RT reader guard eliminates clear-vs-read data races with zero RT locks.
 // =========================================================================
 var g_stream_l: [STREAM_RING_FRAMES]f32 = @splat(0.0);
 var g_stream_r: [STREAM_RING_FRAMES]f32 = @splat(0.0);
+var g_stream_prod_lock: u32 align(64) = 0;
 var g_stream_write: usize align(64) = 0;
+var g_stream_discard_to: usize = 0;
+var g_stream_bus: u32 = @intFromEnum(AudioBus.music);
 var g_stream_read: usize align(64) = 0;
-var g_stream_bus: u32 align(64) = @intFromEnum(AudioBus.music);
+var g_stream_rt_reading: u32 = 0;
 // RT-only smooth 32-sample anti-click underrun fade state
 var g_stream_last_l: f32 = 0.0;
 var g_stream_last_r: f32 = 0.0;
 var g_stream_fade_rem: u32 = 0;
 
 // =========================================================================
-// Studio Real-Time Effects Rack State (Zero-Alloc, Denormal-Safe)
+// Studio Real-Time Effects Rack State (Zero-Alloc, Denormal-Safe, Cache-Line Grouped)
 // =========================================================================
 
 // 1. 3-Band Robert Bristow-Johnson Stereo Biquad EQ (120Hz Low-Shelf, 1kHz Peak, 6kHz High-Shelf)
@@ -265,10 +310,26 @@ const BiquadState = struct {
     z2: f32 = 0.0,
 };
 
-var g_eq_low_db_bits: u32 align(64) = 0;
-var g_eq_mid_db_bits: u32 align(64) = 0;
-var g_eq_high_db_bits: u32 align(64) = 0;
-var g_eq_version: u32 align(64) = 0;
+// All UI -> RT FX control atomics grouped into a single 64-byte cache line
+const FxControlParams = struct {
+    eq_low_db_bits: u32 = 0,
+    eq_mid_db_bits: u32 = 0,
+    eq_high_db_bits: u32 = 0,
+    eq_version: u32 = 0,
+    delay_samples: u32 = 12000, // 250ms default
+    delay_feedback_bits: u32 = 0, // 0.0 default
+    delay_wet_bits: u32 = 0, // 0.0 default (zero cost bypass)
+    rev_room_bits: u32 = @bitCast(@as(f32, 0.5)),
+    rev_damp_bits: u32 = @bitCast(@as(f32, 0.5)),
+    rev_wet_bits: u32 = 0, // 0.0 default (zero cost bypass)
+    comp_thresh_bits: u32 = 0, // 0.0 dB
+    comp_ratio_bits: u32 = @bitCast(@as(f32, 1.0)), // 1.0 = bypass
+    comp_attack_bits: u32 = @bitCast(@as(f32, 5.0)), // 5 ms
+    comp_release_bits: u32 = @bitCast(@as(f32, 80.0)), // 80 ms
+    comp_makeup_bits: u32 = 0, // 0.0 dB
+};
+var g_fx_ctrl: FxControlParams align(64) = .{};
+
 // RT-owned EQ state
 var g_eq_rt_version: u32 = 0;
 var g_eq_active: bool = false;
@@ -280,49 +341,53 @@ var g_eq_state_r: [3]BiquadState = @splat(.{});
 var g_delay_l: [DELAY_MAX_FRAMES]f32 = @splat(0.0);
 var g_delay_r: [DELAY_MAX_FRAMES]f32 = @splat(0.0);
 var g_delay_pos: usize = 0;
-var g_delay_samples: u32 align(64) = 12000; // 250ms default
-var g_delay_feedback_bits: u32 align(64) = 0; // 0.0 default
-var g_delay_wet_bits: u32 align(64) = 0; // 0.0 default (zero cost bypass)
+var g_delay_was_active: bool = false;
 
-// 3. Freeverb/Schroeder Algorithmic Stereo Reverb (4 parallel damped combs + 2 series allpass per channel)
+// 3. Freeverb/Schroeder Algorithmic Stereo Reverb (exact prime lengths packed into flat buffers)
 const REVERB_SPREAD = 25;
 const COMB_L_LEN = [4]usize{ 1217, 1399, 1559, 1759 };
 const COMB_R_LEN = [4]usize{ 1217 + REVERB_SPREAD, 1399 + REVERB_SPREAD, 1559 + REVERB_SPREAD, 1759 + REVERB_SPREAD };
 const ALLPASS_L_LEN = [2]usize{ 607, 479 };
 const ALLPASS_R_LEN = [2]usize{ 607 + REVERB_SPREAD, 479 + REVERB_SPREAD };
-const COMB_MAX_LEN = 1800;
-const ALLPASS_MAX_LEN = 640;
 
-var g_rev_comb_l: [4][COMB_MAX_LEN]f32 = @splat(@splat(0.0));
-var g_rev_comb_r: [4][COMB_MAX_LEN]f32 = @splat(@splat(0.0));
-var g_rev_comb_idx_l: [4]usize = @splat(0);
-var g_rev_comb_idx_r: [4]usize = @splat(0);
+const COMB_L_OFF = [4]usize{ 0, 1217, 1217 + 1399, 1217 + 1399 + 1559 };
+const COMB_L_TOTAL: usize = 1217 + 1399 + 1559 + 1759;
+const COMB_R_OFF = [4]usize{
+    COMB_L_TOTAL,
+    COMB_L_TOTAL + 1242,
+    COMB_L_TOTAL + 1242 + 1424,
+    COMB_L_TOTAL + 1242 + 1424 + 1584,
+};
+const COMB_TOTAL_LEN: usize = COMB_L_TOTAL + 1242 + 1424 + 1584 + 1784;
+
+const AP_L_OFF = [2]usize{ 0, 607 };
+const AP_L_TOTAL: usize = 607 + 479;
+const AP_R_OFF = [2]usize{ AP_L_TOTAL, AP_L_TOTAL + 632 };
+const AP_TOTAL_LEN: usize = AP_L_TOTAL + 632 + 504;
+
+var g_rev_comb_buf: [COMB_TOTAL_LEN]f32 = @splat(0.0);
+var g_rev_comb_idx_l: [4]u16 = @splat(0);
+var g_rev_comb_idx_r: [4]u16 = @splat(0);
 var g_rev_comb_store_l: [4]f32 = @splat(0.0);
 var g_rev_comb_store_r: [4]f32 = @splat(0.0);
 
-var g_rev_ap_l: [2][ALLPASS_MAX_LEN]f32 = @splat(@splat(0.0));
-var g_rev_ap_r: [2][ALLPASS_MAX_LEN]f32 = @splat(@splat(0.0));
-var g_rev_ap_idx_l: [2]usize = @splat(0);
-var g_rev_ap_idx_r: [2]usize = @splat(0);
+var g_rev_ap_buf: [AP_TOTAL_LEN]f32 = @splat(0.0);
+var g_rev_ap_idx_l: [2]u16 = @splat(0);
+var g_rev_ap_idx_r: [2]u16 = @splat(0);
+var g_rev_was_active: bool = false;
 
-var g_rev_room_bits: u32 align(64) = @bitCast(@as(f32, 0.5));
-var g_rev_damp_bits: u32 align(64) = @bitCast(@as(f32, 0.5));
-var g_rev_wet_bits: u32 align(64) = 0; // 0.0 default (zero cost bypass)
-
-// 4. Soft-Knee Dynamics Compressor / Limiter
-var g_comp_thresh_bits: u32 align(64) = 0; // 0.0 dB
-var g_comp_ratio_bits: u32 align(64) = @bitCast(@as(f32, 1.0)); // 1.0 = bypass
-var g_comp_attack_bits: u32 align(64) = @bitCast(@as(f32, 5.0)); // 5 ms
-var g_comp_release_bits: u32 align(64) = @bitCast(@as(f32, 80.0)); // 80 ms
-var g_comp_makeup_bits: u32 align(64) = 0; // 0.0 dB
-var g_comp_env: f32 = 0.0; // RT-owned smooth envelope follower
+// 4. Soft-Knee Dynamics Compressor / Limiter (RT-owned envelope follower)
+var g_comp_env: f32 = 0.0;
 
 // Lock-free real-time oscilloscope & stereo VU meter ring (audio -> 120Hz UI thread)
 var g_scope_l: [SCOPE_LEN]u32 = @splat(0);
 var g_scope_r: [SCOPE_LEN]u32 = @splat(0);
-var g_scope_write_idx: usize align(64) = 0;
-var g_peak_l_bits: u32 align(64) = 0;
-var g_peak_r_bits: u32 align(64) = 0;
+const ScopeMeta = struct {
+    write_idx: usize = 0,
+    peak_l_bits: u32 = 0,
+    peak_r_bits: u32 = 0,
+};
+var g_scope_meta: ScopeMeta align(64) = .{};
 
 // =========================================================================
 // DSP Math Utilities
@@ -414,7 +479,7 @@ fn initPluckVoice(slot: *PluckVoice, p: PluckParams) void {
     const frac: f32 = period - @floor(period);
 
     slot.active = 1;
-    slot.len = n;
+    slot.len = @intCast(n);
     slot.idx = 0;
     slot.pos = 0;
     slot.max_samples = @intFromFloat(SAMPLE_RATE * 6.0);
@@ -431,8 +496,9 @@ fn initPluckVoice(slot: *PluckVoice, p: PluckParams) void {
     const lp_alpha: f32 = 0.15 + 0.80 * p.brightness;
     var lp_state: f32 = 0.0;
     var dc_sum: f32 = 0.0;
+    const base_off: usize = p.noise_offset;
     for (0..n) |i| {
-        const raw = NOISE_TABLE[(p.noise_offset + i) & (NOISE_LEN - 1)];
+        const raw = NOISE_TABLE[(base_off + i) & (NOISE_LEN - 1)];
         lp_state += lp_alpha * (raw - lp_state);
         slot.buf[i] = lp_state;
         dc_sum += lp_state;
@@ -441,6 +507,17 @@ fn initPluckVoice(slot: *PluckVoice, p: PluckParams) void {
     for (0..n) |i| {
         slot.buf[i] = flushDenormal(slot.buf[i] - dc);
     }
+}
+
+fn clearReverbState() void {
+    @memset(&g_rev_comb_buf, 0.0);
+    g_rev_comb_idx_l = @splat(0);
+    g_rev_comb_idx_r = @splat(0);
+    g_rev_comb_store_l = @splat(0.0);
+    g_rev_comb_store_r = @splat(0.0);
+    @memset(&g_rev_ap_buf, 0.0);
+    g_rev_ap_idx_l = @splat(0);
+    g_rev_ap_idx_r = @splat(0);
 }
 
 fn drainCommands() void {
@@ -458,24 +535,13 @@ fn drainCommands() void {
                 @memset(&g_delay_l, 0.0);
                 @memset(&g_delay_r, 0.0);
                 g_delay_pos = 0;
+                g_delay_was_active = false;
                 for (0..3) |b| {
                     g_eq_state_l[b] = .{};
                     g_eq_state_r[b] = .{};
                 }
-                for (0..4) |c| {
-                    @memset(&g_rev_comb_l[c], 0.0);
-                    @memset(&g_rev_comb_r[c], 0.0);
-                    g_rev_comb_idx_l[c] = 0;
-                    g_rev_comb_idx_r[c] = 0;
-                    g_rev_comb_store_l[c] = 0.0;
-                    g_rev_comb_store_r[c] = 0.0;
-                }
-                for (0..2) |a| {
-                    @memset(&g_rev_ap_l[a], 0.0);
-                    @memset(&g_rev_ap_r[a], 0.0);
-                    g_rev_ap_idx_l[a] = 0;
-                    g_rev_ap_idx_r[a] = 0;
-                }
+                clearReverbState();
+                g_rev_was_active = false;
                 g_comp_env = 0.0;
                 g_stream_last_l = 0.0;
                 g_stream_last_r = 0.0;
@@ -484,8 +550,8 @@ fn drainCommands() void {
                     @atomicStore(u32, &g_scope_l[k], 0, .monotonic);
                     @atomicStore(u32, &g_scope_r[k], 0, .monotonic);
                 }
-                @atomicStore(u32, &g_peak_l_bits, 0, .monotonic);
-                @atomicStore(u32, &g_peak_r_bits, 0, .monotonic);
+                @atomicStore(u32, &g_scope_meta.peak_l_bits, 0, .monotonic);
+                @atomicStore(u32, &g_scope_meta.peak_r_bits, 0, .monotonic);
                 for (&g_buses) |*bus| {
                     @atomicStore(u32, &bus.peak_l_bits, 0, .monotonic);
                     @atomicStore(u32, &bus.peak_r_bits, 0, .monotonic);
@@ -526,7 +592,7 @@ fn drainCommands() void {
             },
             .release_sample => |rel| {
                 for (&g_voices) |*v| {
-                    if (v.active != 0 and v.mode == 7 and v.sample_index == rel.index and v.sample_gen == rel.gen) {
+                    if (v.active != 0 and v.mode == 7 and v.u.sample.index == rel.index and v.u.sample.gen == rel.gen) {
                         v.active = 0;
                     }
                 }
@@ -665,7 +731,7 @@ pub fn sampleLoadWav(wav_bytes: []const u8) SampleHandle {
 
     const dst_l = g_sample_pool_l[pool_off .. pool_off + out_frames];
     const dst_r = g_sample_pool_r[pool_off .. pool_off + out_frames];
-    const dec = codec.decodeWavToPlanar48k(wav_bytes, dst_l, dst_r) catch {
+    const dec = codec.decodeWavInfoToPlanar48k(wav_bytes, info, dst_l, dst_r) catch {
         freeExtentLocked(pool_off, out_frames);
         return INVALID_SAMPLE;
     };
@@ -680,6 +746,18 @@ pub fn sampleLoadWav(wav_bytes: []const u8) SampleHandle {
     };
     @atomicStore(u32, &g_sample_live_gen[slot_idx], gen, .release);
     return .{ .index = slot_idx, .gen = gen };
+}
+
+pub fn samplePoolFreeFrames() u32 {
+    lockSampleBank();
+    defer unlockSampleBank();
+    ensurePoolInitLocked();
+    reclaimPendingLocked();
+    var sum: u32 = 0;
+    for (0..g_free_extent_count) |i| {
+        sum += g_free_extents[i].len;
+    }
+    return sum;
 }
 
 pub fn sampleLoadPcm(interleaved: []const f32, frames: u32, channels: u32, sample_rate: u32) SampleHandle {
@@ -788,18 +866,20 @@ pub fn samplePlay(h: SampleHandle, bus: AudioBus, gain: f32, pan: f32, rate: f32
     const safe_rate = if (math.isFinite(rate) and rate > 0.0) @min(@as(f32, 4.0), @max(@as(f32, 0.25), rate)) else 1.0;
 
     var v = Voice{
+        .u = .{ .sample = .{
+            .pos = 0.0,
+            .rate_inc = @floatCast(safe_rate),
+            .pool_offset = pool_offset,
+            .frames = frames,
+            .gen = h.gen,
+            .index = @intCast(h.index),
+            .channels = @intCast(channels),
+            .loop = loop,
+        } },
         .active = 1,
         .mode = 7,
         .bus = @intCast(@intFromEnum(bus)),
         .body_gain = safe_gain,
-        .sample_index = h.index,
-        .sample_gen = h.gen,
-        .sample_pool_offset = pool_offset,
-        .sample_frames = frames,
-        .sample_channels = channels,
-        .sample_loop = loop,
-        .sample_pos = 0.0,
-        .sample_rate_inc = @floatCast(safe_rate),
     };
     if (channels == 1) {
         setPan(&v, pan);
@@ -834,14 +914,28 @@ pub fn getBusMeter(bus: AudioBus, out_peak_l: ?*f32, out_peak_r: ?*f32, out_rms_
 // =========================================================================
 // Lock-Free Streaming Stereo PCM Ring API
 // =========================================================================
+fn lockStreamProducer() void {
+    while (@atomicRmw(u32, &g_stream_prod_lock, .Xchg, 1, .acquire) != 0) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockStreamProducer() void {
+    @atomicStore(u32, &g_stream_prod_lock, 0, .release);
+}
+
 pub fn streamPush(interleaved_stereo: []const f32, frames: u32) u32 {
     if (frames == 0) return 0;
     const avail_in_frames: u32 = @intCast(@min(@as(usize, frames), interleaved_stereo.len / 2));
     if (avail_in_frames == 0) return 0;
 
+    lockStreamProducer();
+    defer unlockStreamProducer();
+
     const w = @atomicLoad(usize, &g_stream_write, .monotonic);
     const r = @atomicLoad(usize, &g_stream_read, .acquire);
-    const used = w -% r;
+    const diff: isize = @bitCast(w -% r);
+    const used: usize = if (diff <= 0) 0 else @intCast(diff);
     if (used >= STREAM_RING_FRAMES) return 0;
 
     const free_space = STREAM_RING_FRAMES - used;
@@ -856,15 +950,31 @@ pub fn streamPush(interleaved_stereo: []const f32, frames: u32) u32 {
 }
 
 pub fn streamQueuedFrames() u32 {
-    const w = @atomicLoad(usize, &g_stream_write, .acquire);
     const r = @atomicLoad(usize, &g_stream_read, .acquire);
-    const used = w -% r;
-    return @intCast(@min(used, STREAM_RING_FRAMES));
+    const d = @atomicLoad(usize, &g_stream_discard_to, .acquire);
+    const w = @atomicLoad(usize, &g_stream_write, .acquire);
+    const dr: isize = @bitCast(w -% r);
+    const dd: isize = @bitCast(w -% d);
+    const used_r: usize = if (dr <= 0) 0 else @intCast(dr);
+    const used_d: usize = if (dd <= 0) 0 else @intCast(dd);
+    const eff = @min(used_r, used_d);
+    return @intCast(@min(eff, STREAM_RING_FRAMES));
 }
 
 pub fn streamClear() void {
-    const w = @atomicLoad(usize, &g_stream_write, .acquire);
-    @atomicStore(usize, &g_stream_read, w, .release);
+    lockStreamProducer();
+    defer unlockStreamProducer();
+
+    const w = @atomicLoad(usize, &g_stream_write, .monotonic);
+    // Dekker step 1: publish logical discard watermark before checking RT reader
+    @atomicStore(usize, &g_stream_discard_to, w, .seq_cst);
+    // Dekker step 2: only reclaim read cursor directly if RT thread is not reading
+    if (@atomicLoad(u32, &g_stream_rt_reading, .seq_cst) == 0) {
+        const r = @atomicLoad(usize, &g_stream_read, .acquire);
+        if (r != w) {
+            _ = @cmpxchgStrong(usize, &g_stream_read, r, w, .acq_rel, .acquire);
+        }
+    }
 }
 
 pub fn streamSetBus(bus: AudioBus) void {
@@ -882,19 +992,19 @@ pub fn setEq(low_db: f32, mid_db: f32, high_db: f32) void {
     const l = clampFinite(low_db, -12.0, 12.0);
     const m = clampFinite(mid_db, -12.0, 12.0);
     const h = clampFinite(high_db, -12.0, 12.0);
-    @atomicStore(u32, &g_eq_low_db_bits, @bitCast(l), .monotonic);
-    @atomicStore(u32, &g_eq_mid_db_bits, @bitCast(m), .monotonic);
-    @atomicStore(u32, &g_eq_high_db_bits, @bitCast(h), .monotonic);
-    _ = @atomicRmw(u32, &g_eq_version, .Add, 1, .release);
+    @atomicStore(u32, &g_fx_ctrl.eq_low_db_bits, @bitCast(l), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.eq_mid_db_bits, @bitCast(m), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.eq_high_db_bits, @bitCast(h), .monotonic);
+    _ = @atomicRmw(u32, &g_fx_ctrl.eq_version, .Add, 1, .release);
 }
 
 pub fn setReverb(room_size: f32, damping: f32, wet: f32) void {
     const r = clampFinite(room_size, 0.0, 1.0);
     const d = clampFinite(damping, 0.0, 1.0);
     const w = clampFinite(wet, 0.0, 1.0);
-    @atomicStore(u32, &g_rev_room_bits, @bitCast(r), .monotonic);
-    @atomicStore(u32, &g_rev_damp_bits, @bitCast(d), .monotonic);
-    @atomicStore(u32, &g_rev_wet_bits, @bitCast(w), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.rev_room_bits, @bitCast(r), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.rev_damp_bits, @bitCast(d), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.rev_wet_bits, @bitCast(w), .monotonic);
 }
 
 pub fn setCompressor(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: f32, makeup_db: f32) void {
@@ -903,11 +1013,11 @@ pub fn setCompressor(threshold_db: f32, ratio: f32, attack_ms: f32, release_ms: 
     const atk = if (math.isFinite(attack_ms) and attack_ms > 0.0) @min(@as(f32, 200.0), @max(@as(f32, 0.1), attack_ms)) else 5.0;
     const rel = if (math.isFinite(release_ms) and release_ms > 0.0) @min(@as(f32, 2000.0), @max(@as(f32, 5.0), release_ms)) else 80.0;
     const mk = if (math.isFinite(makeup_db)) @min(@as(f32, 24.0), @max(@as(f32, -12.0), makeup_db)) else 0.0;
-    @atomicStore(u32, &g_comp_thresh_bits, @bitCast(th), .monotonic);
-    @atomicStore(u32, &g_comp_ratio_bits, @bitCast(ra), .monotonic);
-    @atomicStore(u32, &g_comp_attack_bits, @bitCast(atk), .monotonic);
-    @atomicStore(u32, &g_comp_release_bits, @bitCast(rel), .monotonic);
-    @atomicStore(u32, &g_comp_makeup_bits, @bitCast(mk), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.comp_thresh_bits, @bitCast(th), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.comp_ratio_bits, @bitCast(ra), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.comp_attack_bits, @bitCast(atk), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.comp_release_bits, @bitCast(rel), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.comp_makeup_bits, @bitCast(mk), .monotonic);
 }
 
 fn computeLowShelf(freq: f32, db_gain: f32) BiquadCoeffs {
@@ -971,15 +1081,21 @@ fn computeHighShelf(freq: f32, db_gain: f32) BiquadCoeffs {
 }
 
 fn refreshEqIfNeeded() void {
-    const ver = @atomicLoad(u32, &g_eq_version, .acquire);
+    const ver = @atomicLoad(u32, &g_fx_ctrl.eq_version, .acquire);
     if (ver == g_eq_rt_version) return;
     g_eq_rt_version = ver;
 
-    const low_db: f32 = @bitCast(@atomicLoad(u32, &g_eq_low_db_bits, .monotonic));
-    const mid_db: f32 = @bitCast(@atomicLoad(u32, &g_eq_mid_db_bits, .monotonic));
-    const high_db: f32 = @bitCast(@atomicLoad(u32, &g_eq_high_db_bits, .monotonic));
+    const low_db: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.eq_low_db_bits, .monotonic));
+    const mid_db: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.eq_mid_db_bits, .monotonic));
+    const high_db: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.eq_high_db_bits, .monotonic));
 
     if (@abs(low_db) < 0.01 and @abs(mid_db) < 0.01 and @abs(high_db) < 0.01) {
+        if (g_eq_active) {
+            for (0..3) |b| {
+                g_eq_state_l[b] = .{};
+                g_eq_state_r[b] = .{};
+            }
+        }
         g_eq_active = false;
         return;
     }
@@ -1000,40 +1116,34 @@ inline fn runBiquad(c: BiquadCoeffs, s: *BiquadState, x: f32) f32 {
 // =========================================================================
 // Filter & Pitch Setup Helpers
 // =========================================================================
-fn setupBandpass(v: *Voice, freq_in: f32, q_in: f32) void {
+fn setupBandpass(s: *SfxPayload, freq_in: f32, q_in: f32) void {
     const freq = if (math.isFinite(freq_in)) @min(14000.0, @max(60.0, freq_in)) else 1000.0;
     const q = if (math.isFinite(q_in)) @max(0.35, q_in) else 1.0;
     const w0 = 2.0 * math.pi * freq / SAMPLE_RATE;
     const alpha = @sin(w0) / (2.0 * q);
     const a0 = 1.0 + alpha;
-    v.b0 = alpha / a0;
-    v.b1 = 0.0;
-    v.b2 = -alpha / a0;
-    v.a1 = (-2.0 * @cos(w0)) / a0;
-    v.a2 = (1.0 - alpha) / a0;
-    v.x1 = 0;
-    v.x2 = 0;
-    v.y1 = 0;
-    v.y2 = 0;
+    s.b0 = alpha / a0;
+    s.b2 = -alpha / a0;
+    s.a1 = (-2.0 * @cos(w0)) / a0;
+    s.a2 = (1.0 - alpha) / a0;
+    s.x1 = 0;
+    s.x2 = 0;
+    s.y1 = 0;
+    s.y2 = 0;
 }
 
 /// Cytomic / Andy Simper 2-pole trapezoidal SVF lowpass (unconditionally stable up to Nyquist).
-fn setupSvfLowpass(v: *Voice, cutoff_hz: f32) void {
+fn computeSvfCoeffs(cutoff_hz: f32) struct { enabled: bool, a1: f32, a2: f32, a3: f32 } {
     if (!math.isFinite(cutoff_hz) or cutoff_hz <= 0.0) {
-        v.svf_enabled = false;
-        return;
+        return .{ .enabled = false, .a1 = 0.0, .a2 = 0.0, .a3 = 0.0 };
     }
     const fc = @min(18000.0, @max(30.0, cutoff_hz));
     const g = @tan(math.pi * fc / SAMPLE_RATE);
     const k: f32 = 1.41421356; // Butterworth Q = 0.7071
-    v.a1 = 1.0 / (1.0 + g * (g + k));
-    v.a2 = g * v.a1;
-    v.a3 = g * v.a2;
-    v.y1 = 0.0;
-    v.y2 = 0.0;
-    v.y1_r = 0.0;
-    v.y2_r = 0.0;
-    v.svf_enabled = true;
+    const a1 = 1.0 / (1.0 + g * (g + k));
+    const a2 = g * a1;
+    const a3 = g * a2;
+    return .{ .enabled = true, .a1 = a1, .a2 = a2, .a3 = a3 };
 }
 
 fn setPan(v: *Voice, pan_in: f32) void {
@@ -1063,19 +1173,19 @@ pub fn setDelay(delay_ms: f32, feedback: f32, wet: f32) void {
     const safe_fb: f32 = if (math.isFinite(feedback)) @min(0.85, @max(0.0, feedback)) else 0.0;
     const safe_wet: f32 = if (math.isFinite(wet)) @min(1.0, @max(0.0, wet)) else 0.0;
 
-    @atomicStore(u32, &g_delay_samples, clamped_samples, .monotonic);
-    @atomicStore(u32, &g_delay_feedback_bits, @bitCast(safe_fb), .monotonic);
-    @atomicStore(u32, &g_delay_wet_bits, @bitCast(safe_wet), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.delay_samples, clamped_samples, .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.delay_feedback_bits, @bitCast(safe_fb), .monotonic);
+    @atomicStore(u32, &g_fx_ctrl.delay_wet_bits, @bitCast(safe_wet), .monotonic);
 }
 
 pub fn readScope(out_samples: ?[]f32, out_peak_l: ?*f32, out_peak_r: ?*f32) u32 {
-    if (out_peak_l) |pl| pl.* = @bitCast(@atomicLoad(u32, &g_peak_l_bits, .monotonic));
-    if (out_peak_r) |pr| pr.* = @bitCast(@atomicLoad(u32, &g_peak_r_bits, .monotonic));
+    if (out_peak_l) |pl| pl.* = @bitCast(@atomicLoad(u32, &g_scope_meta.peak_l_bits, .monotonic));
+    if (out_peak_r) |pr| pr.* = @bitCast(@atomicLoad(u32, &g_scope_meta.peak_r_bits, .monotonic));
     const dst = out_samples orelse return 0;
     const n = @min(dst.len, SCOPE_LEN);
     if (n == 0) return 0;
 
-    const w = @atomicLoad(usize, &g_scope_write_idx, .acquire);
+    const w = @atomicLoad(usize, &g_scope_meta.write_idx, .acquire);
     const start = w -% n;
     for (0..n) |i| {
         const idx = (start +% i) & (SCOPE_LEN - 1);
@@ -1087,14 +1197,14 @@ pub fn readScope(out_samples: ?[]f32, out_peak_l: ?*f32, out_peak_r: ?*f32) u32 
 }
 
 pub fn readScopeStereo(out_l: ?[]f32, out_r: ?[]f32, out_peak_l: ?*f32, out_peak_r: ?*f32) u32 {
-    if (out_peak_l) |pl| pl.* = @bitCast(@atomicLoad(u32, &g_peak_l_bits, .monotonic));
-    if (out_peak_r) |pr| pr.* = @bitCast(@atomicLoad(u32, &g_peak_r_bits, .monotonic));
+    if (out_peak_l) |pl| pl.* = @bitCast(@atomicLoad(u32, &g_scope_meta.peak_l_bits, .monotonic));
+    if (out_peak_r) |pr| pr.* = @bitCast(@atomicLoad(u32, &g_scope_meta.peak_r_bits, .monotonic));
     const dst_l = out_l orelse return 0;
     const dst_r = out_r orelse return 0;
     const n = @min(@min(dst_l.len, dst_r.len), SCOPE_LEN);
     if (n == 0) return 0;
 
-    const w = @atomicLoad(usize, &g_scope_write_idx, .acquire);
+    const w = @atomicLoad(usize, &g_scope_meta.write_idx, .acquire);
     const start = w -% n;
     for (0..n) |i| {
         const idx = (start +% i) & (SCOPE_LEN - 1);
@@ -1114,46 +1224,55 @@ inline fn synthVoiceSample(v: *Voice) f32 {
 
     switch (v.mode) {
         0 => {
-            if (p < NOISE_LEN and v.noise_gain > 0.0001) {
-                const env = @exp(-pf * v.noise_decay);
-                const idx = (@as(usize, @intCast(p)) + v.noise_offset) & (NOISE_LEN - 1);
+            const d = &v.u.sfx;
+            if (p < NOISE_LEN and d.noise_gain > 0.0001) {
+                const env = flushDenormal(@exp(-pf * d.noise_decay));
+                const idx = (@as(usize, @intCast(p)) + @as(usize, d.noise_offset)) & (NOISE_LEN - 1);
                 const x0 = NOISE_TABLE[idx] * env;
-                const y0 = v.b0 * x0 + v.b1 * v.x1 + v.b2 * v.x2 - v.a1 * v.y1 - v.a2 * v.y2;
-                v.x2 = v.x1;
-                v.x1 = x0;
-                v.y2 = v.y1;
-                v.y1 = flushDenormal(y0);
-                s += v.y1 * v.noise_gain;
+                const y0 = d.b0 * x0 + d.b2 * d.x2 - d.a1 * d.y1 - d.a2 * d.y2;
+                d.x2 = d.x1;
+                d.x1 = x0;
+                d.y2 = d.y1;
+                d.y1 = flushDenormal(y0);
+                s += d.y1 * d.noise_gain;
             }
-            if (p < v.body_len and v.body_gain > 0.0001) {
-                const t = pf / @as(f32, @floatFromInt(v.body_len));
-                const freq = v.f_start * math.pow(f32, v.f_end / v.f_start, t);
-                v.phase += 2.0 * math.pi * freq / SAMPLE_RATE;
-                s += @sin(v.phase) * v.body_gain * @exp(-t * 5.0);
+            if (p < d.body_len and v.body_gain > 0.0001) {
+                const t = pf / @as(f32, @floatFromInt(d.body_len));
+                const freq = d.f_start * math.pow(f32, d.f_end / d.f_start, t);
+                d.phase += freq / SAMPLE_RATE;
+                if (d.phase >= 1.0) d.phase -= @floor(d.phase);
+                s += @sin(d.phase * (2.0 * math.pi)) * v.body_gain * flushDenormal(@exp(-t * 5.0));
             }
         },
         1 => {
+            const d = &v.u.sfx;
             const t = pf / @as(f32, @floatFromInt(v.total_samples));
-            const freq = v.f_start * math.pow(f32, v.f_end / v.f_start, t);
-            v.phase += freq / SAMPLE_RATE;
-            const ph = v.phase - @floor(v.phase);
-            const tri = 4.0 * @abs(ph - 0.5) - 1.0;
-            s += tri * v.body_gain * @exp(-t * 4.5);
+            const freq = d.f_start * math.pow(f32, d.f_end / d.f_start, t);
+            d.phase += freq / SAMPLE_RATE;
+            if (d.phase >= 1.0) d.phase -= @floor(d.phase);
+            const tri = 4.0 * @abs(d.phase - 0.5) - 1.0;
+            s += tri * v.body_gain * flushDenormal(@exp(-t * 4.5));
         },
         2 => {
+            const d = &v.u.sfx;
             const t = pf / @as(f32, @floatFromInt(v.total_samples));
-            const freq = v.f_start * math.pow(f32, v.f_end / v.f_start, t);
-            v.phase += 2.0 * math.pi * freq / SAMPLE_RATE;
+            const freq = if (d.f_start == d.f_end)
+                d.f_start
+            else
+                d.f_start * math.pow(f32, d.f_end / d.f_start, t);
+            d.phase += freq / SAMPLE_RATE;
+            if (d.phase >= 1.0) d.phase -= @floor(d.phase);
             const atk: f32 = if (t < 0.06) t / 0.06 else 1.0;
-            const rel = @exp(-t * 4.8);
-            s += @sin(v.phase) * v.body_gain * atk * rel;
+            const rel = flushDenormal(@exp(-t * 4.8));
+            s += @sin(d.phase * (2.0 * math.pi)) * v.body_gain * atk * rel;
         },
         4 => {
             // Polyphonic ADSR musical synthesizer voice with PolyBLEP + optional 2-pole SVF lowpass
-            const dt_ph = v.f_start / SAMPLE_RATE;
-            var ph = v.phase;
+            const d = &v.u.note;
+            const dt_ph = d.dt_ph;
+            var ph = d.phase;
             const osc: f32 = switch (v.wave) {
-                0 => @sin(ph * 2.0 * math.pi),
+                0 => @sin(ph * (2.0 * math.pi)),
                 1 => 4.0 * @abs(ph - 0.5) - 1.0,
                 2 => (2.0 * ph - 1.0) - polyBlep(ph, dt_ph),
                 else => blk: {
@@ -1164,110 +1283,109 @@ inline fn synthVoiceSample(v: *Voice) f32 {
             };
             ph += dt_ph;
             if (ph >= 1.0) ph -= @floor(ph);
-            v.phase = ph;
+            d.phase = ph;
 
             var env: f32 = 0.0;
-            if (p < v.gate_samples) {
-                if (p < v.atk_samples) {
-                    env = @as(f32, @floatFromInt(p + 1)) / @as(f32, @floatFromInt(v.atk_samples));
-                } else if (p < v.atk_samples + v.dec_samples) {
-                    const dp: f32 = @floatFromInt(p - v.atk_samples);
-                    const dt_dec = dp / @as(f32, @floatFromInt(v.dec_samples));
-                    env = 1.0 + (v.sustain_level - 1.0) * dt_dec;
+            if (p < d.gate_samples) {
+                if (p < d.atk_samples) {
+                    env = @as(f32, @floatFromInt(p + 1)) / @as(f32, @floatFromInt(d.atk_samples));
+                } else if (p < d.atk_samples + d.dec_samples) {
+                    const dp: f32 = @floatFromInt(p - d.atk_samples);
+                    const dt_dec = dp / @as(f32, @floatFromInt(d.dec_samples));
+                    env = 1.0 + (d.sustain_level - 1.0) * dt_dec;
                 } else {
-                    env = v.sustain_level;
+                    env = d.sustain_level;
                 }
-                v.env_rel_start = env;
+                d.env_rel_start = env;
             } else {
-                const rp: f32 = @floatFromInt(p - v.gate_samples);
-                const rt = @min(1.0, rp / @as(f32, @floatFromInt(v.rel_samples)));
+                const rp: f32 = @floatFromInt(p - d.gate_samples);
+                const rt = @min(1.0, rp / @as(f32, @floatFromInt(d.rel_samples)));
                 const inv = 1.0 - rt;
-                env = v.env_rel_start * inv * inv;
+                env = d.env_rel_start * inv * inv;
             }
 
             var sig = osc * env * v.body_gain;
-            if (v.svf_enabled) {
-                const v3 = sig - v.y2;
-                const v1 = v.a1 * v.y1 + v.a2 * v3;
-                const v2 = v.y2 + v.a2 * v.y1 + v.a3 * v3;
-                v.y1 = flushDenormal(2.0 * v1 - v.y1);
-                v.y2 = flushDenormal(2.0 * v2 - v.y2);
+            if (d.svf_enabled) {
+                const v3 = sig - d.y2;
+                const v1 = d.a1 * d.y1 + d.a2 * v3;
+                const v2 = d.y2 + d.a2 * d.y1 + d.a3 * v3;
+                d.y1 = flushDenormal(2.0 * v1 - d.y1);
+                d.y2 = flushDenormal(2.0 * v2 - d.y2);
                 sig = v2;
             }
             s = sig;
         },
         5 => {
             // 2-Operator FM Synth (Rhodes EP / DX7 bells / punchy FM bass)
-            const dt_car = v.f_start / SAMPLE_RATE;
-            const dt_mod = (v.f_start * v.mod_ratio) / SAMPLE_RATE;
-            var cp = v.phase;
-            var mp = v.phase2;
+            const d = &v.u.fm;
+            var cp = d.phase;
+            var mp = d.phase2;
 
             const atk: f32 = if (p < 144) @as(f32, @floatFromInt(p + 1)) / 144.0 else 1.0;
-            const car_env = atk * @exp(-pf * v.decay_inv);
-            const mod_env = @exp(-pf * v.mod_decay_inv);
+            const car_env = flushDenormal(atk * @exp(-pf * d.decay_inv));
+            const mod_env = flushDenormal(@exp(-pf * d.mod_decay_inv));
 
             // Smooth end-of-voice fade to avoid click
             const rem = v.total_samples - p;
             const tail: f32 = if (rem < 256) @as(f32, @floatFromInt(rem)) / 256.0 else 1.0;
 
-            const mod_sig = @sin(mp * 2.0 * math.pi) * v.mod_index * mod_env;
-            s = @sin(cp * 2.0 * math.pi + mod_sig) * car_env * tail * v.body_gain;
+            const mod_sig = @sin(mp * (2.0 * math.pi)) * d.mod_index * mod_env;
+            s = @sin(cp * (2.0 * math.pi) + mod_sig) * car_env * tail * v.body_gain;
 
-            cp += dt_car;
+            cp += d.dt_car;
             if (cp >= 1.0) cp -= @floor(cp);
-            mp += dt_mod;
+            mp += d.dt_mod;
             if (mp >= 1.0) mp -= @floor(mp);
-            v.phase = cp;
-            v.phase2 = mp;
+            d.phase = cp;
+            d.phase2 = mp;
         },
         else => {
+            const d = &v.u.sfx;
             const t = pf / @as(f32, @floatFromInt(v.total_samples));
             const env = @sin(t * math.pi);
-            const idx = (@as(usize, @intCast(p)) + v.noise_offset) & (NOISE_LEN - 1);
+            const idx = (@as(usize, @intCast(p)) + @as(usize, d.noise_offset)) & (NOISE_LEN - 1);
             const x0 = NOISE_TABLE[idx] * env;
-            const y0 = v.b0 * x0 + v.b1 * v.x1 + v.b2 * v.x2 - v.a1 * v.y1 - v.a2 * v.y2;
-            v.x2 = v.x1;
-            v.x1 = x0;
-            v.y2 = v.y1;
-            v.y1 = flushDenormal(y0);
-            s += v.y1 * v.noise_gain;
+            const y0 = d.b0 * x0 + d.b2 * d.x2 - d.a1 * d.y1 - d.a2 * d.y2;
+            d.x2 = d.x1;
+            d.x1 = x0;
+            d.y2 = d.y1;
+            d.y1 = flushDenormal(y0);
+            s += d.y1 * d.noise_gain;
         },
     }
-    return s;
+    return flushDenormal(s);
 }
 
 inline fn synthPadStereoSample(v: *Voice) struct { l: f32, r: f32 } {
     const p = v.pos;
-    const dt_c = v.f_start / SAMPLE_RATE;
-    const dt_lo = v.f_detune_lo / SAMPLE_RATE;
-    const dt_hi = v.f_detune_hi / SAMPLE_RATE;
+    const d = &v.u.pad;
 
-    const saw_c = (2.0 * v.phase - 1.0) - polyBlep(v.phase, dt_c);
-    const saw_lo = (2.0 * v.phase2 - 1.0) - polyBlep(v.phase2, dt_lo);
-    const saw_hi = (2.0 * v.phase3 - 1.0) - polyBlep(v.phase3, dt_hi);
+    const saw_c = (2.0 * d.phase - 1.0) - polyBlep(d.phase, d.dt_c);
+    const saw_lo = (2.0 * d.phase2 - 1.0) - polyBlep(d.phase2, d.dt_lo);
+    const saw_hi = (2.0 * d.phase3 - 1.0) - polyBlep(d.phase3, d.dt_hi);
 
-    v.phase += dt_c;
-    if (v.phase >= 1.0) v.phase -= @floor(v.phase);
-    v.phase2 += dt_lo;
-    if (v.phase2 >= 1.0) v.phase2 -= @floor(v.phase2);
-    v.phase3 += dt_hi;
-    if (v.phase3 >= 1.0) v.phase3 -= @floor(v.phase3);
+    d.phase += d.dt_c;
+    if (d.phase >= 1.0) d.phase -= @floor(d.phase);
+    d.phase2 += d.dt_lo;
+    if (d.phase2 >= 1.0) d.phase2 -= @floor(d.phase2);
+    d.phase3 += d.dt_hi;
+    if (d.phase3 >= 1.0) d.phase3 -= @floor(d.phase3);
 
     var env: f32 = 0.0;
-    if (p < v.gate_samples) {
-        if (p < v.atk_samples) {
-            const u = @as(f32, @floatFromInt(p + 1)) / @as(f32, @floatFromInt(v.atk_samples));
+    if (p < d.gate_samples) {
+        if (p < d.atk_samples) {
+            const u = @as(f32, @floatFromInt(p + 1)) / @as(f32, @floatFromInt(d.atk_samples));
             env = u * u * (3.0 - 2.0 * u); // Smoothstep attack
         } else {
             env = 1.0;
         }
-        v.env_rel_start = env;
+        d.env_rel_start = env;
     } else {
-        const rp: f32 = @floatFromInt(p - v.gate_samples);
-        const rt = @min(@as(f32, 1.0), rp / @as(f32, @floatFromInt(v.rel_samples)));
+        const rel_samples = @max(@as(i32, 1), v.total_samples - d.gate_samples);
+        const rp: f32 = @floatFromInt(p - d.gate_samples);
+        const rt = @min(@as(f32, 1.0), rp / @as(f32, @floatFromInt(rel_samples)));
         const inv = 1.0 - rt;
-        env = v.env_rel_start * inv * inv;
+        env = d.env_rel_start * inv * inv;
     }
 
     // Lush stereo spread across the 3 detuned sawtooth oscillators
@@ -1276,26 +1394,27 @@ inline fn synthPadStereoSample(v: *Voice) struct { l: f32, r: f32 } {
 
     var out_l = raw_l;
     var out_r = raw_r;
-    if (v.svf_enabled) {
-        const v3_l = raw_l - v.y2;
-        const v1_l = v.a1 * v.y1 + v.a2 * v3_l;
-        const v2_l = v.y2 + v.a2 * v.y1 + v.a3 * v3_l;
-        v.y1 = flushDenormal(2.0 * v1_l - v.y1);
-        v.y2 = flushDenormal(2.0 * v2_l - v.y2);
+    if (v.wave != 0) {
+        const v3_l = raw_l - d.y2;
+        const v1_l = d.a1 * d.y1 + d.a2 * v3_l;
+        const v2_l = d.y2 + d.a2 * d.y1 + d.a3 * v3_l;
+        d.y1 = flushDenormal(2.0 * v1_l - d.y1);
+        d.y2 = flushDenormal(2.0 * v2_l - d.y2);
         out_l = v2_l;
 
-        const v3_r = raw_r - v.y2_r;
-        const v1_r = v.a1 * v.y1_r + v.a2 * v3_r;
-        const v2_r = v.y2_r + v.a2 * v.y1_r + v.a3 * v3_r;
-        v.y1_r = flushDenormal(2.0 * v1_r - v.y1_r);
-        v.y2_r = flushDenormal(2.0 * v2_r - v.y2_r);
+        const v3_r = raw_r - d.y2_r;
+        const v1_r = d.a1 * d.y1_r + d.a2 * v3_r;
+        const v2_r = d.y2_r + d.a2 * d.y1_r + d.a3 * v3_r;
+        d.y1_r = flushDenormal(2.0 * v1_r - d.y1_r);
+        d.y2_r = flushDenormal(2.0 * v2_r - d.y2_r);
         out_r = v2_r;
     }
-    return .{ .l = out_l, .r = out_r };
+    return .{ .l = flushDenormal(out_l), .r = flushDenormal(out_r) };
 }
 
 fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
-    const idx = v.sample_index;
+    const sp = &v.u.sample;
+    const idx: usize = sp.index;
     if (idx >= MAX_SAMPLES) {
         v.active = 0;
         return;
@@ -1305,42 +1424,42 @@ fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
     _ = @atomicRmw(u32, &g_sample_readers[idx], .Add, 1, .seq_cst);
     defer _ = @atomicRmw(u32, &g_sample_readers[idx], .Sub, 1, .release);
 
-    if (@atomicLoad(u32, &g_sample_live_gen[idx], .seq_cst) != v.sample_gen) {
+    if (@atomicLoad(u32, &g_sample_live_gen[idx], .seq_cst) != sp.gen) {
         v.active = 0;
         return;
     }
 
-    const n_frames: usize = v.sample_frames;
-    if (n_frames == 0) {
+    const n_frames: usize = sp.frames;
+    const off: usize = sp.pool_offset;
+    if (n_frames == 0 or off >= SAMPLE_POOL_FRAMES or n_frames > SAMPLE_POOL_FRAMES - off) {
         v.active = 0;
         return;
     }
-    const off: usize = v.sample_pool_offset;
     const src_l = g_sample_pool_l[off .. off + n_frames];
     const src_r = g_sample_pool_r[off .. off + n_frames];
     const n_frames_f: f64 = @floatFromInt(n_frames);
     const gl = v.gain_l * v.body_gain;
     const gr = v.gain_r * v.body_gain;
-    const is_stereo = v.sample_channels >= 2;
+    const is_stereo = sp.channels >= 2;
 
     for (0..dst_l.len) |k| {
-        if (v.sample_pos >= n_frames_f) {
-            if (v.sample_loop) {
-                v.sample_pos = @mod(v.sample_pos, n_frames_f);
+        if (sp.pos >= n_frames_f) {
+            if (sp.loop) {
+                sp.pos = @mod(sp.pos, n_frames_f);
             } else {
                 v.active = 0;
                 break;
             }
         }
 
-        const base_f = @floor(v.sample_pos);
+        const base_f = @floor(sp.pos);
         const idx0: usize = @min(n_frames - 1, @as(usize, @intFromFloat(base_f)));
-        const frac: f32 = @floatCast(v.sample_pos - base_f);
+        const frac: f32 = @floatCast(sp.pos - base_f);
 
         var idx_m1: usize = undefined;
         var idx1: usize = undefined;
         var idx2: usize = undefined;
-        if (v.sample_loop) {
+        if (sp.loop) {
             idx_m1 = if (idx0 == 0) n_frames - 1 else idx0 - 1;
             idx1 = if (idx0 + 1 < n_frames) idx0 + 1 else 0;
             idx2 = (idx0 + 2) % n_frames;
@@ -1360,12 +1479,16 @@ fn renderSampleVoiceChunk(v: *Voice, dst_l: []f32, dst_r: []f32) void {
             dst_r[k] += sl * gr;
         }
 
-        v.sample_pos += v.sample_rate_inc;
+        sp.pos += sp.rate_inc;
     }
 }
 
 fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
-    const n = pv.len;
+    const n: usize = pv.len;
+    if (n < 2 or n > PLUCK_MAX_LEN) {
+        pv.active = 0;
+        return;
+    }
     const w0 = pv.bright_w;
     const w1 = 1.0 - w0;
     for (0..dst_l.len) |k| {
@@ -1373,8 +1496,8 @@ fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
             pv.active = 0;
             break;
         }
-        const idx0 = pv.idx;
-        const idx1 = if (idx0 + 1 < n) idx0 + 1 else 0;
+        const idx0: usize = pv.idx;
+        const idx1: usize = if (idx0 + 1 < n) idx0 + 1 else 0;
         const cur = pv.buf[idx0];
         const nxt = pv.buf[idx1];
 
@@ -1385,7 +1508,7 @@ fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
         pv.ap_y1 = tuned;
         pv.buf[idx0] = clampFinite(tuned, -4.0, 4.0);
 
-        pv.idx = idx1;
+        pv.idx = @intCast(idx1);
         pv.pos += 1;
 
         dst_l[k] += cur * pv.gain_l;
@@ -1401,40 +1524,52 @@ fn renderPluckVoiceChunk(pv: *PluckVoice, dst_l: []f32, dst_r: []f32) void {
 
 fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
     const n = dst_l.len;
-    const r = @atomicLoad(usize, &g_stream_read, .monotonic);
+
+    // Dekker RT reader guard: prevents streamClear() from freeing slots while we read!
+    @atomicStore(u32, &g_stream_rt_reading, 1, .seq_cst);
+    defer @atomicStore(u32, &g_stream_rt_reading, 0, .release);
+
+    var r = @atomicLoad(usize, &g_stream_read, .acquire);
+    const d = @atomicLoad(usize, &g_stream_discard_to, .seq_cst);
     const w = @atomicLoad(usize, &g_stream_write, .acquire);
-    const avail = w -% r;
+
+    const dr: isize = @bitCast(w -% r);
+    const dd: isize = @bitCast(w -% d);
+    const used_r: usize = if (dr <= 0) 0 else @intCast(dr);
+    const used_d: usize = if (dd <= 0) 0 else @intCast(dd);
+
+    var avail = used_r;
+    var was_cleared = false;
+    if (used_d < used_r) {
+        r = d;
+        avail = used_d;
+        was_cleared = true;
+    }
+
     const take = @min(n, @min(avail, STREAM_RING_FRAMES));
 
-    var local_l: [128]f32 = undefined;
-    var local_r: [128]f32 = undefined;
-
+    // Direct single-pass mix into target bus (zero intermediate stack buffer!)
     if (take > 0) {
         for (0..take) |k| {
             const idx = (r +% k) & (STREAM_RING_FRAMES - 1);
-            local_l[k] = g_stream_l[idx];
-            local_r[k] = g_stream_r[idx];
+            dst_l[k] += g_stream_l[idx];
+            dst_r[k] += g_stream_r[idx];
         }
-        // CAS advance read cursor so concurrent streamClear() stays 100% race-free
-        if (@cmpxchgStrong(usize, &g_stream_read, r, r +% take, .acq_rel, .acquire) == null) {
-            for (0..take) |k| {
-                dst_l[k] += local_l[k];
-                dst_r[k] += local_r[k];
-            }
-            g_stream_last_l = local_l[take - 1];
-            g_stream_last_r = local_r[take - 1];
-            g_stream_fade_rem = if (take < n and (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6)) 32 else 0;
-        } else {
-            // Cleared concurrently: smoothly fade from previous sample
-            if (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6) {
-                g_stream_fade_rem = 32;
-            }
+        const last_idx = (r +% (take - 1)) & (STREAM_RING_FRAMES - 1);
+        g_stream_last_l = g_stream_l[last_idx];
+        g_stream_last_r = g_stream_r[last_idx];
+        @atomicStore(usize, &g_stream_read, r +% take, .release);
+        g_stream_fade_rem = if (take < n and (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6)) 32 else 0;
+    } else {
+        if (was_cleared) {
+            @atomicStore(usize, &g_stream_read, r, .release);
         }
-    } else if (g_stream_fade_rem == 0 and (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6)) {
-        g_stream_fade_rem = 32;
+        if (g_stream_fade_rem == 0 and (@abs(g_stream_last_l) > 1.0e-6 or @abs(g_stream_last_r) > 1.0e-6)) {
+            g_stream_fade_rem = 32;
+        }
     }
 
-    // Smooth 32-sample anti-click fade on underrun
+    // Smooth 32-sample anti-click fade on underrun or concurrent streamClear()
     if (take < n and g_stream_fade_rem > 0) {
         for (take..n) |k| {
             if (g_stream_fade_rem == 0) {
@@ -1455,13 +1590,13 @@ fn renderStreamChunk(dst_l: []f32, dst_r: []f32) void {
 }
 
 fn pushScopeTap(out_l: []const f32, out_r: ?[]const f32, frames: usize, peak_l: f32, peak_r: f32) void {
-    @atomicStore(u32, &g_peak_l_bits, @bitCast(peak_l), .monotonic);
-    @atomicStore(u32, &g_peak_r_bits, @bitCast(peak_r), .monotonic);
+    @atomicStore(u32, &g_scope_meta.peak_l_bits, @bitCast(peak_l), .monotonic);
+    @atomicStore(u32, &g_scope_meta.peak_r_bits, @bitCast(peak_r), .monotonic);
 
     if (frames == 0) return;
     const tail_n = @min(frames, SCOPE_LEN);
     const src_off = frames - tail_n;
-    var w = @atomicLoad(usize, &g_scope_write_idx, .monotonic);
+    var w = @atomicLoad(usize, &g_scope_meta.write_idx, .monotonic);
     for (0..tail_n) |k| {
         const idx = (w +% k) & (SCOPE_LEN - 1);
         const sl = out_l[src_off + k];
@@ -1470,7 +1605,7 @@ fn pushScopeTap(out_l: []const f32, out_r: ?[]const f32, frames: usize, peak_l: 
         @atomicStore(u32, &g_scope_r[idx], @bitCast(sr), .monotonic);
     }
     w +%= tail_n;
-    @atomicStore(usize, &g_scope_write_idx, w, .release);
+    @atomicStore(usize, &g_scope_meta.write_idx, w, .release);
 }
 
 // =========================================================================
@@ -1497,23 +1632,34 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
     refreshEqIfNeeded();
 
     const master_gain: f32 = @bitCast(@atomicLoad(u32, &g_master_gain_bits, .monotonic));
-    const delay_wet: f32 = @bitCast(@atomicLoad(u32, &g_delay_wet_bits, .monotonic));
-    const delay_fb: f32 = @bitCast(@atomicLoad(u32, &g_delay_feedback_bits, .monotonic));
-    const delay_samp: usize = @min(DELAY_MAX_FRAMES - 1, @max(1, @as(usize, @atomicLoad(u32, &g_delay_samples, .monotonic))));
+    const delay_wet: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.delay_wet_bits, .monotonic));
+    const delay_fb: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.delay_feedback_bits, .monotonic));
+    const delay_samp: usize = @min(DELAY_MAX_FRAMES - 1, @max(1, @as(usize, @atomicLoad(u32, &g_fx_ctrl.delay_samples, .monotonic))));
+    if (delay_wet <= 0.0001 and g_delay_was_active) {
+        @memset(&g_delay_l, 0.0);
+        @memset(&g_delay_r, 0.0);
+        g_delay_pos = 0;
+        g_delay_was_active = false;
+    }
 
-    const rev_wet: f32 = @bitCast(@atomicLoad(u32, &g_rev_wet_bits, .monotonic));
-    const rev_room: f32 = @bitCast(@atomicLoad(u32, &g_rev_room_bits, .monotonic));
-    const rev_damp: f32 = @bitCast(@atomicLoad(u32, &g_rev_damp_bits, .monotonic));
+    const rev_wet: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.rev_wet_bits, .monotonic));
+    const rev_room: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.rev_room_bits, .monotonic));
+    const rev_damp: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.rev_damp_bits, .monotonic));
     const rev_fb: f32 = 0.70 + rev_room * 0.28;
     const rev_damp1: f32 = rev_damp * 0.65;
     const rev_damp2: f32 = 1.0 - rev_damp1;
+    if (rev_wet <= 0.0001 and g_rev_was_active) {
+        clearReverbState();
+        g_rev_was_active = false;
+    }
 
-    const comp_thresh: f32 = @bitCast(@atomicLoad(u32, &g_comp_thresh_bits, .monotonic));
-    const comp_ratio: f32 = @bitCast(@atomicLoad(u32, &g_comp_ratio_bits, .monotonic));
-    const comp_atk_ms: f32 = @bitCast(@atomicLoad(u32, &g_comp_attack_bits, .monotonic));
-    const comp_rel_ms: f32 = @bitCast(@atomicLoad(u32, &g_comp_release_bits, .monotonic));
-    const comp_makeup: f32 = @bitCast(@atomicLoad(u32, &g_comp_makeup_bits, .monotonic));
+    const comp_thresh: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.comp_thresh_bits, .monotonic));
+    const comp_ratio: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.comp_ratio_bits, .monotonic));
+    const comp_atk_ms: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.comp_attack_bits, .monotonic));
+    const comp_rel_ms: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.comp_release_bits, .monotonic));
+    const comp_makeup: f32 = @bitCast(@atomicLoad(u32, &g_fx_ctrl.comp_makeup_bits, .monotonic));
     const comp_enabled = (comp_ratio > 1.001) or (@abs(comp_makeup) >= 0.01);
+    if (!comp_enabled) g_comp_env = 0.0;
     const comp_atk_c: f32 = if (comp_enabled) @exp(-1.0 / (comp_atk_ms * 0.001 * SAMPLE_RATE)) else 0.0;
     const comp_rel_c: f32 = if (comp_enabled) @exp(-1.0 / (comp_rel_ms * 0.001 * SAMPLE_RATE)) else 0.0;
     const comp_slope: f32 = (1.0 / comp_ratio) - 1.0;
@@ -1680,6 +1826,7 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
 
         // 6. Studio FX Stage B: Stereo Ping-Pong Delay (zero cost when wet <= 0.0001)
         if (delay_wet > 0.0001) {
+            g_delay_was_active = true;
             const dry = 1.0 - delay_wet;
             var pos = g_delay_pos;
             if (out_r != null) {
@@ -1704,12 +1851,12 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                     const read_idx = if (pos >= delay_samp) pos - delay_samp else pos + DELAY_MAX_FRAMES - delay_samp;
                     const tap_l = flushDenormal(g_delay_l[read_idx]);
                     const tap_r = flushDenormal(g_delay_r[read_idx]);
-                    const in_l = flushDenormal(bus_l[0][k]);
+                    const in_m = flushDenormal(0.5 * (bus_l[0][k] + bus_r[0][k]));
 
-                    g_delay_l[pos] = clampFinite(in_l + tap_r * delay_fb, -4.0, 4.0);
-                    g_delay_r[pos] = clampFinite(in_l + tap_l * delay_fb, -4.0, 4.0);
+                    g_delay_l[pos] = clampFinite(in_m + tap_r * delay_fb, -4.0, 4.0);
+                    g_delay_r[pos] = clampFinite(in_m + tap_l * delay_fb, -4.0, 4.0);
 
-                    bus_l[0][k] = in_l * dry + 0.5 * (tap_l + tap_r) * delay_wet;
+                    bus_l[0][k] = in_m * dry + 0.5 * (tap_l + tap_r) * delay_wet;
                     bus_r[0][k] = bus_l[0][k];
 
                     pos += 1;
@@ -1721,6 +1868,7 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
 
         // 7. Studio FX Stage C: Freeverb/Schroeder Stereo Reverb (zero cost when wet <= 0.0001)
         if (rev_wet > 0.0001) {
+            g_rev_was_active = true;
             const dry = 1.0 - rev_wet;
             for (0..blk_n) |k| {
                 const in_l = flushDenormal(bus_l[0][k]);
@@ -1731,34 +1879,34 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                 var acc_l: f32 = 0.0;
                 var acc_r: f32 = 0.0;
                 inline for (0..4) |c| {
-                    const il = g_rev_comb_idx_l[c];
-                    const ol = flushDenormal(g_rev_comb_l[c][il]);
+                    const il: usize = g_rev_comb_idx_l[c];
+                    const ol = flushDenormal(g_rev_comb_buf[COMB_L_OFF[c] + il]);
                     g_rev_comb_store_l[c] = flushDenormal(ol * rev_damp2 + g_rev_comb_store_l[c] * rev_damp1);
-                    g_rev_comb_l[c][il] = clampFinite(tank_l + g_rev_comb_store_l[c] * rev_fb, -4.0, 4.0);
-                    g_rev_comb_idx_l[c] = if (il + 1 < COMB_L_LEN[c]) il + 1 else 0;
+                    g_rev_comb_buf[COMB_L_OFF[c] + il] = clampFinite(tank_l + g_rev_comb_store_l[c] * rev_fb, -4.0, 4.0);
+                    g_rev_comb_idx_l[c] = @intCast(if (il + 1 < COMB_L_LEN[c]) il + 1 else 0);
                     acc_l += ol;
 
-                    const ir = g_rev_comb_idx_r[c];
-                    const or_s = flushDenormal(g_rev_comb_r[c][ir]);
+                    const ir: usize = g_rev_comb_idx_r[c];
+                    const or_s = flushDenormal(g_rev_comb_buf[COMB_R_OFF[c] + ir]);
                     g_rev_comb_store_r[c] = flushDenormal(or_s * rev_damp2 + g_rev_comb_store_r[c] * rev_damp1);
-                    g_rev_comb_r[c][ir] = clampFinite(tank_r + g_rev_comb_store_r[c] * rev_fb, -4.0, 4.0);
-                    g_rev_comb_idx_r[c] = if (ir + 1 < COMB_R_LEN[c]) ir + 1 else 0;
+                    g_rev_comb_buf[COMB_R_OFF[c] + ir] = clampFinite(tank_r + g_rev_comb_store_r[c] * rev_fb, -4.0, 4.0);
+                    g_rev_comb_idx_r[c] = @intCast(if (ir + 1 < COMB_R_LEN[c]) ir + 1 else 0);
                     acc_r += or_s;
                 }
 
                 // 2 series Schroeder allpass diffusers per channel
                 inline for (0..2) |a| {
-                    const ial = g_rev_ap_idx_l[a];
-                    const bufl = flushDenormal(g_rev_ap_l[a][ial]);
-                    g_rev_ap_l[a][ial] = clampFinite(acc_l + bufl * 0.5, -4.0, 4.0);
+                    const ial: usize = g_rev_ap_idx_l[a];
+                    const bufl = flushDenormal(g_rev_ap_buf[AP_L_OFF[a] + ial]);
+                    g_rev_ap_buf[AP_L_OFF[a] + ial] = clampFinite(acc_l + bufl * 0.5, -4.0, 4.0);
                     acc_l = bufl - acc_l;
-                    g_rev_ap_idx_l[a] = if (ial + 1 < ALLPASS_L_LEN[a]) ial + 1 else 0;
+                    g_rev_ap_idx_l[a] = @intCast(if (ial + 1 < ALLPASS_L_LEN[a]) ial + 1 else 0);
 
-                    const iar = g_rev_ap_idx_r[a];
-                    const bufr = flushDenormal(g_rev_ap_r[a][iar]);
-                    g_rev_ap_r[a][iar] = clampFinite(acc_r + bufr * 0.5, -4.0, 4.0);
+                    const iar: usize = g_rev_ap_idx_r[a];
+                    const bufr = flushDenormal(g_rev_ap_buf[AP_R_OFF[a] + iar]);
+                    g_rev_ap_buf[AP_R_OFF[a] + iar] = clampFinite(acc_r + bufr * 0.5, -4.0, 4.0);
                     acc_r = bufr - acc_r;
-                    g_rev_ap_idx_r[a] = if (iar + 1 < ALLPASS_R_LEN[a]) iar + 1 else 0;
+                    g_rev_ap_idx_r[a] = @intCast(if (iar + 1 < ALLPASS_R_LEN[a]) iar + 1 else 0);
                 }
 
                 bus_l[0][k] = in_l * dry + acc_l * rev_wet;
@@ -1822,17 +1970,20 @@ pub fn renderOffline(out_l: []f32, out_r: ?[]f32) void {
                 b_sum2_r[0] += cr * cr;
             }
         } else {
+            const half_v: Vec4 = @splat(0.5);
             while (k + 4 <= blk_n) : (k += 4) {
-                const cl = fastTanh4(bus_l[0][k..][0..4].*);
-                out_l[offset + k ..][0..4].* = cl;
-                b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cl)));
-                b_sum2_l[0] += @reduce(.Add, cl * cl);
+                const ml: Vec4 = bus_l[0][k..][0..4].*;
+                const mr: Vec4 = bus_r[0][k..][0..4].*;
+                const cm = fastTanh4((ml + mr) * half_v);
+                out_l[offset + k ..][0..4].* = cm;
+                b_peak_l[0] = @max(b_peak_l[0], @reduce(.Max, @abs(cm)));
+                b_sum2_l[0] += @reduce(.Add, cm * cm);
             }
             while (k < blk_n) : (k += 1) {
-                const cl = fastTanh1(bus_l[0][k]);
-                out_l[offset + k] = cl;
-                b_peak_l[0] = @max(b_peak_l[0], @abs(cl));
-                b_sum2_l[0] += cl * cl;
+                const cm = fastTanh1(0.5 * (bus_l[0][k] + bus_r[0][k]));
+                out_l[offset + k] = cm;
+                b_peak_l[0] = @max(b_peak_l[0], @abs(cm));
+                b_sum2_l[0] += cm * cm;
             }
             b_peak_r[0] = b_peak_l[0];
             b_sum2_r[0] = b_sum2_l[0];
@@ -1873,7 +2024,7 @@ pub fn playPluck(midi_note: f32, damping: f32, brightness: f32, pan: f32, gain: 
         .brightness = safe_bright,
         .gain_l = @cos(ang) * safe_gain,
         .gain_r = @sin(ang) * safe_gain,
-        .noise_offset = nextRand() & (NOISE_LEN - 1),
+        .noise_offset = @intCast(nextRand() & (NOISE_LEN - 1)),
     } });
 }
 
@@ -1887,20 +2038,21 @@ pub fn playFm(midi_note: f32, mod_ratio: f32, mod_index: f32, decay_s: f32, pan:
 
     const dur_s = @min(@as(f32, 12.0), safe_decay * 5.0);
     var v = Voice{
+        .u = .{ .fm = .{
+            .dt_car = freq / SAMPLE_RATE,
+            .dt_mod = (freq * safe_ratio) / SAMPLE_RATE,
+            .phase = 0.0,
+            .phase2 = 0.0,
+            .mod_index = safe_index,
+            .decay_inv = 1.0 / (SAMPLE_RATE * safe_decay),
+            .mod_decay_inv = 1.0 / (SAMPLE_RATE * safe_decay * 0.6),
+        } },
         .active = 1,
         .mode = 5,
         .bus = @intFromEnum(AudioBus.music),
         .pos = 0,
         .total_samples = @max(256, @as(i32, @intFromFloat(SAMPLE_RATE * dur_s))),
-        .f_start = freq,
-        .f_end = freq,
         .body_gain = safe_gain,
-        .phase = 0.0,
-        .phase2 = 0.0,
-        .mod_ratio = safe_ratio,
-        .mod_index = safe_index,
-        .decay_inv = 1.0 / (SAMPLE_RATE * safe_decay),
-        .mod_decay_inv = 1.0 / (SAMPLE_RATE * safe_decay * 0.6),
     };
     setPan(&v, pan);
     pushCmd(.{ .play = v });
@@ -1923,29 +2075,33 @@ pub fn playPad(midi_note: f32, detune_cents: f32, cutoff_hz: f32, attack_s: f32,
     const det_mul = @exp2(safe_detune / 1200.0);
     const r1 = nextRand();
     const r2 = nextRand();
+    const svf = computeSvfCoeffs(safe_cutoff);
     var v = Voice{
+        .u = .{ .pad = .{
+            .dt_c = freq / SAMPLE_RATE,
+            .dt_lo = (freq / det_mul) / SAMPLE_RATE,
+            .dt_hi = (freq * det_mul) / SAMPLE_RATE,
+            .phase = 0.0,
+            .phase2 = @as(f32, @floatFromInt(r1 & 0xFFFF)) / 65536.0,
+            .phase3 = @as(f32, @floatFromInt(r2 & 0xFFFF)) / 65536.0,
+            .atk_samples = atk_samples,
+            .gate_samples = gate_samples,
+            .env_rel_start = 1.0,
+            .a1 = svf.a1,
+            .a2 = svf.a2,
+            .a3 = svf.a3,
+        } },
         .active = 1,
         .mode = 6,
+        .wave = if (svf.enabled) 1 else 0,
         .bus = @intFromEnum(AudioBus.music),
         .pos = 0,
         .total_samples = gate_samples + rel_samples,
-        .f_start = freq,
-        .f_end = freq,
-        .f_detune_lo = freq / det_mul,
-        .f_detune_hi = freq * det_mul,
         .body_gain = safe_gain,
-        .phase = 0.0,
-        .phase2 = @as(f32, @floatFromInt(r1 & 0xFFFF)) / 65536.0,
-        .phase3 = @as(f32, @floatFromInt(r2 & 0xFFFF)) / 65536.0,
-        .atk_samples = atk_samples,
-        .gate_samples = gate_samples,
-        .rel_samples = rel_samples,
-        .env_rel_start = 1.0,
     };
     const bal = stereoBalance(pan);
     v.gain_l = bal.l;
     v.gain_r = bal.r;
-    setupSvfLowpass(&v, safe_cutoff);
     pushCmd(.{ .play = v });
 }
 
@@ -2037,6 +2193,10 @@ export fn mf_audio_sample_info(h: SampleHandle, out_frames: ?*u32, out_channels:
     return sampleInfo(h, out_frames, out_channels);
 }
 
+export fn mf_audio_sample_pool_free_frames() u32 {
+    return samplePoolFreeFrames();
+}
+
 export fn mf_audio_generate_demo_wav(out_buf: ?[*]u8, cap: usize, out_len: ?*usize) bool {
     if (out_len) |lp| lp.* = codec.DEMO_WAV_BYTES;
     const dst = out_buf orelse return false;
@@ -2117,8 +2277,23 @@ pub fn playNote(
     const dec_s: i32 = @max(1, @as(i32, @intFromFloat(SAMPLE_RATE * safe_dec)));
     const gate_s: i32 = @max(1, @as(i32, @intFromFloat(SAMPLE_RATE * safe_hold)));
     const rel_s: i32 = @max(1, @as(i32, @intFromFloat(SAMPLE_RATE * safe_rel)));
+    const svf = computeSvfCoeffs(cutoff_hz);
 
     var v = Voice{
+        .u = .{ .note = .{
+            .dt_ph = freq / SAMPLE_RATE,
+            .phase = 0.0,
+            .atk_samples = atk_s,
+            .dec_samples = dec_s,
+            .gate_samples = gate_s,
+            .rel_samples = rel_s,
+            .sustain_level = safe_sus,
+            .env_rel_start = safe_sus,
+            .a1 = svf.a1,
+            .a2 = svf.a2,
+            .a3 = svf.a3,
+            .svf_enabled = svf.enabled,
+        } },
         .active = 1,
         .mode = 4,
         .wave = @intCast(@intFromEnum(wave)),
@@ -2126,19 +2301,9 @@ pub fn playNote(
         .delay_samples = 0,
         .pos = 0,
         .total_samples = gate_s + rel_s,
-        .f_start = freq,
-        .f_end = freq,
         .body_gain = safe_gain,
-        .phase = 0.0,
-        .atk_samples = atk_s,
-        .dec_samples = dec_s,
-        .gate_samples = gate_s,
-        .rel_samples = rel_s,
-        .sustain_level = safe_sus,
-        .env_rel_start = safe_sus,
     };
     setPan(&v, pan);
-    setupSvfLowpass(&v, cutoff_hz);
     pushCmd(.{ .play = v });
 }
 
@@ -2166,20 +2331,22 @@ export fn mf_audio_play_tone(f_start: f32, f_end: f32, dur: f32, gain: f32, pan:
     const safe_dur = if (math.isFinite(dur)) @min(30.0, @max(0.01, dur)) else 0.1;
     const safe_delay = if (math.isFinite(delay) and delay > 0.0) @min(10.0, delay) else 0.0;
     const safe_fs = if (math.isFinite(f_start)) @min(20000.0, @max(30.0, f_start)) else 440.0;
-    const safe_fe = if (math.isFinite(f_end) and f_end > 30.0) @min(20000.0, f_end) else safe_fs;
+    const safe_fe = if (math.isFinite(f_end) and f_end > 0.0) @min(20000.0, @max(30.0, f_end)) else safe_fs;
     const safe_gain = if (math.isFinite(gain)) @min(4.0, @max(0.0, gain)) else 0.0;
 
     var v = Voice{
+        .u = .{ .sfx = .{
+            .f_start = safe_fs,
+            .f_end = safe_fe,
+            .phase = 0.0,
+        } },
         .active = 1,
         .mode = 2,
         .bus = @intFromEnum(AudioBus.sfx),
         .delay_samples = @intFromFloat(SAMPLE_RATE * safe_delay),
         .pos = 0,
         .total_samples = @intFromFloat(SAMPLE_RATE * safe_dur),
-        .f_start = safe_fs,
-        .f_end = safe_fe,
         .body_gain = safe_gain,
-        .phase = 0.0,
     };
     setPan(&v, pan);
     pushCmd(.{ .play = v });
@@ -2189,94 +2356,97 @@ pub fn play(preset: SfxPreset, pitch_in: f32, pan: f32) void {
     if (mf_audio_is_muted()) return;
     const pitch = if (math.isFinite(pitch_in)) @min(2.5, @max(0.4, pitch_in)) else 1.0;
     if (preset == .success_chime) {
+        const base_pan = clampFinite(pan, -1.0, 1.0);
         const notes = [_]f32{ 523.25, 659.25, 783.99 };
         for (notes, 0..) |n, idx| {
-            const p: f32 = (@as(f32, @floatFromInt(idx)) - 1.0) * 0.25;
+            const p: f32 = clampFinite(base_pan + (@as(f32, @floatFromInt(idx)) - 1.0) * 0.25, -1.0, 1.0);
             mf_audio_play_tone(n * pitch, n * pitch, 0.24, 0.14, p, @as(f32, @floatFromInt(idx)) * 0.07);
         }
         return;
     }
     var v = Voice{
+        .u = .{ .sfx = .{
+            .noise_offset = @intCast(nextRand() & (NOISE_LEN - 1)),
+        } },
         .active = 1,
         .bus = @intFromEnum(AudioBus.sfx),
         .delay_samples = 0,
         .pos = 0,
-        .phase = 0.0,
-        .noise_offset = nextRand() & (NOISE_LEN - 1),
     };
     setPan(&v, pan);
+    const s = &v.u.sfx;
 
     switch (preset) {
         .tactile => {
             v.mode = 0;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.052);
-            v.body_len = @intFromFloat(SAMPLE_RATE * 0.044);
-            v.noise_decay = 1.0 / (SAMPLE_RATE * 0.0085);
-            setupBandpass(&v, 1560.0 * pitch, 1.4);
-            v.noise_gain = 0.24;
-            v.f_start = 210.0 * pitch;
-            v.f_end = v.f_start * 0.48;
+            s.body_len = @intFromFloat(SAMPLE_RATE * 0.044);
+            s.noise_decay = 1.0 / (SAMPLE_RATE * 0.0085);
+            setupBandpass(s, 1560.0 * pitch, 1.4);
+            s.noise_gain = 0.24;
+            s.f_start = 210.0 * pitch;
+            s.f_end = s.f_start * 0.48;
             v.body_gain = 0.12;
         },
         .clicky => {
             v.mode = 0;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.046);
-            v.body_len = @intFromFloat(SAMPLE_RATE * 0.036);
-            v.noise_decay = 1.0 / (SAMPLE_RATE * 0.0065);
-            setupBandpass(&v, 3200.0 * pitch, 2.5);
-            v.noise_gain = 0.28;
-            v.f_start = 275.0 * pitch;
-            v.f_end = v.f_start * 0.48;
+            s.body_len = @intFromFloat(SAMPLE_RATE * 0.036);
+            s.noise_decay = 1.0 / (SAMPLE_RATE * 0.0065);
+            setupBandpass(s, 3200.0 * pitch, 2.5);
+            s.noise_gain = 0.28;
+            s.f_start = 275.0 * pitch;
+            s.f_end = s.f_start * 0.48;
             v.body_gain = 0.11;
         },
         .linear => {
             v.mode = 0;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.048);
-            v.body_len = @intFromFloat(SAMPLE_RATE * 0.040);
-            v.noise_decay = 1.0 / (SAMPLE_RATE * 0.009);
-            setupBandpass(&v, 1020.0 * pitch, 1.0);
-            v.noise_gain = 0.15;
-            v.f_start = 170.0 * pitch;
-            v.f_end = v.f_start * 0.48;
+            s.body_len = @intFromFloat(SAMPLE_RATE * 0.040);
+            s.noise_decay = 1.0 / (SAMPLE_RATE * 0.009);
+            setupBandpass(s, 1020.0 * pitch, 1.0);
+            s.noise_gain = 0.15;
+            s.f_start = 170.0 * pitch;
+            s.f_end = s.f_start * 0.48;
             v.body_gain = 0.10;
         },
         .ui_tick => {
             v.mode = 0;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.022);
-            v.body_len = @intFromFloat(SAMPLE_RATE * 0.018);
-            v.noise_decay = 1.0 / (SAMPLE_RATE * 0.004);
-            setupBandpass(&v, 2400.0 * pitch, 2.2);
-            v.noise_gain = 0.12;
-            v.f_start = 620.0 * pitch;
-            v.f_end = 420.0 * pitch;
+            s.body_len = @intFromFloat(SAMPLE_RATE * 0.018);
+            s.noise_decay = 1.0 / (SAMPLE_RATE * 0.004);
+            setupBandpass(s, 2400.0 * pitch, 2.2);
+            s.noise_gain = 0.12;
+            s.f_start = 620.0 * pitch;
+            s.f_end = 420.0 * pitch;
             v.body_gain = 0.08;
         },
         .toggle_on => {
             v.mode = 2;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.065);
-            v.f_start = 420.0 * pitch;
-            v.f_end = 680.0 * pitch;
+            s.f_start = 420.0 * pitch;
+            s.f_end = 680.0 * pitch;
             v.body_gain = 0.12;
         },
         .toggle_off => {
             v.mode = 2;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.065);
-            v.f_start = 580.0 * pitch;
-            v.f_end = 360.0 * pitch;
+            s.f_start = 580.0 * pitch;
+            s.f_end = 360.0 * pitch;
             v.body_gain = 0.11;
         },
         .error_thud => {
             v.mode = 1;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.095);
-            v.f_start = 148.0 * pitch;
-            v.f_end = 68.0 * pitch;
+            s.f_start = 148.0 * pitch;
+            s.f_end = 68.0 * pitch;
             v.body_gain = 0.16;
         },
         .swoosh => {
             v.mode = 3;
             v.total_samples = @intFromFloat(SAMPLE_RATE * 0.14);
-            setupBandpass(&v, 950.0 * pitch, 1.2);
-            v.noise_gain = 0.16;
+            setupBandpass(s, 950.0 * pitch, 1.2);
+            s.noise_gain = 0.16;
         },
         .success_chime => unreachable,
     }
@@ -2865,5 +3035,56 @@ test "Regression: Audio invalid enum, NaN/Inf params, and concurrent play + samp
         }
     }
     trigger_thread.join();
+    resetTestDefaults();
+}
+
+test "Regression: compact Voice layout, concurrent streamClear+push+render Dekker safety & mono downmix" {
+    resetTestDefaults();
+
+    // 1. Compact memory layout checks
+    try std.testing.expect(@sizeOf(Voice) <= 96);
+    try std.testing.expectEqual(@as(usize, 1536), PLUCK_MAX_LEN);
+    try std.testing.expectEqual(@as(u32, SAMPLE_POOL_FRAMES), samplePoolFreeFrames());
+
+    // 2. Mono offline render downmixes stereo right-panned voice instead of dropping R channel
+    mf_audio_set_master_gain(1.0);
+    mf_audio_play_tone(440.0, 440.0, 0.05, 0.5, 1.0, 0.0);
+    var mono: [1024]f32 = undefined;
+    renderOffline(&mono, null);
+    var mono_e: f32 = 0.0;
+    for (mono) |s| mono_e += s * s;
+    try std.testing.expect(mono_e > 0.01);
+
+    // 3. Concurrent streamPush + streamClear + renderOffline Dekker race stress
+    resetTestDefaults();
+    var done: u32 = 0;
+    const prod = try std.Thread.spawn(.{}, struct {
+        fn run(flag: *u32) void {
+            var pkt: [128]f32 = undefined;
+            for (0..64) |i| {
+                pkt[i * 2] = 0.35;
+                pkt[i * 2 + 1] = -0.35;
+            }
+            for (0..400) |k| {
+                _ = streamPush(&pkt, 64);
+                if (k % 17 == 0) streamClear();
+                _ = streamQueuedFrames();
+            }
+            @atomicStore(u32, flag, 1, .release);
+        }
+    }.run, .{&done});
+
+    var bl: [128]f32 = undefined;
+    var br: [128]f32 = undefined;
+    while (@atomicLoad(u32, &done, .acquire) == 0) {
+        renderOffline(&bl, &br);
+        for (bl, br) |sl, sr| {
+            try std.testing.expect(math.isFinite(sl) and math.isFinite(sr));
+            try std.testing.expect(@abs(sl) <= 1.0 and @abs(sr) <= 1.0);
+        }
+    }
+    prod.join();
+    streamClear();
+    try std.testing.expectEqual(@as(u32, 0), streamQueuedFrames());
     resetTestDefaults();
 }

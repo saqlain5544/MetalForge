@@ -140,53 +140,59 @@ pub fn alphaBlendBatch(src: []const Color4, dst: []Color4, premultiply_src: bool
     if (n == 0) return;
 
     const one: Vec4 = @splat(1.0);
-    const rgb_mask: Vec4 = .{ 1.0, 1.0, 1.0, 0.0 };
-    const a_mask: Vec4 = .{ 0.0, 0.0, 0.0, 1.0 };
-
     var i: usize = 0;
-    while (i + 4 <= n) : (i += 4) {
-        inline for (0..4) |k| {
-            const sv = clampUnitVec4(src[i + k].toVec());
-            const dv = clampUnitVec4(dst[i + k].toVec());
-            const sa: Vec4 = @splat(sv[3]);
-            const s_eff = if (premultiply_src)
-                sv * (sa * rgb_mask + a_mask)
-            else
-                sv;
-            const inv_a = one - sa;
-            const res = clampUnitVec4(s_eff + dv * inv_a);
-            dst[i + k] = Color4.fromVec(res);
+
+    if (premultiply_src) {
+        while (i + 4 <= n) : (i += 4) {
+            inline for (0..4) |k| {
+                const sv = clampUnitVec4(src[i + k].toVec());
+                const dv = clampUnitVec4(dst[i + k].toVec());
+                const a = sv[3];
+                const sa: Vec4 = @splat(a);
+                const s_eff = sv * Vec4{ a, a, a, 1.0 };
+                dst[i + k] = Color4.fromVec(clampUnitVec4(@mulAdd(Vec4, dv, one - sa, s_eff)));
+            }
         }
-    }
-    while (i < n) : (i += 1) {
-        const sv = clampUnitVec4(src[i].toVec());
-        const dv = clampUnitVec4(dst[i].toVec());
-        const sa: Vec4 = @splat(sv[3]);
-        const s_eff = if (premultiply_src)
-            sv * (sa * rgb_mask + a_mask)
-        else
-            sv;
-        const inv_a = one - sa;
-        dst[i] = Color4.fromVec(clampUnitVec4(s_eff + dv * inv_a));
+        while (i < n) : (i += 1) {
+            const sv = clampUnitVec4(src[i].toVec());
+            const dv = clampUnitVec4(dst[i].toVec());
+            const a = sv[3];
+            const sa: Vec4 = @splat(a);
+            const s_eff = sv * Vec4{ a, a, a, 1.0 };
+            dst[i] = Color4.fromVec(clampUnitVec4(@mulAdd(Vec4, dv, one - sa, s_eff)));
+        }
+    } else {
+        while (i + 4 <= n) : (i += 4) {
+            inline for (0..4) |k| {
+                const sv = clampUnitVec4(src[i + k].toVec());
+                const dv = clampUnitVec4(dst[i + k].toVec());
+                const sa: Vec4 = @splat(sv[3]);
+                dst[i + k] = Color4.fromVec(clampUnitVec4(@mulAdd(Vec4, dv, one - sa, sv)));
+            }
+        }
+        while (i < n) : (i += 1) {
+            const sv = clampUnitVec4(src[i].toVec());
+            const dv = clampUnitVec4(dst[i].toVec());
+            const sa: Vec4 = @splat(sv[3]);
+            dst[i] = Color4.fromVec(clampUnitVec4(@mulAdd(Vec4, dv, one - sa, sv)));
+        }
     }
 }
 
 /// 4-wide NEON batch premultiplication (`rgb *= a`) in-place.
 pub fn premultiplyBatch(colors: []Color4) void {
-    const rgb_mask: Vec4 = .{ 1.0, 1.0, 1.0, 0.0 };
-    const a_mask: Vec4 = .{ 0.0, 0.0, 0.0, 1.0 };
     var i: usize = 0;
     while (i + 4 <= colors.len) : (i += 4) {
         inline for (0..4) |k| {
             const v = clampUnitVec4(colors[i + k].toVec());
-            const av: Vec4 = @splat(v[3]);
-            colors[i + k] = Color4.fromVec(v * (av * rgb_mask + a_mask));
+            const a = v[3];
+            colors[i + k] = Color4.fromVec(v * Vec4{ a, a, a, 1.0 });
         }
     }
     while (i < colors.len) : (i += 1) {
         const v = clampUnitVec4(colors[i].toVec());
-        const av: Vec4 = @splat(v[3]);
-        colors[i] = Color4.fromVec(v * (av * rgb_mask + a_mask));
+        const a = v[3];
+        colors[i] = Color4.fromVec(v * Vec4{ a, a, a, 1.0 });
     }
 }
 
@@ -308,8 +314,8 @@ pub fn hitTestFirst(rects: []const Rect, px: f32, py: f32) i32 {
     return -1;
 }
 
-/// 8-wide unrolled NEON (2x `@Vector(4, f32)`) finite min/max scan for instant chart/sparkline scaling.
-/// Skips NaN/Inf lanes branchlessly; returns `false` if no finite samples exist.
+/// 16-wide unrolled NEON (4x `@Vector(4, f32)`) finite min/max scan for instant chart/sparkline scaling.
+/// Skips NaN/Inf lanes branchlessly; returns `null` if no finite samples exist.
 pub fn minmaxF32(data: []const f32) ?struct { min: f32, max: f32 } {
     if (data.len == 0) return null;
 
@@ -321,17 +327,29 @@ pub fn minmaxF32(data: []const f32) ?struct { min: f32, max: f32 } {
     var vmax0 = neg_inf;
     var vmin1 = pos_inf;
     var vmax1 = neg_inf;
+    var vmin2 = pos_inf;
+    var vmax2 = neg_inf;
+    var vmin3 = pos_inf;
+    var vmax3 = neg_inf;
 
     var i: usize = 0;
-    while (i + 8 <= data.len) : (i += 8) {
+    while (i + 16 <= data.len) : (i += 16) {
         const v0: Vec4 = data[i..][0..4].*;
         const v1: Vec4 = data[i + 4 ..][0..4].*;
+        const v2: Vec4 = data[i + 8 ..][0..4].*;
+        const v3: Vec4 = data[i + 12 ..][0..4].*;
         const fin0 = @abs(v0) <= max_f;
         const fin1 = @abs(v1) <= max_f;
+        const fin2 = @abs(v2) <= max_f;
+        const fin3 = @abs(v3) <= max_f;
         vmin0 = @min(vmin0, @select(f32, fin0, v0, pos_inf));
         vmax0 = @max(vmax0, @select(f32, fin0, v0, neg_inf));
         vmin1 = @min(vmin1, @select(f32, fin1, v1, pos_inf));
         vmax1 = @max(vmax1, @select(f32, fin1, v1, neg_inf));
+        vmin2 = @min(vmin2, @select(f32, fin2, v2, pos_inf));
+        vmax2 = @max(vmax2, @select(f32, fin2, v2, neg_inf));
+        vmin3 = @min(vmin3, @select(f32, fin3, v3, pos_inf));
+        vmax3 = @max(vmax3, @select(f32, fin3, v3, neg_inf));
     }
     while (i + 4 <= data.len) : (i += 4) {
         const v0: Vec4 = data[i..][0..4].*;
@@ -340,8 +358,8 @@ pub fn minmaxF32(data: []const f32) ?struct { min: f32, max: f32 } {
         vmax0 = @max(vmax0, @select(f32, fin0, v0, neg_inf));
     }
 
-    var lo = @reduce(.Min, @min(vmin0, vmin1));
-    var hi = @reduce(.Max, @max(vmax0, vmax1));
+    var lo = @reduce(.Min, @min(@min(vmin0, vmin1), @min(vmin2, vmin3)));
+    var hi = @reduce(.Max, @max(@max(vmax0, vmax1), @max(vmax2, vmax3)));
 
     while (i < data.len) : (i += 1) {
         const v = data[i];
@@ -409,33 +427,31 @@ pub fn dot4(a: *const [4]f32, b: *const [4]f32) f32 {
     return @reduce(.Add, va * vb);
 }
 
-/// Arbitrarily sized 8-wide unrolled NEON dot product.
+/// Arbitrarily sized 16-wide 4-accumulator FMA NEON dot product.
 pub fn dotF32(a: []const f32, b: []const f32) f32 {
     const n = @min(a.len, b.len);
     var acc0: Vec4 = @splat(0.0);
     var acc1: Vec4 = @splat(0.0);
+    var acc2: Vec4 = @splat(0.0);
+    var acc3: Vec4 = @splat(0.0);
     var i: usize = 0;
-    while (i + 8 <= n) : (i += 8) {
-        const a0: Vec4 = a[i..][0..4].*;
-        const b0: Vec4 = b[i..][0..4].*;
-        const a1: Vec4 = a[i + 4 ..][0..4].*;
-        const b1: Vec4 = b[i + 4 ..][0..4].*;
-        acc0 += a0 * b0;
-        acc1 += a1 * b1;
+    while (i + 16 <= n) : (i += 16) {
+        acc0 = @mulAdd(Vec4, a[i..][0..4].*, b[i..][0..4].*, acc0);
+        acc1 = @mulAdd(Vec4, a[i + 4 ..][0..4].*, b[i + 4 ..][0..4].*, acc1);
+        acc2 = @mulAdd(Vec4, a[i + 8 ..][0..4].*, b[i + 8 ..][0..4].*, acc2);
+        acc3 = @mulAdd(Vec4, a[i + 12 ..][0..4].*, b[i + 12 ..][0..4].*, acc3);
     }
     while (i + 4 <= n) : (i += 4) {
-        const a0: Vec4 = a[i..][0..4].*;
-        const b0: Vec4 = b[i..][0..4].*;
-        acc0 += a0 * b0;
+        acc0 = @mulAdd(Vec4, a[i..][0..4].*, b[i..][0..4].*, acc0);
     }
-    var sum = @reduce(.Add, acc0 + acc1);
+    var sum = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
     while (i < n) : (i += 1) {
-        sum += a[i] * b[i];
+        sum = @mulAdd(f32, a[i], b[i], sum);
     }
     return sum;
 }
 
-/// 8-wide unrolled NEON batch linear interpolation: `out[i] = a[i] + (b[i] - a[i]) * t`.
+/// 8-wide unrolled FMA NEON batch linear interpolation: `out[i] = a[i] + (b[i] - a[i]) * t`.
 pub fn lerpBatch(a: []const f32, b: []const f32, out: []f32, t_in: f32) void {
     const n = @min(a.len, @min(b.len, out.len));
     if (n == 0) return;
@@ -448,16 +464,16 @@ pub fn lerpBatch(a: []const f32, b: []const f32, out: []f32, t_in: f32) void {
         const b0: Vec4 = b[i..][0..4].*;
         const a1: Vec4 = a[i + 4 ..][0..4].*;
         const b1: Vec4 = b[i + 4 ..][0..4].*;
-        out[i..][0..4].* = a0 + (b0 - a0) * tv;
-        out[i + 4 ..][0..4].* = a1 + (b1 - a1) * tv;
+        out[i..][0..4].* = @mulAdd(Vec4, b0 - a0, tv, a0);
+        out[i + 4 ..][0..4].* = @mulAdd(Vec4, b1 - a1, tv, a1);
     }
     while (i + 4 <= n) : (i += 4) {
         const a0: Vec4 = a[i..][0..4].*;
         const b0: Vec4 = b[i..][0..4].*;
-        out[i..][0..4].* = a0 + (b0 - a0) * tv;
+        out[i..][0..4].* = @mulAdd(Vec4, b0 - a0, tv, a0);
     }
     while (i < n) : (i += 1) {
-        out[i] = a[i] + (b[i] - a[i]) * t;
+        out[i] = @mulAdd(f32, b[i] - a[i], t, a[i]);
     }
 }
 

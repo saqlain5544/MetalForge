@@ -21,9 +21,12 @@ static double now_ms(void) {
 }
 
 int main(void) {
-    /* 1. NULL / OOM / Boundary safety */
+    /* 1. NULL / OOM / Boundary safety & ABI checks */
+    _Static_assert(sizeof(MfBracketMatch) == 12, "MfBracketMatch must be tightly packed 12 bytes");
+    CHECK(mf_textbuf_struct_size() > 0 && mf_textbuf_struct_size() < 100000, "compact TextBuffer struct size");
     CHECK(mf_textbuf_create(0) == NULL, "zero-capacity create rejected");
-    CHECK(mf_textbuf_len(NULL) == 0, "len(NULL) == 0");
+    CHECK(mf_textbuf_len(NULL) == 0 && mf_textbuf_is_empty(NULL), "len/is_empty(NULL) safe");
+    CHECK(mf_textbuf_remaining_capacity(NULL) == 0, "remaining_capacity(NULL) == 0");
     CHECK(mf_textbuf_line_count(NULL) == 0, "line_count(NULL) == 0");
     CHECK(!mf_textbuf_insert(NULL, "a", 1), "insert(NULL) returns false");
     CHECK(!mf_textbuf_undo(NULL) && !mf_textbuf_redo(NULL), "undo/redo(NULL) safe");
@@ -174,7 +177,15 @@ int main(void) {
     CHECK(tc >= 5 && bc && toks[0].kind == MF_TOK_KEYWORD, "C_OBJC @interface + open block comment");
     const char *objc2 = "comment end */ #define X 1";
     tc = mf_syntax_tokenize_line(MF_LANG_C_OBJC, objc2, strlen(objc2), bc, toks, 64, &bc);
-    CHECK(tc >= 2 && !bc && toks[0].kind == MF_TOK_COMMENT, "C_OBJC close block comment");
+    CHECK(tc >= 4 && !bc && toks[0].kind == MF_TOK_COMMENT && toks[1].kind == MF_TOK_PREPROC,
+          "C_OBJC close block comment followed by #define");
+
+    const char *cif = "#if a < b && c > d";
+    tc = mf_syntax_tokenize_line(MF_LANG_C_OBJC, cif, strlen(cif), false, toks, 64, &bc);
+    CHECK(tc >= 4 && toks[0].kind == MF_TOK_PREPROC, "C_OBJC #if preproc");
+    for (uint32_t k = 0; k < tc; k++) {
+        CHECK(toks[k].kind != MF_TOK_STRING, "#if angle brackets not treated as header string");
+    }
 
     const char *jline = "{\"version\": 3.0, \"ok\": true, \"lang\": \"zig\"}";
     tc = mf_syntax_tokenize_line(MF_LANG_JSON, jline, strlen(jline), false, toks, 64, &bc);
@@ -184,6 +195,25 @@ int main(void) {
     const char *md1 = "# Title Heading";
     tc = mf_syntax_tokenize_line(MF_LANG_MARKDOWN, md1, strlen(md1), false, toks, 64, &bc);
     CHECK(tc == 1 && toks[0].kind == MF_TOK_HEADING, "Markdown heading classified");
+
+    const char *md_snake = "snake_case_name **** _italic_";
+    tc = mf_syntax_tokenize_line(MF_LANG_MARKDOWN, md_snake, strlen(md_snake), false, toks, 64, &bc);
+    CHECK(tc == 2 && toks[0].kind == MF_TOK_PLAIN && toks[1].kind == MF_TOK_EMPHASIS,
+          "Markdown preserves snake_case & empty **** as plain while highlighting _italic_");
+
+    /* Invalid UTF-8 continuation bytes & bracket fallback regression via C-ABI */
+    MfTextBuffer *reg = mf_textbuf_create(1024);
+    CHECK(reg != NULL && mf_textbuf_is_empty(reg) && mf_textbuf_remaining_capacity(reg) == 1024, "helpers on empty buf");
+    char bad_utf8[300];
+    memset(bad_utf8, 0x80, sizeof(bad_utf8));
+    bad_utf8[0] = 'A';
+    CHECK(mf_textbuf_set_text(reg, bad_utf8, sizeof(bad_utf8)), "set invalid UTF-8 bytes");
+    mf_textbuf_set_cursor(reg, 200, false);
+    CHECK(mf_textbuf_cursor_byte(reg) <= 200, "set_cursor on invalid UTF-8 continuation bytes never underflows");
+    CHECK(mf_textbuf_set_text(reg, "(ab)(", 5), "set bracket fallback test");
+    MfBracketMatch bm_fb = mf_textbuf_match_bracket(reg, 4);
+    CHECK(bm_fb.found && bm_fb.open_byte == 0 && bm_fb.close_byte == 3, "match_bracket falls back from unmatched '(' to ')'");
+    mf_textbuf_destroy(reg);
 
     const char *pl = "Plain text line";
     tc = mf_syntax_tokenize_line(MF_LANG_PLAIN, pl, strlen(pl), false, toks, 64, &bc);

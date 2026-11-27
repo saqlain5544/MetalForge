@@ -365,12 +365,204 @@ static void test_benchmark_and_leaks(void) {
     CHECK(ms.current_bytes == 0);
 }
 
+/* =========================================================================
+ * 5. Memory Utilization, Pool Lifecycle, HTML/Query/Event/Key Regressions
+ * ========================================================================= */
+static void on_clear_dom_click(MfDom *dom, MfDomEvent *e, void *ud) {
+    (void)e;
+    int *fired = (int *)ud;
+    (*fired)++;
+    mf_dom_clear(dom);
+}
+
+static void test_memory_and_dom_regressions(void) {
+    /* 5A. Dramatic memory reduction (< 768 KB vs 15.44 MB before!) */
+    size_t base_dom_bytes = mf_dom_memory_bytes(NULL);
+    CHECK(base_dom_bytes < 768u * 1024u);
+
+    MfDom *dom = mf_dom_create();
+    CHECK(dom != NULL);
+    CHECK(mf_dom_memory_bytes(dom) == base_dom_bytes);
+    CHECK(mf_dom_live_node_count(dom) == 0);
+
+    /* 5B. HTML parser edge cases: DOCTYPE, </STYLE>, &apos;, numeric entities, stray close tag, comments */
+    const char *html =
+        "<!DOCTYPE html>\n"
+        "<STYLE>\n"
+        "  .box { display: grid; grid-template-columns: 1fr; padding: 12px; gap: 6px; }\n"
+        "  .hidden { display: none; }\n"
+        "</STYLE>\n"
+        "<div id='root' class='box'>\n"
+        "  <h1 id='h'>Hello <!-- gap --> world &apos;&#65;&#x2605;</h1>\n"
+        "  <p id='after-stray'></span>Kept inside root</p>\n"
+        "  <button id='b1' class='tab active'>B1</button>\n"
+        "  <button id='b-hid' class='tab hidden'>Hidden</button>\n"
+        "  <input id='inp' placeholder='Say &apos;hi&apos;' />\n"
+        "  <slider id='sl' min='0' max='100' step='10' value='30' style='width: 200px;' />\n"
+        "  <scroll id='outer' style='height: 90px;'>\n"
+        "    <scroll id='inner' style='height: 60px;'>\n"
+        "      <div style='height: 120px;'>Inner tall</div>\n"
+        "    </scroll>\n"
+        "    <div style='height: 240px;'>Outer tall</div>\n"
+        "  </scroll>\n"
+        "</div>\n";
+
+    uint32_t root = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, html);
+    CHECK(root != MF_DOM_INVALID);
+    CHECK(mf_dom_live_node_count(dom) >= 9);
+    mf_dom_update_and_layout(dom, 640.0f, 480.0f, 1.0f / 60.0f);
+
+    /* Introspection APIs: mf_dom_get_computed_style & mf_dom_get_inline_style */
+    const MfCssStyle *rootComp = mf_dom_get_computed_style(dom, root);
+    CHECK(rootComp != NULL && rootComp->display == MF_CSS_DISPLAY_GRID);
+    CHECK_NEAR(rootComp->padding[0].value, 12.0f, 1e-3f);
+    uint32_t sl = mf_dom_get_by_id(dom, "sl");
+    CHECK(mf_dom_get_inline_style(dom, sl) != NULL);
+    CHECK_NEAR(mf_dom_get_inline_style(dom, sl)->width.value, 200.0f, 1e-3f);
+    CHECK(mf_dom_get_inline_style(dom, root) == NULL);
+
+    /* HTML entity + comment space + stray closing tag checks */
+    uint32_t h = mf_dom_get_by_id(dom, "h");
+    size_t hlen = 0;
+    const char *htxt = mf_dom_get_text(dom, h, &hlen);
+    CHECK(htxt != NULL && strcmp(htxt, "Hello world 'A\xE2\x98\x85") == 0);
+    uint32_t afterStray = mf_dom_get_by_id(dom, "after-stray");
+    CHECK(afterStray != MF_DOM_INVALID && mf_dom_parent(dom, afterStray) == root);
+
+    /* Compound & comma-separated querySelectorAll */
+    uint32_t qids[8];
+    CHECK(mf_dom_query_selector_all(dom, "button.tab.active", qids, 8) == 1);
+    CHECK(qids[0] == mf_dom_get_by_id(dom, "b1"));
+    CHECK(mf_dom_query_selector_all(dom, "h1, button.tab.active", qids, 8) == 2);
+
+    /* Placeholder entities + macOS PUA function key filter + Enter change event on <input> */
+    uint32_t inp = mf_dom_get_by_id(dom, "inp");
+    CHECK(strcmp(mf_dom_get_placeholder(dom, inp), "Say 'hi'") == 0);
+    EventLog log; memset(&log, 0, sizeof(log));
+    mf_dom_on(dom, inp, MF_EVT_CHANGE, on_change, &log);
+    mf_dom_on(dom, sl, MF_EVT_INPUT, on_input, &log);
+    mf_dom_on(dom, sl, MF_EVT_CHANGE, on_change, &log);
+    mf_dom_focus(dom, inp);
+    mf_dom_dispatch_key_cstr(dom, MF_DOM_KEY_NONE, "OK", false);
+    mf_dom_dispatch_key(dom, MF_DOM_KEY_LEFT, "\xEF\x9C\x82", 3, false); /* macOS NSLeftArrowFunctionKey */
+    mf_dom_dispatch_key(dom, MF_DOM_KEY_NONE, "\x7F", 1, false);         /* ASCII DEL */
+    size_t ilen = 0;
+    CHECK(strcmp(mf_dom_get_value_str(dom, inp, &ilen), "OK") == 0 && ilen == 2);
+    mf_dom_dispatch_key(dom, MF_DOM_KEY_ENTER, "\r", 1, false);
+    CHECK(log.changes == 1);
+
+    /* Tab cycle follows document order and SKIPS display:none hidden button! */
+    uint32_t b1 = mf_dom_get_by_id(dom, "b1");
+    mf_dom_focus(dom, b1);
+    mf_dom_dispatch_key(dom, MF_DOM_KEY_TAB, "", 0, false);
+    CHECK(mf_dom_focused_node(dom) == inp); /* Skipped #b-hid! */
+    mf_dom_dispatch_key(dom, MF_DOM_KEY_TAB, "", 0, false);
+    CHECK(mf_dom_focused_node(dom) == sl);
+
+    /* Keyboard arrow stepping on focused <slider> */
+    CHECK(mf_dom_dispatch_key(dom, MF_DOM_KEY_RIGHT, "", 0, false));
+    CHECK_NEAR(mf_dom_get_value_f32(dom, sl), 40.0f, 1e-3f);
+    CHECK(mf_dom_dispatch_key(dom, MF_DOM_KEY_LEFT, "", 0, true)); /* shift = 2x step */
+    CHECK_NEAR(mf_dom_get_value_f32(dom, sl), 20.0f, 1e-3f);
+    CHECK(log.inputs >= 2 && log.changes >= 3);
+
+    /* Scroll chaining: inner hits bottom, subsequent wheel chains to outer; scrolling at top returns false */
+    uint32_t outer = mf_dom_get_by_id(dom, "outer");
+    uint32_t inner = mf_dom_get_by_id(dom, "inner");
+    MfRect ib = mf_dom_get_layout(dom, inner).border_box;
+    CHECK(!mf_dom_dispatch_scroll(dom, ib.x + 8, ib.y + 8, 0.0f, 50.0f)); /* Already at top -> no-op! */
+    CHECK(mf_dom_dispatch_scroll(dom, ib.x + 8, ib.y + 8, 0.0f, -200.0f)); /* Scrolls inner to bottom */
+    float sx = 0, sy = 0;
+    mf_dom_get_scroll(dom, inner, &sx, &sy);
+    CHECK(sy > 10.0f);
+    CHECK(mf_dom_dispatch_scroll(dom, ib.x + 8, ib.y + 8, 0.0f, -50.0f)); /* Chains to outer! */
+    mf_dom_get_scroll(dom, outer, &sx, &sy);
+    CHECK(sy > 10.0f);
+
+    /* 5C. Cycle protection, pooled text tier upgrades/downgrades, long attrs & IDs, remove_attr */
+    CHECK(!mf_dom_append_child(dom, b1, root));
+    CHECK(!mf_dom_insert_before(dom, b1, root, MF_DOM_INVALID));
+    CHECK(mf_dom_insert_before(dom, root, b1, b1)); /* self-ref no-op must not loop */
+
+    char longTxt[200];
+    memset(longTxt, 'X', 180);
+    longTxt[180] = '\0';
+    CHECK(mf_dom_set_text_cstr(dom, b1, longTxt)); /* upgrades to large text pool */
+    size_t lt = 0;
+    CHECK(strlen(mf_dom_get_text(dom, b1, &lt)) == 180 && lt == 180);
+    CHECK(mf_dom_set_text_cstr(dom, b1, "tiny")); /* downgrades to small text pool */
+    CHECK(strcmp(mf_dom_get_text(dom, b1, &lt), "tiny") == 0 && lt == 4);
+    CHECK(mf_dom_set_text_cstr(dom, b1, "")); /* frees slot */
+    CHECK(strcmp(mf_dom_get_text(dom, b1, &lt), "") == 0 && lt == 0);
+
+    const char *longKey = "data-very-long-attribute-key-over-24-bytes";
+    CHECK(mf_dom_set_attr(dom, b1, longKey, "v1"));
+    CHECK(strcmp(mf_dom_get_attr(dom, b1, longKey), "v1") == 0);
+    CHECK(mf_dom_set_attr(dom, b1, longKey, "v2"));
+    CHECK(strcmp(mf_dom_get_attr(dom, b1, longKey), "v2") == 0);
+    CHECK(mf_dom_remove_attr(dom, b1, longKey));
+    CHECK(mf_dom_get_attr(dom, b1, longKey) == NULL);
+
+    const char *longId = "node-identifier-that-is-longer-than-forty-eight-characters-total";
+    CHECK(mf_dom_set_id(dom, b1, longId));
+    CHECK(mf_dom_get_by_id(dom, longId) == b1);
+
+    /* Repeated create/remove recycles slots cleanly without exhausting pools */
+    uint32_t beforeLive = mf_dom_live_node_count(dom);
+    for (int i = 0; i < 600; i++) {
+        uint32_t tmp = mf_dom_create_element(dom, MF_TAG_P);
+        CHECK(tmp != MF_DOM_INVALID);
+        mf_dom_set_text_cstr(dom, tmp, "pooled");
+        mf_dom_set_inline_css_cstr(dom, tmp, "padding-right: 12px;");
+        mf_dom_set_attr(dom, tmp, "data-k", "v");
+        CHECK(mf_dom_remove_node(dom, tmp));
+    }
+    CHECK(mf_dom_live_node_count(dom) == beforeLive);
+
+    /* 5D. Re-entrancy safety: clearing DOM inside a click callback on a <switch> */
+    mf_dom_clear(dom);
+    CHECK(mf_dom_live_node_count(dom) == 0);
+    uint32_t swRoot = mf_dom_mount_html_cstr(dom, MF_DOM_INVALID, "<div><switch id='sw-clear' /></div>");
+    CHECK(swRoot != MF_DOM_INVALID);
+    mf_dom_update_and_layout(dom, 300.0f, 200.0f, 1.0f / 60.0f);
+    uint32_t swc = mf_dom_get_by_id(dom, "sw-clear");
+    int clearFired = 0;
+    mf_dom_on(dom, swc, MF_EVT_CLICK, on_clear_dom_click, &clearFired);
+    MfRect swr = mf_dom_get_layout(dom, swc).border_box;
+    mf_dom_dispatch_mouse_down(dom, swr.x + 8, swr.y + 8);
+    mf_dom_dispatch_mouse_up(dom, swr.x + 8, swr.y + 8);
+    CHECK(clearFired == 1 && mf_dom_live_node_count(dom) == 0);
+
+    /* 5E. 201-node DOM resident memory footprint stays < 768 KB (27x smaller than 15.4 MB!) */
+    mf_dom_load_css_cstr(dom,
+        ".grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; padding: 12px; }\n"
+        ".cell { background: #1e293b; padding: 8px; border-radius: 8px; color: #f8fafc; }\n");
+    uint32_t g = mf_dom_create_element(dom, MF_TAG_DIV);
+    mf_dom_add_class(dom, g, "grid");
+    for (int i = 0; i < 200; i++) {
+        uint32_t c = mf_dom_create_element(dom, MF_TAG_DIV);
+        mf_dom_add_class(dom, c, "cell");
+        mf_dom_set_text_cstr(dom, c, "Zero-GC card text");
+        mf_dom_append_child(dom, g, c);
+    }
+    mf_dom_update_and_layout(dom, 1280.0f, 800.0f, 1.0f / 60.0f);
+    size_t resident201 = mf_dom_memory_bytes(dom);
+    uint32_t uniq201 = mf_css_tree_unique_style_count(mf_dom_get_css_tree(dom));
+    printf("  [mem] 201-node Retained DOM: resident=%zu B (%.2f MB), unique_styles=%u\n",
+           resident201, (double)resident201 / (1024.0 * 1024.0), uniq201);
+    CHECK(resident201 < 768u * 1024u);
+    CHECK(uniq201 <= 4);
+
+    mf_dom_destroy(dom);
+}
+
 int main(void) {
     printf("[test_dom] Running Zero-GC HTML/CSS DOM, Auto-Wrapping & W3C Event Runtime suite...\n");
     test_css_parser();
     test_html_dom_wrapping_and_reflow();
     test_events_and_controls();
     test_benchmark_and_leaks();
+    test_memory_and_dom_regressions();
     printf("[test_dom] Passed %d checks, %d failed.\n", g_pass, g_fail);
     return (g_fail == 0) ? 0 : 1;
 }

@@ -346,6 +346,25 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (void)picked:(NSMenuItem *)item { _chosenIndex = (int)item.tag; }
 @end
 
+typedef struct {
+    MfDiagnostic diags[MF_TEXTBUF_MAX_DIAGNOSTICS];
+    char         lineBuf[MF_UI_CODE_LINE_CAP];
+    char         clipBuf[MF_UI_CODE_CLIP_CAP];
+} MfUiCodeScratch;
+
+typedef struct {
+    MfSvgPoint        svgPts[MF_UI_SVG_MAX_PTS];
+    MfSvgSubpath      svgSubpaths[MF_UI_SVG_MAX_SUBPATHS];
+    MfSvgStrokeVertex svgStrokeVerts[MF_UI_SVG_MAX_STROKE_VTX];
+    uint32_t          svgIndices[MF_UI_SVG_MAX_INDICES];
+    MfVecVertex       vecVerts[MF_UI_VEC_MAX_VERTS];
+    MfChartPoint      chartPts[MF_UI_CHART_MAX_PTS];
+    simd_float2       chartScreenPts[MF_UI_CHART_MAX_PTS];
+    float             fftSamples[MF_UI_FFT_MAX_N];
+    float             fftMagLin[MF_UI_FFT_MAX_BINS];
+    float             fftMagDb[MF_UI_FFT_MAX_BINS];
+} MfUiVectorScratch;
+
 @implementation MFUICtx {
     /* O(1) FNV-1a Open-Addressing Hash-Indexed Widget State Table (512 slots / 1024 buckets) */
     MfWidgetAnimState    _states[MF_UI_MAX_WIDGET_STATES];
@@ -354,14 +373,13 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     int                  _stateCount;
     uint32_t             _uiFrameCounter;
 
-    /* Internal scroll-view & code-editor pools (zero per-frame heap allocations) */
+    /* Internal scroll-view & code-editor pools (lazy scratch buffers allocated on first use) */
     MfInternalScrollSlot _scrollPool[MF_UI_MAX_SCROLL_STATES];
     MfCodeEditorSlot     _codePool[MF_UI_MAX_CODE_EDITORS];
-    MfDiagnostic         _codeDiags[MF_TEXTBUF_MAX_DIAGNOSTICS];
-    char                 _codeLineBuf[MF_UI_CODE_LINE_CAP];
-    char                 _codeClipBuf[MF_UI_CODE_CLIP_CAP];
+    MfUiCodeScratch     *_codeScratch;
     MfActiveScrollFrame  _scrollStack[MF_MAX_CLIP_STACK];
     int                  _scrollDepth;
+    int                  _scrollOverflow;
     float                _scrollThumbGrabOffset;
 
     /* Embedded reusable zero-alloc 2-pass CSS Flexbox tree */
@@ -443,18 +461,9 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     uint32_t     _frameBaseStyleDepth;
     BOOL         _frameBaseHasStyleSpec;
 
-    /* Strictly bounded zero-alloc SVG, Vector Mesh, Chart & FFT Scratch Buffers */
-    MfSvgPoint        _svgPts[MF_UI_SVG_MAX_PTS];
-    MfSvgSubpath      _svgSubpaths[MF_UI_SVG_MAX_SUBPATHS];
-    MfSvgStrokeVertex _svgStrokeVerts[MF_UI_SVG_MAX_STROKE_VTX];
-    uint32_t          _svgIndices[MF_UI_SVG_MAX_INDICES];
-    MfVecVertex       _vecVerts[MF_UI_VEC_MAX_VERTS];
-    MfChartPoint      _chartPts[MF_UI_CHART_MAX_PTS];
-    simd_float2       _chartScreenPts[MF_UI_CHART_MAX_PTS];
-    float             _fftSamples[MF_UI_FFT_MAX_N];
-    float             _fftMagLin[MF_UI_FFT_MAX_BINS];
-    float             _fftMagDb[MF_UI_FFT_MAX_BINS];
-    MfSpectrumSlot    _spectrumPool[MF_UI_MAX_SPECTRUMS];
+    /* Lazily allocated bounded SVG, Vector Mesh, Chart & FFT Scratch Buffers (0 B until first use) */
+    MfUiVectorScratch *_vecScratch;
+    MfSpectrumSlot     _spectrumPool[MF_UI_MAX_SPECTRUMS];
 
     /* Interactive Node-Graph drag & Bezier wire creation state */
     uint64_t _graphDragWid;
@@ -466,7 +475,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     float    _graphCycleFlashT;
     float    _graphPhase;
 
-    /* Native GPU Drawing Canvas scratch pool (allocated ONCE in init, freed in dealloc) */
+    /* Native GPU Drawing Canvas scratch pool (lazily allocated on first canvas tessellation, freed in dealloc) */
     MfCanvasVert *_canvasVerts;
     uint32_t     *_canvasIndices;
     uint64_t      _canvasActiveWid;
@@ -481,6 +490,56 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (MfFlexTree *)flexTree { return &_flexTree; }
 - (float)scrollDeltaX { return _scrollDeltaX; }
 - (float)scrollDeltaY { return _scrollDeltaY; }
+
+- (size_t)scratchMemoryBytes {
+    size_t total = 0;
+    if (_codeScratch) total += sizeof(MfUiCodeScratch);
+    if (_vecScratch)  total += sizeof(MfUiVectorScratch);
+    if (_canvasVerts && _canvasIndices) {
+        total += (size_t)MF_UI_CANVAS_MAX_VERTS * sizeof(MfCanvasVert) +
+                 (size_t)MF_UI_CANVAS_MAX_INDICES * sizeof(uint32_t);
+    }
+    return total;
+}
+
+- (void)releaseScratchBuffers {
+    free(_codeScratch);
+    _codeScratch = NULL;
+    free(_vecScratch);
+    _vecScratch = NULL;
+    free(_canvasVerts);
+    _canvasVerts = NULL;
+    free(_canvasIndices);
+    _canvasIndices = NULL;
+}
+
+- (MfUiCodeScratch *)_ensureCodeScratch {
+    if (!_codeScratch) {
+        _codeScratch = (MfUiCodeScratch *)calloc(1, sizeof(MfUiCodeScratch));
+    }
+    return _codeScratch;
+}
+
+- (MfUiVectorScratch *)_ensureVecScratch {
+    if (!_vecScratch) {
+        _vecScratch = (MfUiVectorScratch *)calloc(1, sizeof(MfUiVectorScratch));
+    }
+    return _vecScratch;
+}
+
+- (BOOL)_ensureCanvasScratch {
+    if (_canvasVerts && _canvasIndices) return YES;
+    MfCanvasVert *v = (MfCanvasVert *)malloc((size_t)MF_UI_CANVAS_MAX_VERTS * sizeof(MfCanvasVert));
+    uint32_t     *idx = (uint32_t *)malloc((size_t)MF_UI_CANVAS_MAX_INDICES * sizeof(uint32_t));
+    if (!v || !idx) {
+        free(v);
+        free(idx);
+        return NO;
+    }
+    _canvasVerts = v;
+    _canvasIndices = idx;
+    return YES;
+}
 
 - (void)setTheme:(MfTheme)theme {
     _baseTheme = theme;
@@ -508,6 +567,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         _stateCount = 0;
         _uiFrameCounter = 0;
         _scrollDepth = 0;
+        _scrollOverflow = 0;
         _drawerDepth = 0;
         _modalDepth = 0;
         _cmdPaletteDepth = 0;
@@ -521,14 +581,10 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         mf_a11y_init(&_a11y);
         [self syncOsAccessibilityPrefs];
         gfx.view.a11yTree = &_a11y;
-        _canvasVerts = (MfCanvasVert *)malloc((size_t)MF_UI_CANVAS_MAX_VERTS * sizeof(MfCanvasVert));
-        _canvasIndices = (uint32_t *)malloc((size_t)MF_UI_CANVAS_MAX_INDICES * sizeof(uint32_t));
-        if (!_canvasVerts || !_canvasIndices) {
-            free(_canvasVerts);
-            free(_canvasIndices);
-            _canvasVerts = NULL;
-            _canvasIndices = NULL;
-        }
+        _codeScratch = NULL;
+        _vecScratch = NULL;
+        _canvasVerts = NULL;
+        _canvasIndices = NULL;
         _canvasActiveWid = 0;
         _canvasDragMode = 0;
         _canvasLastPressure = 1.0f;
@@ -537,10 +593,11 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 }
 
 - (void)dealloc {
-    free(_canvasVerts);
-    _canvasVerts = NULL;
-    free(_canvasIndices);
-    _canvasIndices = NULL;
+    MFMetalContext *gfx = _gfx;
+    if (gfx && gfx.view.a11yTree == &_a11y) {
+        gfx.view.a11yTree = NULL;
+    }
+    [self releaseScratchBuffers];
 }
 
 - (BOOL)hitTestPoint:(NSPoint)pt rect:(simd_float4)r {
@@ -815,6 +872,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     _overlayMode = NO;
     _overlayDepth = 0;
     _scrollDepth = 0;
+    _scrollOverflow = 0;
     _drawerDepth = 0;
     _modalDepth = 0;
     _cmdPaletteDepth = 0;
@@ -876,6 +934,10 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 
 - (void)endFrame {
     /* Crash-proof end-of-frame unwinding of all unbalanced scopes */
+    while (_scrollOverflow > 0) {
+        _scrollOverflow--;
+        mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
+    }
     while (_scrollDepth > 0) {
         MfActiveScrollFrame f = _scrollStack[--_scrollDepth];
         if (f.usesRoundedClip) [_gfx popRoundedClipRect];
@@ -1129,6 +1191,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 }
 
 - (void)onKeyDown:(NSEvent *)event {
+    if (!event) return;
     _lastKeyEvent = event;
     uint16_t kc = event.keyCode;
     NSEventModifierFlags mods = event.modifierFlags;
@@ -1342,7 +1405,13 @@ void mf_ui_flex_measure_text(uint32_t node_id,
  * ========================================================================= */
 - (BOOL)slider:(const char *)label id:(const char *)wid rect:(simd_float4)r
          value:(float *)val min:(float)minV max:(float)maxV format:(const char *)fmt {
-    if (!val || maxV <= minV) return NO;
+    if (!val) return NO;
+    if (!isfinite(minV) || !isfinite(maxV) || !mf_ui_is_finite_f4(r)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return NO;
+    }
+    if (maxV <= minV || r.z <= 0.0f || r.w <= 0.0f) return NO;
+    if (!isfinite(*val)) *val = minV;
     const char *safeWid = wid ? wid : "";
     uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0);
     MfWidgetAnimState *st = [self stateForHash:h initVal:(*val - minV) / (maxV - minV)];
@@ -1458,18 +1527,24 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (BOOL)segmentedControl:(const char *)wid rect:(simd_float4)r
                   labels:(const char *const *)labels count:(int)count selected:(int *)selected {
     if (!labels || count <= 0 || !selected) return NO;
+    if (!mf_ui_is_finite_f4(r)) {
+        mf_safety_record_fault(MF_FAULT_NAN_GUARD);
+        return NO;
+    }
+    if (r.z <= 0.0f || r.w <= 0.0f) return NO;
     int sel = *selected;
     if (sel < 0) sel = 0;
     if (sel >= count) sel = count - 1;
 
+    const char *selLabel = labels[sel] ? labels[sel] : "";
     MfWidgetAnimState *st = [self stateForId:wid initVal:(float)sel];
-    [self registerA11yId:st->id role:MF_A11Y_TAB rect:r label:labels[sel] valueText:labels[sel]
+    [self registerA11yId:st->id role:MF_A11Y_TAB rect:r label:selLabel valueText:selLabel
                      num:(float)sel min:0 max:(float)(count - 1) checked:NO selected:YES];
-    float segW = (r.z - 6.0f) / (float)count;
+    float segW = fmaxf(1.0f, (r.z - 6.0f) / (float)count);
 
     BOOL changed = NO;
     for (int i = 0; i < count; i++) {
-        simd_float4 sr = simd_make_float4(r.x + 3.0f + segW * (float)i, r.y + 3.0f, segW, r.w - 6.0f);
+        simd_float4 sr = simd_make_float4(r.x + 3.0f + segW * (float)i, r.y + 3.0f, segW, fmaxf(1.0f, r.w - 6.0f));
         uint64_t segId = st->id ^ ((uint64_t)(i + 1) * 0x9E3779B97F4A7C15ULL);
         [self trackPressForId:segId rect:sr];
         if ([self hitTestRect:sr]) {
@@ -1481,7 +1556,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     }
     int32_t kstep = mf_a11y_consume_step(&_a11y, st->id);
     if (kstep != 0) {
-        int ns = (sel + kstep + count) % count;
+        int ns = ((sel + kstep) % count + count) % count;
         if (ns != sel) { *selected = ns; sel = ns; changed = YES; }
     }
     if (changed) {
@@ -1505,7 +1580,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     for (int i = 0; i < count; i++) {
         float cx = r.x + 3.0f + segW * ((float)i + 0.5f);
         BOOL active = (i == sel);
-        [_gfx drawText:labels[i] x:cx y:(r.y + r.w * 0.5f) align:MF_ALIGN_CENTER
+        [_gfx drawText:(labels[i] ? labels[i] : "") x:cx y:(r.y + r.w * 0.5f) align:MF_ALIGN_CENTER
                   font:MF_FONT_SANS size:[self scaledFont:12.0f] bold:YES
                  color:(active ? mf_rgba(0xFFFFFF, 1.0f) : _theme.text_muted) alpha:1.0f
                   clip:mf_no_clip() overlay:_overlayMode];
@@ -1642,8 +1717,10 @@ void mf_ui_flex_measure_text(uint32_t node_id,
     if (st->length < 0) st->length = 0;
     if ((size_t)st->length >= sizeof(st->text)) {
         st->length = (int)sizeof(st->text) - 1;
-        st->text[st->length] = '\0';
     }
+    st->text[st->length] = '\0';
+    size_t actualLen = strnlen(st->text, (size_t)st->length);
+    if ((int)actualLen < st->length) st->length = (int)actualLen;
     BOOL hov = [self hitTestRect:r];
     if (hov) {
         _anyHover = YES;
@@ -1654,6 +1731,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         BOOL pressHov = !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:r];
         if (pressHov) {
             _focusedInputId = h;
+            _focusedCodeEditorId = 0;
             st->blink_t = 0.0f;
             _pressConsumed = YES;
             if (!_mouseDown && !_releaseHappenedBeforeNewPress) {
@@ -1667,7 +1745,10 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         }
     }
     if (mf_a11y_consume_activation(&_a11y, h)) {
-        _focusedInputId = h; st->blink_t = 0.0f; _needsAnim = YES;
+        _focusedInputId = h;
+        _focusedCodeEditorId = 0;
+        st->blink_t = 0.0f;
+        _needsAnim = YES;
     }
     st->focused = (_focusedInputId == h);
 
@@ -1681,6 +1762,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
         BOOL cmd  = ((mods & NSEventModifierFlagCommand) != 0);
         BOOL ctrl = ((mods & NSEventModifierFlagControl) != 0);
         NSString *charsIgnore = [_lastKeyEvent.charactersIgnoringModifiers lowercaseString];
+        BOOL handled = YES;
         if (cmd && [charsIgnore isEqualToString:@"c"]) {
             mf_clipboard_set(st->text);
         } else if (cmd && [charsIgnore isEqualToString:@"x"]) {
@@ -1717,7 +1799,7 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                 changed = YES;
                 if (_soundEnabled) mf_audio_play(MF_SFX_LINEAR, 0.9f, 0.0f);
             }
-        } else if (kc == 53 || kc == 36) { /* Escape / Return */
+        } else if (kc == 53 || kc == 36 || kc == 76) { /* Escape / Return / Keypad Enter */
             st->focused = false; _focusedInputId = 0;
         } else if (!cmd && !ctrl) {
             NSString *chars = _lastKeyEvent.characters;
@@ -1735,11 +1817,23 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                             changed = YES;
                             if (_soundEnabled) mf_audio_play(MF_SFX_TACTILE, 1.0f, 0.0f);
                         }
+                    } else {
+                        handled = NO;
                     }
+                } else {
+                    handled = NO;
                 }
+            } else {
+                handled = NO;
             }
+        } else {
+            handled = NO;
         }
-        st->blink_t = 0.0f;
+        if (handled) {
+            st->blink_t = 0.0f;
+            _lastKeyEvent = nil;
+            _needsAnim = YES;
+        }
     }
 
     float fontSz = [self scaledFont:12.5f];
@@ -1747,23 +1841,26 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                    border:(st->focused ? _theme.accent : (hov ? _theme.text_muted : _theme.border))
                    radius:8.0f borderWidth:[self borderW:(st->focused ? 1.5f : 1.0f)] clip:mf_no_clip() overlay:_overlayMode];
 
+    float tw = st->length > 0 ? [_gfx measureTextWidth:st->text font:MF_FONT_SANS size:fontSz bold:NO] : 0.0f;
+    float innerW = fmaxf(8.0f, r.z - 22.0f);
+    float textOffX = (st->focused && tw > innerW) ? (tw - innerW) : 0.0f;
+
     const char *disp = st->length > 0 ? st->text : (placeholder ? placeholder : "");
     simd_float4 tcol = st->length > 0 ? _theme.text_primary : _theme.text_muted;
-    [_gfx drawText:disp x:(r.x + 10.0f) y:(r.y + r.w * 0.5f) align:MF_ALIGN_LEFT
+    [_gfx drawText:disp x:(r.x + 10.0f - textOffX) y:(r.y + r.w * 0.5f) align:MF_ALIGN_LEFT
               font:MF_FONT_SANS size:fontSz bold:NO color:tcol alpha:1.0f
-              clip:simd_make_float4(r.x + 6.0f, r.y, r.z - 12.0f, r.w) overlay:_overlayMode];
+              clip:simd_make_float4(r.x + 6.0f, r.y, fmaxf(1.0f, r.z - 12.0f), r.w) overlay:_overlayMode];
 
     if (st->focused) {
         st->blink_t += _dt;
-        float tw = st->length > 0 ? [_gfx measureTextWidth:st->text font:MF_FONT_SANS size:fontSz bold:NO] : 0.0f;
         if (_reducedMotion) {
             st->caret_x.x = tw; st->caret_x.v = 0.0f;
         } else {
             mf_spring_step(&st->caret_x, tw, mf_spring_stiff(), _dt);
         }
         float blink = (sinf(st->blink_t * 6.0f) > -0.25f) ? 1.0f : 0.15f;
-        float cx = fminf(r.x + r.z - 10.0f, r.x + 11.0f + st->caret_x.x);
-        [_gfx drawRoundedRect:simd_make_float4(cx, r.y + 6.0f, 2.0f, r.w - 12.0f)
+        float cx = fmaxf(r.x + 10.0f, fminf(r.x + r.z - 10.0f, r.x + 11.0f + st->caret_x.x - textOffX));
+        [_gfx drawRoundedRect:simd_make_float4(cx, r.y + 6.0f, 2.0f, fmaxf(4.0f, r.w - 12.0f))
                          fill:simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z, blink)
                        border:simd_make_float4(0) radius:1.0f borderWidth:0.0f
                          clip:mf_no_clip() overlay:_overlayMode];
@@ -1850,11 +1947,14 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (void)sparkline:(simd_float4)r values:(const float *)vals count:(int)count
             color:(simd_float4)col fillArea:(BOOL)fillArea {
     if (!vals || count < 2) return;
-    float vmin = vals[0], vmax = vals[0];
-    for (int i = 1; i < count; i++) {
+    if (!mf_ui_guard_rect(r)) return;
+    float vmin = INFINITY, vmax = -INFINITY;
+    for (int i = 0; i < count; i++) {
+        if (!isfinite(vals[i])) continue;
         if (vals[i] < vmin) vmin = vals[i];
         if (vals[i] > vmax) vmax = vals[i];
     }
+    if (!isfinite(vmin) || !isfinite(vmax)) return;
     float span = fmaxf(1e-3f, vmax - vmin);
     float stepX = r.z / (float)(count - 1);
 
@@ -1866,10 +1966,12 @@ void mf_ui_flex_measure_text(uint32_t node_id,
                  thickness:1.0f dashed:4.0f flowSpeed:0.0f overlay:_overlayMode];
     }
 
-    simd_float2 prev = simd_make_float2(r.x, r.y + r.w - ((vals[0] - vmin) / span) * r.w);
+    float v0 = isfinite(vals[0]) ? vals[0] : vmin;
+    simd_float2 prev = simd_make_float2(r.x, r.y + r.w - ((v0 - vmin) / span) * r.w);
     for (int i = 1; i < count; i++) {
+        float vi = isfinite(vals[i]) ? vals[i] : vmin;
         float nx = r.x + stepX * (float)i;
-        float ny = r.y + r.w - ((vals[i] - vmin) / span) * r.w;
+        float ny = r.y + r.w - ((vi - vmin) / span) * r.w;
         simd_float2 cur = simd_make_float2(nx, ny);
         if (fillArea) {
             float barH = (r.y + r.w) - (prev.y + cur.y) * 0.5f;
@@ -1894,15 +1996,19 @@ void mf_ui_flex_measure_text(uint32_t node_id,
 - (void)barChart:(simd_float4)r values:(const float *)vals labels:(const char *const *)labels
            count:(int)count color:(simd_float4)col {
     if (!vals || count <= 0) return;
+    if (!mf_ui_guard_rect(r)) return;
     float vmax = 1e-3f;
-    for (int i = 0; i < count; i++) if (vals[i] > vmax) vmax = vals[i];
+    for (int i = 0; i < count; i++) {
+        if (isfinite(vals[i]) && vals[i] > vmax) vmax = vals[i];
+    }
     float chartH = fmaxf(4.0f, labels ? (r.w - 20.0f) : r.w);
     float gap = 8.0f;
     float bw = fmaxf(6.0f, (r.z - gap * (float)(count - 1)) / (float)count);
 
     for (int i = 0; i < count; i++) {
+        float vi = (isfinite(vals[i]) && vals[i] > 0.0f) ? vals[i] : 0.0f;
         float bx = r.x + (float)i * (bw + gap);
-        float bh = fmaxf(4.0f, (vals[i] / vmax) * chartH);
+        float bh = fmaxf(4.0f, (vi / vmax) * chartH);
         float by = r.y + chartH - bh;
         simd_float4 barR = simd_make_float4(bx, by, bw, bh);
         BOOL hov = [self hitTestRect:barR];
@@ -2683,12 +2789,12 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
         effClip = mf_ui_rect_intersect(_scrollStack[_scrollDepth - 1].clipViewport, viewport);
     }
     bool useRounded = (radius > 0.01f);
-    if (useRounded) {
-        [_gfx pushRoundedClipRect:viewport radius:radius];
-    } else {
-        [_gfx pushClipRect:viewport];
-    }
     if (_scrollDepth < MF_MAX_CLIP_STACK) {
+        if (useRounded) {
+            [_gfx pushRoundedClipRect:viewport radius:radius];
+        } else {
+            [_gfx pushClipRect:viewport];
+        }
         _scrollStack[_scrollDepth++] = (MfActiveScrollFrame){
             .viewport        = viewport,
             .clipViewport    = effClip,
@@ -2705,6 +2811,9 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
             .draggingH       = draggingH ? true : false,
             .usesRoundedClip = useRounded
         };
+    } else {
+        _scrollOverflow++;
+        mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
     }
 
     MfScrollAreaInfo info;
@@ -2720,6 +2829,10 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
 }
 
 - (void)endScrollArea {
+    if (_scrollOverflow > 0) {
+        _scrollOverflow--;
+        return;
+    }
     if (_scrollDepth <= 0) {
         mf_safety_record_fault(MF_FAULT_UNBALANCED_SCOPE);
         return;
@@ -3144,6 +3257,18 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
         _needsAnim = YES;
     }
 
+    /* Compute scrollable list geometry & sync state->scroll bounds BEFORE keyboard scroll_to */
+    float effListH = fmaxf(rowH, pr.w - headerH - footerH);
+    simd_float4 listRect = simd_make_float4(pr.x + 4.0f, pr.y + headerH + 2.0f, pr.z - 8.0f, effListH - 4.0f);
+    float contentH = (float)(matchCount > 0 ? matchCount : 1) * rowH + 4.0f;
+    if (state) {
+        if (state->scroll.viewport_w <= 0.0f || state->scroll.viewport_h <= 0.0f) {
+            mf_scroll_view_init(&state->scroll, listRect.z, listRect.w, listRect.z, contentH);
+        } else {
+            mf_scroll_view_set_bounds(&state->scroll, listRect.z, listRect.w, listRect.z, contentH);
+        }
+    }
+
     /* Keyboard navigation (Up/Down/Return/Esc) intercepted before textInput */
     if (isOpen && _lastKeyEvent && state) {
         uint16_t kc = _lastKeyEvent.keyCode;
@@ -3159,8 +3284,8 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
                 float targetY = (float)selIdx * rowH;
                 if (targetY < state->scroll.y) {
                     mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY, !_reducedMotion);
-                } else if (targetY + rowH > state->scroll.y + listH - 8.0f) {
-                    mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY + rowH - (listH - 8.0f), !_reducedMotion);
+                } else if (targetY + rowH > state->scroll.y + listRect.w) {
+                    mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY + rowH - listRect.w, !_reducedMotion);
                 }
                 if (_soundEnabled) mf_audio_play(MF_SFX_UI_TICK, 1.06f, 0.0f);
                 if (_a11y.prefs.voiceover_enabled && items[matchIdx[selIdx]].title) {
@@ -3174,8 +3299,8 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
                 selIdx = (selIdx + 1) % matchCount;
                 state->selected_index = selIdx;
                 float targetY = (float)selIdx * rowH;
-                if (targetY + rowH > state->scroll.y + listH - 8.0f) {
-                    mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY + rowH - (listH - 8.0f), !_reducedMotion);
+                if (targetY + rowH > state->scroll.y + listRect.w) {
+                    mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY + rowH - listRect.w, !_reducedMotion);
                 } else if (targetY < state->scroll.y) {
                     mf_scroll_view_scroll_to(&state->scroll, 0.0f, targetY, !_reducedMotion);
                 }
@@ -3252,12 +3377,9 @@ static void mf_ui_apply_momentum_axis(float *pos, float *vel, bool *has_target,
                      clip:mf_no_clip() overlay:YES];
 
     /* Hardware-clipped scrollable command results */
-    float effListH = fmaxf(rowH, pr.w - headerH - footerH);
-    simd_float4 listRect = simd_make_float4(pr.x + 4.0f, pr.y + headerH + 2.0f, pr.z - 8.0f, effListH - 4.0f);
     char scrollWid[96];
     snprintf(scrollWid, sizeof(scrollWid), "%s#list", safeWid);
 
-    float contentH = (float)(matchCount > 0 ? matchCount : 1) * rowH + 4.0f;
     MfScrollAreaInfo sa = [self beginScrollArea:scrollWid
                                            rect:listRect
                                     contentSize:simd_make_float2(listRect.z, contentH)
@@ -3817,18 +3939,25 @@ static simd_float4 mf_code_token_color(MfTokenKind kind, BOOL dark, BOOL highCon
     }
 }
 
-static float mf_code_byte_to_x(MFMetalContext *gfx,
-                               const char *line,
-                               size_t lineLen,
-                               size_t targetByte,
-                               float fontSize,
-                               float charW,
-                               uint8_t tabSize,
-                               uint32_t *outVisualCol) {
+static void mf_code_advance_x(MFMetalContext *gfx,
+                              const char *line,
+                              size_t lineLen,
+                              size_t *ioByte,
+                              size_t targetByte,
+                              float fontSize,
+                              float charW,
+                              uint8_t tabSize,
+                              uint32_t *ioVisualCol,
+                              float *ioX) {
     if (targetByte > lineLen) targetByte = lineLen;
-    uint32_t vcol = 0;
-    float x = 0.0f;
-    size_t i = 0;
+    size_t i = *ioByte;
+    uint32_t vcol = *ioVisualCol;
+    float x = *ioX;
+    if (targetByte < i) {
+        i = 0;
+        vcol = 0;
+        x = 0.0f;
+    }
     while (i < targetByte) {
         unsigned char c = (unsigned char)line[i];
         if (c == '\t') {
@@ -3838,11 +3967,7 @@ static float mf_code_byte_to_x(MFMetalContext *gfx,
             i++;
         } else if (c == '\r') {
             i++;
-        } else if (c >= 0x20u && c < 0x80u) {
-            vcol++;
-            x += charW;
-            i++;
-        } else if (c < 0x20u) {
+        } else if (c < 0x80u) {
             vcol++;
             x += charW;
             i++;
@@ -3863,6 +3988,23 @@ static float mf_code_byte_to_x(MFMetalContext *gfx,
             i = next;
         }
     }
+    *ioByte = i;
+    *ioVisualCol = vcol;
+    *ioX = x;
+}
+
+static float mf_code_byte_to_x(MFMetalContext *gfx,
+                               const char *line,
+                               size_t lineLen,
+                               size_t targetByte,
+                               float fontSize,
+                               float charW,
+                               uint8_t tabSize,
+                               uint32_t *outVisualCol) {
+    size_t curByte = 0;
+    uint32_t vcol = 0;
+    float x = 0.0f;
+    mf_code_advance_x(gfx, line, lineLen, &curByte, targetByte, fontSize, charW, tabSize, &vcol, &x);
     if (outVisualCol) *outVisualCol = vcol;
     return x;
 }
@@ -4092,6 +4234,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
     memset(&res, 0, sizeof(res));
     res.hovered_diag_idx = -1;
     if (!buffer || r.z < 40.0f || r.w < 32.0f) return res;
+    MfUiCodeScratch *cs = [self _ensureCodeScratch];
+    if (!cs) return res;
 
     const char *safeWid = wid ? wid : "code_editor";
     uint64_t h = mf_fnv1a(safeWid, strlen(safeWid), 0xC0DEED17ULL);
@@ -4180,17 +4324,17 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                                    cornerRadius:innerRad
                                     contentSize:simd_make_float2(estContentW, totalH)
                                           state:scroll];
+    MfScrollView *activeSv = scroll;
+    if (!activeSv) {
+        uint64_t sh = mf_fnv1a(scrollWid, strlen(scrollWid), 0x5C8011ULL);
+        activeSv = [self _internalScrollViewForHash:sh viewportW:innerRect.z viewportH:innerRect.w
+                                           contentW:estContentW contentH:totalH];
+    }
 
     /* Pointer click-to-place cursor, shift-click & drag-to-select (works even while scroll coasting) */
     BOOL clickInCode = _mouseJustPressed && !_pressConsumed && [self hitTestPoint:_mouseDownPos rect:codeRect];
     if (clickInCode) {
         /* Arrest any coasting momentum when tapping to place caret */
-        MfScrollView *activeSv = scroll;
-        if (!activeSv) {
-            uint64_t sh = mf_fnv1a(scrollWid, strlen(scrollWid), 0x5C8011ULL);
-            activeSv = [self _internalScrollViewForHash:sh viewportW:innerRect.z viewportH:innerRect.w
-                                               contentW:estContentW contentH:totalH];
-        }
         if (activeSv) {
             activeSv->vx = 0.0f;
             activeSv->vy = 0.0f;
@@ -4209,9 +4353,9 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
         size_t lStart = 0, lLen = 0;
         if (mf_textbuf_line_range(buffer, (uint32_t)clickLine, &lStart, &lLen)) {
-            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)clickLine, _codeLineBuf, sizeof(_codeLineBuf));
+            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)clickLine, cs->lineBuf, sizeof(cs->lineBuf));
             float relX = (float)_mouseDownPos.x - codeOriginX + sa.scroll_x;
-            size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
+            size_t relByte = mf_code_x_to_byte(_gfx, cs->lineBuf, copied, relX, fontSize, charW, tabSize);
             mf_textbuf_set_cursor(buffer, lStart + relByte, shiftHeld ? true : false);
             mf_textbuf_break_undo_group(buffer);
             _pressConsumed = YES;
@@ -4226,9 +4370,9 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                     if ((uint32_t)dragLine >= lineCount) dragLine = (int32_t)(lineCount - 1u);
                     size_t dlStart = 0, dlLen = 0;
                     if (mf_textbuf_line_range(buffer, (uint32_t)dragLine, &dlStart, &dlLen)) {
-                        size_t dcopied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, _codeLineBuf, sizeof(_codeLineBuf));
+                        size_t dcopied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, cs->lineBuf, sizeof(cs->lineBuf));
                         float drelX = (float)_mouseUpPos.x - codeOriginX + sa.scroll_x;
-                        size_t drelByte = mf_code_x_to_byte(_gfx, _codeLineBuf, dcopied, drelX, fontSize, charW, tabSize);
+                        size_t drelByte = mf_code_x_to_byte(_gfx, cs->lineBuf, dcopied, drelX, fontSize, charW, tabSize);
                         mf_textbuf_set_cursor(buffer, dlStart + drelByte, true);
                     }
                 }
@@ -4249,9 +4393,9 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
         size_t lStart = 0, lLen = 0;
         if (mf_textbuf_line_range(buffer, (uint32_t)dragLine, &lStart, &lLen)) {
-            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, _codeLineBuf, sizeof(_codeLineBuf));
+            size_t copied = mf_textbuf_copy_line(buffer, (uint32_t)dragLine, cs->lineBuf, sizeof(cs->lineBuf));
             float relX = (float)dragPt.x - codeOriginX + sa.scroll_x;
-            size_t relByte = mf_code_x_to_byte(_gfx, _codeLineBuf, copied, relX, fontSize, charW, tabSize);
+            size_t relByte = mf_code_x_to_byte(_gfx, cs->lineBuf, copied, relX, fontSize, charW, tabSize);
             mf_textbuf_set_cursor(buffer, lStart + relByte, true);
             if (isReleaseFrame) _releaseConsumed = YES;
             ed->blink_t = 0.0f;
@@ -4276,17 +4420,17 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             mf_textbuf_navigate(buffer, MF_NAV_SELECT_ALL, false);
         } else if (cmd && [charsIgnore isEqualToString:@"c"]) {
             if (mf_textbuf_has_selection(buffer)) {
-                size_t clen = mf_textbuf_copy_selection(buffer, _codeClipBuf, sizeof(_codeClipBuf));
-                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+                size_t clen = mf_textbuf_copy_selection(buffer, cs->clipBuf, sizeof(cs->clipBuf));
+                if (clen > 0) mf_clipboard_set(cs->clipBuf);
             } else {
                 MfTextBufferState stCur = mf_textbuf_state(buffer);
-                size_t clen = mf_textbuf_copy_line(buffer, stCur.cursor_line, _codeClipBuf, sizeof(_codeClipBuf));
-                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+                size_t clen = mf_textbuf_copy_line(buffer, stCur.cursor_line, cs->clipBuf, sizeof(cs->clipBuf));
+                if (clen > 0) mf_clipboard_set(cs->clipBuf);
             }
         } else if (cmd && [charsIgnore isEqualToString:@"x"]) {
             if (!cfg.read_only && mf_textbuf_has_selection(buffer)) {
-                size_t clen = mf_textbuf_copy_selection(buffer, _codeClipBuf, sizeof(_codeClipBuf));
-                if (clen > 0) mf_clipboard_set(_codeClipBuf);
+                size_t clen = mf_textbuf_copy_selection(buffer, cs->clipBuf, sizeof(cs->clipBuf));
+                if (clen > 0) mf_clipboard_set(cs->clipBuf);
                 if (mf_textbuf_delete_selection(buffer)) {
                     changed = YES;
                     cursorMovedByKey = YES;
@@ -4294,10 +4438,10 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             }
         } else if (cmd && [charsIgnore isEqualToString:@"v"]) {
             if (!cfg.read_only) {
-                size_t clen = mf_clipboard_get(_codeClipBuf, sizeof(_codeClipBuf));
+                size_t clen = mf_clipboard_get(cs->clipBuf, sizeof(cs->clipBuf));
                 if (clen > 0) {
                     mf_textbuf_break_undo_group(buffer);
-                    if (mf_textbuf_insert(buffer, _codeClipBuf, clen)) {
+                    if (mf_textbuf_insert(buffer, cs->clipBuf, clen)) {
                         changed = YES;
                         cursorMovedByKey = YES;
                     }
@@ -4359,7 +4503,7 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                 nlBuf[nlLen++] = '\n';
                 if (cfg.auto_indent) {
                     MfTextBufferState stCur = mf_textbuf_state(buffer);
-                    size_t copied = mf_textbuf_copy_line(buffer, stCur.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+                    size_t copied = mf_textbuf_copy_line(buffer, stCur.cursor_line, cs->lineBuf, sizeof(cs->lineBuf));
                     size_t lStart = 0, lLen = 0;
                     size_t maxScan = copied;
                     if (mf_textbuf_line_range(buffer, stCur.cursor_line, &lStart, &lLen) && stCur.cursor_byte >= lStart) {
@@ -4367,8 +4511,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                         if (curInLine < maxScan) maxScan = curInLine;
                     }
                     for (size_t ii = 0; ii < maxScan && nlLen < 64; ii++) {
-                        if (_codeLineBuf[ii] == ' ' || _codeLineBuf[ii] == '\t') {
-                            nlBuf[nlLen++] = _codeLineBuf[ii];
+                        if (cs->lineBuf[ii] == ' ' || cs->lineBuf[ii] == '\t') {
+                            nlBuf[nlLen++] = cs->lineBuf[ii];
                         } else {
                             break;
                         }
@@ -4437,33 +4581,33 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
     MfTextBufferState stBuf = mf_textbuf_state(buffer);
     lineCount = stBuf.line_count > 0 ? stBuf.line_count : 1u;
 
-    /* Auto-scroll caret into view after keyboard move/edit */
-    if (cursorMovedByKey && scroll) {
+    /* Auto-scroll caret into view after keyboard move/edit (supports both explicit and internal scroll) */
+    if (cursorMovedByKey && activeSv) {
         float caretTopY = textPadY + (float)stBuf.cursor_line * lineH;
         float caretBotY = caretTopY + lineH;
-        float targetSY = scroll->y;
-        if (caretTopY < scroll->y + 4.0f) {
+        float targetSY = activeSv->y;
+        if (caretTopY < activeSv->y + 4.0f) {
             targetSY = fmaxf(0.0f, caretTopY - textPadY);
-        } else if (caretBotY > scroll->y + innerRect.w - 4.0f) {
+        } else if (caretBotY > activeSv->y + innerRect.w - 4.0f) {
             targetSY = fmaxf(0.0f, caretBotY - innerRect.w + textPadY);
         }
-        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, cs->lineBuf, sizeof(cs->lineBuf));
         size_t curLStart = 0, curLLen = 0;
         size_t curByteInLine = 0;
         if (mf_textbuf_line_range(buffer, stBuf.cursor_line, &curLStart, &curLLen) && stBuf.cursor_byte >= curLStart) {
             curByteInLine = stBuf.cursor_byte - curLStart;
             if (curByteInLine > curLineLen) curByteInLine = curLineLen;
         }
-        float caretDocX = mf_code_byte_to_x(_gfx, _codeLineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
-        float targetSX = scroll->x;
+        float caretDocX = mf_code_byte_to_x(_gfx, cs->lineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
+        float targetSX = activeSv->x;
         float visCodeW = fmaxf(20.0f, codeRect.z - textPadX * 2.0f);
-        if (caretDocX < scroll->x + 12.0f) {
+        if (caretDocX < activeSv->x + 12.0f) {
             targetSX = fmaxf(0.0f, caretDocX - 24.0f);
-        } else if (caretDocX > scroll->x + visCodeW - 12.0f) {
+        } else if (caretDocX > activeSv->x + visCodeW - 12.0f) {
             targetSX = fmaxf(0.0f, caretDocX - visCodeW + 32.0f);
         }
-        if (fabsf(targetSY - scroll->y) > 0.5f || fabsf(targetSX - scroll->x) > 0.5f) {
-            mf_scroll_view_scroll_to(scroll, targetSX, targetSY, !_reducedMotion);
+        if (fabsf(targetSY - activeSv->y) > 0.5f || fabsf(targetSX - activeSv->x) > 0.5f) {
+            mf_scroll_view_scroll_to(activeSv, targetSX, targetSY, !_reducedMotion);
             _needsAnim = YES;
         }
     }
@@ -4491,7 +4635,7 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         mf_textbuf_byte_to_line_col(buffer, (size_t)bmatch.close_byte, &bCloseLine, &bCloseCol);
     }
 
-    uint32_t diagCount = mf_textbuf_get_diagnostics(buffer, _codeDiags, MF_TEXTBUF_MAX_DIAGNOSTICS);
+    uint32_t diagCount = mf_textbuf_get_diagnostics(buffer, cs->diags, MF_TEXTBUF_MAX_DIAGNOSTICS);
 
     /* Cross-line block comment / fenced code block pre-scan (bounded O(1) lookback for C/ObjC & Markdown) */
     bool inBlockComment = false;
@@ -4499,9 +4643,9 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         uint32_t scanStart = (visFirst > 128u) ? (visFirst - 128u) : 0u;
         MfSyntaxToken dummyToks[64];
         for (uint32_t sl = scanStart; sl < visFirst; sl++) {
-            size_t slLen = mf_textbuf_copy_line(buffer, sl, _codeLineBuf, sizeof(_codeLineBuf));
+            size_t slLen = mf_textbuf_copy_line(buffer, sl, cs->lineBuf, sizeof(cs->lineBuf));
             bool nextBlk = inBlockComment;
-            mf_syntax_tokenize_line(cfg.lang, _codeLineBuf, slLen, inBlockComment, dummyToks, 64u, &nextBlk);
+            mf_syntax_tokenize_line(cfg.lang, cs->lineBuf, slLen, inBlockComment, dummyToks, 64u, &nextBlk);
             inBlockComment = nextBlk;
         }
     }
@@ -4527,9 +4671,9 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         float rowMidY = rowY + lineH * 0.5f;
         BOOL isActiveLine = (ln == stBuf.cursor_line);
 
-        size_t lineLen = mf_textbuf_copy_line(buffer, ln, _codeLineBuf, sizeof(_codeLineBuf));
+        size_t lineLen = mf_textbuf_copy_line(buffer, ln, cs->lineBuf, sizeof(cs->lineBuf));
         uint32_t endVCol = 0;
-        float linePxW = mf_code_byte_to_x(_gfx, _codeLineBuf, lineLen, lineLen, fontSize, charW, tabSize, &endVCol);
+        float linePxW = mf_code_byte_to_x(_gfx, cs->lineBuf, lineLen, lineLen, fontSize, charW, tabSize, &endVCol);
         if (linePxW > maxVisLineW) maxVisLineW = linePxW;
 
         /* Active line highlight across code + subtle gutter highlight */
@@ -4553,10 +4697,10 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         /* Multi-line selection highlight rectangle */
         if (hasSel && ln >= selStartLine && ln <= selEndLine) {
             uint32_t sCol = (ln == selStartLine) ? selStartCol : 0u;
-            uint32_t eCol = (ln == selEndLine) ? selEndCol : (mf_code_line_cluster_count(_codeLineBuf, lineLen) + 1u);
+            uint32_t eCol = (ln == selEndLine) ? selEndCol : (mf_code_line_cluster_count(cs->lineBuf, lineLen) + 1u);
             if (eCol > sCol) {
-                float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, sCol, fontSize, charW, tabSize);
-                float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, eCol, fontSize, charW, tabSize);
+                float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, sCol, fontSize, charW, tabSize);
+                float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, eCol, fontSize, charW, tabSize);
                 float sw = fmaxf(charW * 0.6f, sx1 - sx0);
                 simd_float4 selFill = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z,
                                                        _theme.dark ? 0.30f : 0.22f);
@@ -4572,8 +4716,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                 uint32_t bl = (bSide == 0) ? bOpenLine : bCloseLine;
                 uint32_t bc = (bSide == 0) ? bOpenCol  : bCloseCol;
                 if (bl == ln) {
-                    float bx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, bc, fontSize, charW, tabSize);
-                    float bx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, bc + 1u, fontSize, charW, tabSize);
+                    float bx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, bc, fontSize, charW, tabSize);
+                    float bx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, bc + 1u, fontSize, charW, tabSize);
                     float bw = fmaxf(charW, bx1 - bx0);
                     simd_float4 brFill = simd_make_float4(_theme.accent.x, _theme.accent.y, _theme.accent.z,
                                                           _theme.dark ? 0.24f : 0.16f);
@@ -4585,21 +4729,24 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             }
         }
 
-        /* Syntax-highlighted token rendering via Single-Draw-Call Glyph Atlas */
+        /* Syntax-highlighted token rendering via Single-Draw-Call Glyph Atlas (O(N) incremental X scan) */
         bool nextBlockComment = inBlockComment;
-        uint32_t tokCount = mf_syntax_tokenize_line(cfg.lang, _codeLineBuf, lineLen,
+        uint32_t tokCount = mf_syntax_tokenize_line(cfg.lang, cs->lineBuf, lineLen,
                                                     inBlockComment, tokens, 256u, &nextBlockComment);
         inBlockComment = nextBlockComment;
 
+        size_t scanByte = 0;
+        uint32_t scanVCol = 0;
+        float scanX = 0.0f;
         for (uint32_t ti = 0; ti < tokCount; ti++) {
             const MfSyntaxToken *tk = &tokens[ti];
             if (tk->len_bytes == 0 || tk->start_byte >= lineLen) continue;
             size_t tLen = tk->len_bytes;
             if (tk->start_byte + tLen > lineLen) tLen = lineLen - tk->start_byte;
 
-            uint32_t startVCol = 0;
-            float tx = codeOriginX - sa.scroll_x +
-                       mf_code_byte_to_x(_gfx, _codeLineBuf, lineLen, tk->start_byte, fontSize, charW, tabSize, &startVCol);
+            mf_code_advance_x(_gfx, cs->lineBuf, lineLen, &scanByte, tk->start_byte,
+                              fontSize, charW, tabSize, &scanVCol, &scanX);
+            float tx = codeOriginX - sa.scroll_x + scanX;
             if (tx > codeClipRight + 8.0f) break;
 
             float approxEndX = tx + (float)tLen * charW * (float)tabSize;
@@ -4607,22 +4754,22 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
             BOOL tokBold = NO;
             simd_float4 tokCol = mf_code_token_color((MfTokenKind)tk->kind, _theme.dark ? YES : NO, _highContrast, &tokBold);
-            mf_code_draw_token_span(_gfx, _codeLineBuf + tk->start_byte, tLen,
-                                    tx, rowMidY, fontSize, charW, tabSize, startVCol,
+            mf_code_draw_token_span(_gfx, cs->lineBuf + tk->start_byte, tLen,
+                                    tx, rowMidY, fontSize, charW, tabSize, scanVCol,
                                     tokBold, tokCol, codeRect, _overlayMode);
         }
 
         /* Wavy GPU Diagnostic Squiggles (MF_MAT_SQUIGGLE) + Gutter Marker + Hover Tooltip */
         int lineMaxSeverity = -1;
         for (uint32_t di = 0; di < diagCount; di++) {
-            const MfDiagnostic *dg = &_codeDiags[di];
+            const MfDiagnostic *dg = &cs->diags[di];
             if (dg->line != ln) continue;
             if ((int)dg->severity > lineMaxSeverity) lineMaxSeverity = (int)dg->severity;
 
             uint32_t sCol = dg->start_col;
             uint32_t eCol = (dg->end_col > dg->start_col) ? dg->end_col : (dg->start_col + 1u);
-            float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, sCol, fontSize, charW, tabSize);
-            float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, _codeLineBuf, lineLen, eCol, fontSize, charW, tabSize);
+            float sx0 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, sCol, fontSize, charW, tabSize);
+            float sx1 = codeOriginX - sa.scroll_x + mf_code_col_to_x(_gfx, cs->lineBuf, lineLen, eCol, fontSize, charW, tabSize);
             float sqW = fmaxf(charW, sx1 - sx0);
 
             simd_float4 sqCol = _theme.danger;
@@ -4676,7 +4823,7 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             snprintf(numBuf, sizeof(numBuf), "%u", ln + 1u);
             simd_float4 numCol = isActiveLine ? _theme.text_primary : _theme.text_muted;
             [_gfx drawText:numBuf x:(innerRect.x + gutterW - 10.0f) y:rowMidY align:MF_ALIGN_RIGHT
-                      font:MF_FONT_MONO size:[self scaledFont:(fontSize * 0.88f)] bold:isActiveLine
+                      font:MF_FONT_MONO size:(fontSize * 0.88f) bold:isActiveLine
                      color:numCol alpha:(isActiveLine ? 1.0f : 0.78f)
                       clip:mf_no_clip() overlay:_overlayMode];
         }
@@ -4686,14 +4833,14 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
     /* Document-space spring-animated caret (rigid lockstep on scroll, silky spring on typing/nav) */
     if (isFocused) {
-        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, _codeLineBuf, sizeof(_codeLineBuf));
+        size_t curLineLen = mf_textbuf_copy_line(buffer, stBuf.cursor_line, cs->lineBuf, sizeof(cs->lineBuf));
         size_t curLStart = 0, curLLen = 0;
         size_t curByteInLine = 0;
         if (mf_textbuf_line_range(buffer, stBuf.cursor_line, &curLStart, &curLLen) && stBuf.cursor_byte >= curLStart) {
             curByteInLine = stBuf.cursor_byte - curLStart;
             if (curByteInLine > curLineLen) curByteInLine = curLineLen;
         }
-        float targetDocX = mf_code_byte_to_x(_gfx, _codeLineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
+        float targetDocX = mf_code_byte_to_x(_gfx, cs->lineBuf, curLineLen, curByteInLine, fontSize, charW, tabSize, NULL);
         float targetDocY = (float)stBuf.cursor_line * lineH;
 
         if (!ed->caret_inited || _reducedMotion) {
@@ -4989,11 +5136,11 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
  * 20. Zero-Alloc GPU Vector & SVG Widgets (Scratch Tessellation -> Metal)
  * ========================================================================= */
 - (void)_submitVecVerts:(uint32_t)vCount indices:(uint32_t)iCount {
-    if (!_gfx || vCount == 0u || iCount < 3u) return;
+    if (!_gfx || !_vecScratch || vCount == 0u || iCount < 3u) return;
     if (_overlayMode) {
-        [_gfx drawOverlayTriangles:_vecVerts vertexCount:vCount indices:_svgIndices indexCount:iCount];
+        [_gfx drawOverlayTriangles:_vecScratch->vecVerts vertexCount:vCount indices:_vecScratch->svgIndices indexCount:iCount];
     } else {
-        [_gfx drawTriangles:_vecVerts vertexCount:vCount indices:_svgIndices indexCount:iCount];
+        [_gfx drawTriangles:_vecScratch->vecVerts vertexCount:vCount indices:_vecScratch->svgIndices indexCount:iCount];
     }
 }
 
@@ -5004,22 +5151,24 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         [_gfx drawSmoothPolyline:pts count:count thickness:thick color:col closed:closed];
         return;
     }
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
     uint32_t n = count < MF_UI_SVG_MAX_PTS ? count : MF_UI_SVG_MAX_PTS;
     for (uint32_t i = 0; i < n; i++) {
-        _svgPts[i] = (MfSvgPoint){ pts[i].x, pts[i].y };
+        vs->svgPts[i] = (MfSvgPoint){ pts[i].x, pts[i].y };
     }
     MfSvgStrokeResult sr = mf_svg_tessellate_stroke(
-        _svgPts, n, closed ? true : false, thick,
+        vs->svgPts, n, closed ? true : false, thick,
         MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.75f,
-        _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
-        _svgIndices, MF_UI_SVG_MAX_INDICES);
+        vs->svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+        vs->svgIndices, MF_UI_SVG_MAX_INDICES);
     if (sr.vertex_count == 0u || sr.index_count < 3u) return;
     uint32_t vc = sr.vertex_count < MF_UI_VEC_MAX_VERTS ? sr.vertex_count : MF_UI_VEC_MAX_VERTS;
     for (uint32_t i = 0; i < vc; i++) {
-        _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
-                                     col, _svgStrokeVerts[i].aa);
+        vs->vecVerts[i] = mf_vec_vertex(simd_make_float2(vs->svgStrokeVerts[i].x, vs->svgStrokeVerts[i].y),
+                                        col, vs->svgStrokeVerts[i].aa);
     }
-    [_gfx drawOverlayTriangles:_vecVerts vertexCount:vc indices:_svgIndices indexCount:sr.index_count];
+    [_gfx drawOverlayTriangles:vs->vecVerts vertexCount:vc indices:vs->svgIndices indexCount:sr.index_count];
 }
 
 - (void)_renderSvgSubpaths:(const MfSvgPathResult *)pr
@@ -5030,7 +5179,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                strokeWidth:(float)strokeW
                scaleStroke:(BOOL)scaleStroke
           autoStrokeOpen:(BOOL)autoStrokeOpen {
-    if (!pr || !pr->valid || pr->vertex_count == 0u || pr->subpath_count == 0u) return;
+    MfUiVectorScratch *vs = _vecScratch;
+    if (!vs || !pr || !pr->valid || pr->vertex_count == 0u || pr->subpath_count == 0u) return;
 
     float vbX = vb.x, vbY = vb.y, vbW = vb.z, vbH = vb.w;
     if (vbW <= 0.0f || vbH <= 0.0f) {
@@ -5047,27 +5197,27 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
 
     uint32_t totalV = pr->vertex_count < MF_UI_SVG_MAX_PTS ? pr->vertex_count : MF_UI_SVG_MAX_PTS;
     for (uint32_t i = 0; i < totalV; i++) {
-        _svgPts[i].x = ox + _svgPts[i].x * scale;
-        _svgPts[i].y = oy + _svgPts[i].y * scale;
+        vs->svgPts[i].x = ox + vs->svgPts[i].x * scale;
+        vs->svgPts[i].y = oy + vs->svgPts[i].y * scale;
     }
 
     float effStrokeW = scaleStroke ? (strokeW * scale) : strokeW;
     uint32_t spCount = pr->subpath_count < MF_UI_SVG_MAX_SUBPATHS ? pr->subpath_count : MF_UI_SVG_MAX_SUBPATHS;
 
     for (uint32_t s = 0; s < spCount; s++) {
-        MfSvgSubpath sp = _svgSubpaths[s];
+        MfSvgSubpath sp = vs->svgSubpaths[s];
         if (sp.vertex_offset >= totalV || sp.vertex_count == 0u) continue;
         uint32_t scnt = sp.vertex_count;
         if (sp.vertex_offset + scnt > totalV) scnt = totalV - sp.vertex_offset;
-        const MfSvgPoint *spts = _svgPts + sp.vertex_offset;
+        const MfSvgPoint *spts = vs->svgPts + sp.vertex_offset;
 
         /* 1. Fill closed subpaths via ear-clipping triangulation */
         if (fill.w > 0.001f && sp.closed && scnt >= 3u) {
-            uint32_t triIdxN = mf_svg_triangulate(spts, scnt, _svgIndices, MF_UI_SVG_MAX_INDICES);
+            uint32_t triIdxN = mf_svg_triangulate(spts, scnt, vs->svgIndices, MF_UI_SVG_MAX_INDICES);
             if (triIdxN >= 3u) {
                 uint32_t vc = scnt < MF_UI_VEC_MAX_VERTS ? scnt : MF_UI_VEC_MAX_VERTS;
                 for (uint32_t i = 0; i < vc; i++) {
-                    _vecVerts[i] = mf_vec_vertex(simd_make_float2(spts[i].x, spts[i].y), fill, 1.0f);
+                    vs->vecVerts[i] = mf_vec_vertex(simd_make_float2(spts[i].x, spts[i].y), fill, 1.0f);
                 }
                 [self _submitVecVerts:vc indices:triIdxN];
             }
@@ -5076,13 +5226,13 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
                 MfSvgStrokeResult fr = mf_svg_tessellate_stroke(
                     spts, scnt, true, 0.45f,
                     MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.7f,
-                    _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
-                    _svgIndices, MF_UI_SVG_MAX_INDICES);
+                    vs->svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+                    vs->svgIndices, MF_UI_SVG_MAX_INDICES);
                 if (fr.vertex_count > 0u && fr.index_count >= 3u) {
                     uint32_t vc = fr.vertex_count < MF_UI_VEC_MAX_VERTS ? fr.vertex_count : MF_UI_VEC_MAX_VERTS;
                     for (uint32_t i = 0; i < vc; i++) {
-                        _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
-                                                     fill, _svgStrokeVerts[i].aa);
+                        vs->vecVerts[i] = mf_vec_vertex(simd_make_float2(vs->svgStrokeVerts[i].x, vs->svgStrokeVerts[i].y),
+                                                        fill, vs->svgStrokeVerts[i].aa);
                     }
                     [self _submitVecVerts:vc indices:fr.index_count];
                 }
@@ -5100,13 +5250,13 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
             MfSvgStrokeResult sr = mf_svg_tessellate_stroke(
                 spts, scnt, sp.closed, stW,
                 MF_SVG_JOIN_ROUND, MF_SVG_CAP_ROUND, 4.0f, 0.75f,
-                _svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
-                _svgIndices, MF_UI_SVG_MAX_INDICES);
+                vs->svgStrokeVerts, MF_UI_SVG_MAX_STROKE_VTX,
+                vs->svgIndices, MF_UI_SVG_MAX_INDICES);
             if (sr.vertex_count > 0u && sr.index_count >= 3u) {
                 uint32_t vc = sr.vertex_count < MF_UI_VEC_MAX_VERTS ? sr.vertex_count : MF_UI_VEC_MAX_VERTS;
                 for (uint32_t i = 0; i < vc; i++) {
-                    _vecVerts[i] = mf_vec_vertex(simd_make_float2(_svgStrokeVerts[i].x, _svgStrokeVerts[i].y),
-                                                 stCol, _svgStrokeVerts[i].aa);
+                    vs->vecVerts[i] = mf_vec_vertex(simd_make_float2(vs->svgStrokeVerts[i].x, vs->svgStrokeVerts[i].y),
+                                                    stCol, vs->svgStrokeVerts[i].aa);
                 }
                 [self _submitVecVerts:vc indices:sr.index_count];
             }
@@ -5125,11 +5275,13 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         mf_safety_record_fault(MF_FAULT_BOUNDS_GUARD);
         return;
     }
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
     float scale = fminf(r.z, r.w) / 24.0f;
     float tol = fmaxf(0.05f, 0.30f / fmaxf(0.15f, scale));
     MfSvgPathResult pr = mf_svg_parse_path(pathD, strlen(pathD), tol,
-                                           _svgPts, MF_UI_SVG_MAX_PTS,
-                                           _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+                                           vs->svgPts, MF_UI_SVG_MAX_PTS,
+                                           vs->svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
     simd_float4 vb = simd_make_float4(0.0f, 0.0f, 24.0f, 24.0f);
     if (strokeW > 0.0f) {
         [self _renderSvgSubpaths:&pr viewBox:vb rect:r
@@ -5154,11 +5306,13 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         mf_safety_record_fault(MF_FAULT_NAN_GUARD);
         return;
     }
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
     float vbScale = (vb.z > 0.0f && vb.w > 0.0f) ? fminf(r.z / vb.z, r.w / vb.w) : 1.0f;
     float tol = fmaxf(0.05f, 0.35f / fmaxf(0.15f, vbScale));
     MfSvgPathResult pr = mf_svg_parse_path(pathD, strlen(pathD), tol,
-                                           _svgPts, MF_UI_SVG_MAX_PTS,
-                                           _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+                                           vs->svgPts, MF_UI_SVG_MAX_PTS,
+                                           vs->svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
     [self _renderSvgSubpaths:&pr viewBox:vb rect:r
                         fill:fill stroke:stroke strokeWidth:fmaxf(0.0f, strokeW)
                  scaleStroke:NO autoStrokeOpen:NO];
@@ -5170,6 +5324,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         return;
     }
     if (!mf_ui_guard_rect(r)) return;
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
 
     simd_float4 vb;
     if (doc->has_viewbox && doc->viewbox_w > 0.0f && doc->viewbox_h > 0.0f) {
@@ -5196,8 +5352,8 @@ static void mf_code_draw_token_span(MFMetalContext *gfx,
         if (fill.w <= 0.001f && stroke.w <= 0.001f) continue;
 
         MfSvgPathResult pr = mf_svg_shape_flatten(doc, i, tol,
-                                                  _svgPts, MF_UI_SVG_MAX_PTS,
-                                                  _svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
+                                                  vs->svgPts, MF_UI_SVG_MAX_PTS,
+                                                  vs->svgSubpaths, MF_UI_SVG_MAX_SUBPATHS);
         [self _renderSvgSubpaths:&pr viewBox:vb rect:r
                             fill:fill stroke:stroke strokeWidth:fmaxf(0.0f, sh->stroke_width)
                      scaleStroke:YES autoStrokeOpen:NO];
@@ -5322,6 +5478,8 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
     }
 
     /* Plot series with LTTB downsampling + GPU area fill + smooth polyline */
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
     [_gfx pushClipRect:simd_make_float4(plotX - 2.0f, plotY - 4.0f, plotW + 4.0f, plotH + 8.0f)];
 
     uint32_t targetPts = (uint32_t)fminf((float)MF_UI_CHART_MAX_PTS, fmaxf(32.0f, plotW * 0.70f));
@@ -5334,17 +5492,15 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
     for (int s = 0; s < seriesCount; s++) {
         if (!series[s].values || series[s].count < 2u) continue;
         simd_float4 col = mf_ui_is_finite_f4(series[s].color) ? series[s].color : _theme.accent;
-        uint32_t n = mf_chart_lttb(NULL, series[s].values, series[s].count, targetPts, _chartPts);
+        uint32_t n = mf_chart_lttb(NULL, series[s].values, series[s].count, targetPts, vs->chartPts);
         if (n < 2u) continue;
         if (n > MF_UI_CHART_MAX_PTS) n = MF_UI_CHART_MAX_PTS;
 
         float xDenom = fmaxf(1.0f, (float)(series[s].count - 1u));
-        MfChartPoint hitPts[MF_UI_CHART_MAX_PTS];
         for (uint32_t i = 0; i < n; i++) {
-            float sx = plotX + (_chartPts[i].x / xDenom) * plotW;
-            float sy = plotY + plotH - ((_chartPts[i].y - lo) / ySpan) * plotH;
-            _chartScreenPts[i] = simd_make_float2(sx, sy);
-            hitPts[i] = (MfChartPoint){ sx, sy };
+            float sx = plotX + (vs->chartPts[i].x / xDenom) * plotW;
+            float sy = plotY + plotH - ((vs->chartPts[i].y - lo) / ySpan) * plotH;
+            vs->chartScreenPts[i] = simd_make_float2(sx, sy);
         }
 
         /* Translucent vertical-gradient GPU area triangle strip */
@@ -5353,28 +5509,32 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
             simd_float4 botC = simd_make_float4(col.x, col.y, col.z, 0.01f);
             float baseY = plotY + plotH;
             for (uint32_t i = 0; i < n; i++) {
-                _vecVerts[i * 2u]      = mf_vec_vertex(_chartScreenPts[i], topC, 1.0f);
-                _vecVerts[i * 2u + 1u] = mf_vec_vertex(simd_make_float2(_chartScreenPts[i].x, baseY), botC, 1.0f);
+                vs->vecVerts[i * 2u]      = mf_vec_vertex(vs->chartScreenPts[i], topC, 1.0f);
+                vs->vecVerts[i * 2u + 1u] = mf_vec_vertex(simd_make_float2(vs->chartScreenPts[i].x, baseY), botC, 1.0f);
             }
             uint32_t idxN = 0u;
             for (uint32_t i = 0; i + 1u < n; i++) {
                 uint32_t a = i * 2u, b = a + 1u, c = a + 2u, d = a + 3u;
-                _svgIndices[idxN++] = a; _svgIndices[idxN++] = b; _svgIndices[idxN++] = c;
-                _svgIndices[idxN++] = c; _svgIndices[idxN++] = b; _svgIndices[idxN++] = d;
+                vs->svgIndices[idxN++] = a; vs->svgIndices[idxN++] = b; vs->svgIndices[idxN++] = c;
+                vs->svgIndices[idxN++] = c; vs->svgIndices[idxN++] = b; vs->svgIndices[idxN++] = d;
             }
             [self _submitVecVerts:(n * 2u) indices:idxN];
         }
 
-        [self _drawPolylinePoints:_chartScreenPts count:n thickness:2.2f color:col closed:NO];
+        [self _drawPolylinePoints:vs->chartScreenPts count:n thickness:2.2f color:col closed:NO];
 
-        /* Interactive hover hit detection via mf_chart_hit_series */
+        /* Interactive hover hit detection via mf_chart_hit_series (only built when hovered) */
         if (plotHovered) {
+            MfChartPoint hitPts[MF_UI_CHART_MAX_PTS];
+            for (uint32_t i = 0; i < n; i++) {
+                hitPts[i] = (MfChartPoint){ vs->chartScreenPts[i].x, vs->chartScreenPts[i].y };
+            }
             MfChartHit hit = mf_chart_hit_series(hitPts, n, (float)_mouse.x, (float)_mouse.y, bestHitDist);
             if (hit.index >= 0 && (uint32_t)hit.index < n && hit.distance < bestHitDist) {
                 bestHitDist = hit.distance;
                 bestHitX = hit.point_x;
                 bestHitY = hit.point_y;
-                bestHitVal = _chartPts[hit.index].y;
+                bestHitVal = vs->chartPts[hit.index].y;
                 bestHitSeries = s;
                 bestHitColor = col;
             }
@@ -5614,6 +5774,8 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
     }
 
     /* Tessellate all donut slices into single GPU vector mesh with analytical outer/inner AA feather */
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
     uint32_t vtxN = 0u;
     uint32_t idxN = 0u;
     const float feather = 0.85f;
@@ -5650,21 +5812,21 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
             for (uint32_t k = 0; k <= segs; k++) {
                 float ang = a0 + span * ((float)k / (float)segs);
                 float ca = cosf(ang), sa = sinf(ang);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r0, cy + sa * r0), col, 0.0f);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r1, cy + sa * r1), col, 1.0f);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r2, cy + sa * r2), col, 1.0f);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r3, cy + sa * r3), col, 0.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r0, cy + sa * r0), col, 0.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r1, cy + sa * r1), col, 1.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r2, cy + sa * r2), col, 1.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * r3, cy + sa * r3), col, 0.0f);
             }
             for (uint32_t k = 0; k < segs; k++) {
                 uint32_t c0 = base + k * 4u;
                 uint32_t c1 = c0 + 4u;
                 for (uint32_t band = 0; band < 3u; band++) {
-                    _svgIndices[idxN++] = c0 + band;
-                    _svgIndices[idxN++] = c0 + band + 1u;
-                    _svgIndices[idxN++] = c1 + band;
-                    _svgIndices[idxN++] = c1 + band;
-                    _svgIndices[idxN++] = c0 + band + 1u;
-                    _svgIndices[idxN++] = c1 + band + 1u;
+                    vs->svgIndices[idxN++] = c0 + band;
+                    vs->svgIndices[idxN++] = c0 + band + 1u;
+                    vs->svgIndices[idxN++] = c1 + band;
+                    vs->svgIndices[idxN++] = c1 + band;
+                    vs->svgIndices[idxN++] = c0 + band + 1u;
+                    vs->svgIndices[idxN++] = c1 + band + 1u;
                 }
             }
         } else {
@@ -5673,20 +5835,20 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
             uint32_t needI = segs * 9u;
             if (vtxN + needV > MF_UI_VEC_MAX_VERTS || idxN + needI > MF_UI_SVG_MAX_INDICES) break;
             uint32_t centerIdx = vtxN;
-            _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx, cy), col, 1.0f);
+            vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx, cy), col, 1.0f);
             uint32_t rimBase = vtxN;
             for (uint32_t k = 0; k <= segs; k++) {
                 float ang = a0 + span * ((float)k / (float)segs);
                 float ca = cosf(ang), sa = sinf(ang);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * rOut, cy + sa * rOut), col, 1.0f);
-                _vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * (rOut + feather), cy + sa * (rOut + feather)), col, 0.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * rOut, cy + sa * rOut), col, 1.0f);
+                vs->vecVerts[vtxN++] = mf_vec_vertex(simd_make_float2(cx + ca * (rOut + feather), cy + sa * (rOut + feather)), col, 0.0f);
             }
             for (uint32_t k = 0; k < segs; k++) {
                 uint32_t p0 = rimBase + k * 2u;
                 uint32_t p1 = p0 + 2u;
-                _svgIndices[idxN++] = centerIdx; _svgIndices[idxN++] = p0; _svgIndices[idxN++] = p1;
-                _svgIndices[idxN++] = p0; _svgIndices[idxN++] = p0 + 1u; _svgIndices[idxN++] = p1;
-                _svgIndices[idxN++] = p1; _svgIndices[idxN++] = p0 + 1u; _svgIndices[idxN++] = p1 + 1u;
+                vs->svgIndices[idxN++] = centerIdx; vs->svgIndices[idxN++] = p0; vs->svgIndices[idxN++] = p1;
+                vs->svgIndices[idxN++] = p0; vs->svgIndices[idxN++] = p0 + 1u; vs->svgIndices[idxN++] = p1;
+                vs->svgIndices[idxN++] = p1; vs->svgIndices[idxN++] = p0 + 1u; vs->svgIndices[idxN++] = p1 + 1u;
             }
         }
     }
@@ -5802,11 +5964,13 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
     MfSpectrumSlot *slot = [self _spectrumSlotForHash:h];
 
     /* Read live audio scope (up to 512 samples) + Master bus RMS meter */
-    memset(_fftSamples, 0, sizeof(_fftSamples));
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    if (!vs) return;
+    memset(vs->fftSamples, 0, sizeof(vs->fftSamples));
     float peakL = 0.0f, peakR = 0.0f;
-    uint32_t got = mf_audio_read_scope(_fftSamples, MF_UI_FFT_MAX_N, &peakL, &peakR);
+    uint32_t got = mf_audio_read_scope(vs->fftSamples, MF_UI_FFT_MAX_N, &peakL, &peakR);
     uint32_t fftN = (got >= 512u) ? 512u : 256u;
-    uint32_t bins = mf_fft_real_magnitude(_fftSamples, fftN, true, _fftMagLin, _fftMagDb);
+    uint32_t bins = mf_fft_real_magnitude(vs->fftSamples, fftN, true, vs->fftMagLin, vs->fftMagDb);
 
     float busPkL = 0.0f, busPkR = 0.0f, busRmsL = 0.0f, busRmsR = 0.0f;
     mf_audio_bus_meter(MF_AUDIO_BUS_MASTER, &busPkL, &busPkR, &busRmsL, &busRmsR);
@@ -5875,7 +6039,7 @@ static void mf_ui_format_num(float v, char *buf, size_t cap) {
             if (i1 < i0) i1 = i0;
             float maxDb = -120.0f;
             for (uint32_t k = i0; k <= i1; k++) {
-                float db = _fftMagDb[k];
+                float db = vs->fftMagDb[k];
                 if (isfinite(db) && db > maxDb) maxDb = db;
             }
             /* Map [-68 dB, -2 dB] -> [0, 1] */
@@ -6077,7 +6241,8 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     }
 
     /* 1. Render cubic Bezier edges with subtle animated signal flow pulse */
-    for (uint32_t ei = 0; ei < MF_GRAPH_MAX_EDGES; ei++) {
+    MfUiVectorScratch *vs = [self _ensureVecScratch];
+    for (uint32_t ei = 0; vs && ei < MF_GRAPH_MAX_EDGES; ei++) {
         const MfGraphEdge *e = &graph->edges[ei];
         if (!e->alive) continue;
         if (e->from_port >= MF_GRAPH_MAX_PORTS || e->to_port >= MF_GRAPH_MAX_PORTS) continue;
@@ -6094,16 +6259,16 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
         float x1 = r.x + tn->x + tp->local_x;
         float y1 = r.y + tn->y + tp->local_y;
 
-        uint32_t wn = mf_graph_sample_wire(x0, y0, x1, y1, 0.48f, _chartPts, 28u);
+        uint32_t wn = mf_graph_sample_wire(x0, y0, x1, y1, 0.48f, vs->chartPts, 28u);
         if (wn < 2u) continue;
         for (uint32_t k = 0; k < wn; k++) {
-            _chartScreenPts[k] = simd_make_float2(_chartPts[k].x, _chartPts[k].y);
+            vs->chartScreenPts[k] = simd_make_float2(vs->chartPts[k].x, vs->chartPts[k].y);
         }
         simd_float4 wcol = mf_graph_type_color(fp->type_id, _theme.accent);
         /* Soft wire glow + crisp Bezier stroke */
-        [self _drawPolylinePoints:_chartScreenPts count:wn thickness:5.2f
+        [self _drawPolylinePoints:vs->chartScreenPts count:wn thickness:5.2f
                             color:simd_make_float4(wcol.x, wcol.y, wcol.z, 0.18f) closed:NO];
-        [self _drawPolylinePoints:_chartScreenPts count:wn thickness:2.4f
+        [self _drawPolylinePoints:vs->chartScreenPts count:wn thickness:2.4f
                             color:wcol closed:NO];
 
         /* Subtle animated flow pulse traveling from output -> input */
@@ -6113,7 +6278,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
             uint32_t idx0 = (uint32_t)fIdx;
             uint32_t idx1 = (idx0 + 1u < wn) ? (idx0 + 1u) : idx0;
             float frac = fIdx - (float)idx0;
-            simd_float2 pt = _chartScreenPts[idx0] + (_chartScreenPts[idx1] - _chartScreenPts[idx0]) * frac;
+            simd_float2 pt = vs->chartScreenPts[idx0] + (vs->chartScreenPts[idx1] - vs->chartScreenPts[idx0]) * frac;
             [_gfx drawRoundedRect:simd_make_float4(pt.x - 3.2f, pt.y - 3.2f, 6.4f, 6.4f)
                              fill:mf_rgba(0xFFFFFF, 0.92f) border:wcol
                            radius:3.2f borderWidth:1.2f clip:mf_no_clip() overlay:_overlayMode];
@@ -6121,20 +6286,20 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     }
 
     /* 2. Active in-progress dragged wire preview */
-    if (_graphWireWid == h && _activeDragId == wireDragId && _mouseDown &&
+    if (vs && _graphWireWid == h && _activeDragId == wireDragId && _mouseDown &&
         _graphWireFromPort >= 0 && (uint32_t)_graphWireFromPort < MF_GRAPH_MAX_PORTS) {
         const MfGraphPort *fp = &graph->ports[_graphWireFromPort];
         if (fp->alive && fp->node_id < MF_GRAPH_MAX_NODES && graph->nodes[fp->node_id].alive) {
             const MfGraphNode *fn = &graph->nodes[fp->node_id];
             float x0 = r.x + fn->x + fp->local_x;
             float y0 = r.y + fn->y + fp->local_y;
-            uint32_t wn = mf_graph_sample_wire(x0, y0, (float)_mouse.x, (float)_mouse.y, 0.48f, _chartPts, 24u);
+            uint32_t wn = mf_graph_sample_wire(x0, y0, (float)_mouse.x, (float)_mouse.y, 0.48f, vs->chartPts, 24u);
             if (wn >= 2u) {
                 for (uint32_t k = 0; k < wn; k++) {
-                    _chartScreenPts[k] = simd_make_float2(_chartPts[k].x, _chartPts[k].y);
+                    vs->chartScreenPts[k] = simd_make_float2(vs->chartPts[k].x, vs->chartPts[k].y);
                 }
                 simd_float4 pcol = mf_graph_type_color(fp->type_id, _theme.accent);
-                [self _drawPolylinePoints:_chartScreenPts count:wn thickness:2.4f
+                [self _drawPolylinePoints:vs->chartScreenPts count:wn thickness:2.4f
                                     color:simd_make_float4(pcol.x, pcol.y, pcol.z, 0.85f) closed:NO];
             }
         }
@@ -6578,7 +6743,7 @@ static simd_float4 mf_graph_type_color(uint32_t typeId, simd_float4 accent) {
     /* 4. Hardware Rounded Clip + 1-Draw-Call GPU Canvas Mesh Tessellation */
     [_gfx pushRoundedClipRect:r radius:rad];
 
-    if (_canvasVerts && _canvasIndices) {
+    if ([self _ensureCanvasScratch]) {
         uint32_t maxV = _overlayMode ? 6144u : 30720u;
         uint32_t maxI = _overlayMode ? 12288u : 61440u;
         uint32_t vCount = 0u, iCount = 0u, culled = 0u;

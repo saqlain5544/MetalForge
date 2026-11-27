@@ -23,6 +23,16 @@ void  mf_arena_destroy(MfArena *a);
 void  mf_arena_reset(MfArena *a);
 void *mf_arena_alloc(MfArena *a, size_t size, size_t align);
 
+static inline size_t mf_arena_used(const MfArena *a) {
+    if (!a || !a->base) return 0;
+    return a->offset <= a->capacity ? a->offset : a->capacity;
+}
+
+static inline size_t mf_arena_remaining(const MfArena *a) {
+    if (!a || !a->base || a->offset >= a->capacity) return 0;
+    return a->capacity - a->offset;
+}
+
 /* =========================================================================
  * 2. 1D Scalar Kalman Filter with Adaptive 3-Sigma Outlier Gate
  * ========================================================================= */
@@ -91,6 +101,14 @@ void  mf_ring_push(MfRingBuf *rb, float v);
 float mf_ring_mean(const MfRingBuf *rb);
 float mf_ring_stddev(const MfRingBuf *rb);
 float mf_ring_cv(const MfRingBuf *rb);
+
+static inline void mf_ring_reset(MfRingBuf *rb) {
+    if (!rb) return;
+    rb->count = 0;
+    rb->head = 0;
+    rb->ewma = 0.0f;
+    rb->ewma_init = false;
+}
 
 /* =========================================================================
  * 6. UTF-8 / UTF-32 Codec & FNV-1a 64-bit Fast Hashing

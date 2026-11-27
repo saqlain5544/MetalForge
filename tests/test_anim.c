@@ -184,6 +184,48 @@ static int test_timeline_scroll_pools(void) {
     CHECK(mf_shake_step(&sh, 0.016f), "shake active");
     for (int i = 0; i < 60; i++) mf_shake_step(&sh, 0.016f);
     CHECK(!mf_shake_step(&sh, 0.016f) && sh.offset_x == 0.0f, "shake decays to zero");
+
+    /* C-ABI struct parity, new inline helpers & numerical regression checks */
+    _Static_assert(sizeof(MfSpring1D) == 8, "MfSpring1D ABI size");
+    _Static_assert(sizeof(MfSpring2D) == 16, "MfSpring2D ABI size");
+    _Static_assert(sizeof(MfSpringConfig) == 8, "MfSpringConfig ABI size");
+
+    MfSpring1D s1m = mf_spring1d_make(12.5f);
+    MfSpring2D s2m = mf_spring2d_make(3.0f, 4.0f);
+    CHECK(s1m.x == 12.5f && s1m.v == 0.0f && s2m.x == 3.0f && s2m.y == 4.0f && s2m.vx == 0.0f && s2m.vy == 0.0f,
+          "mf_spring1d_make / mf_spring2d_make helpers");
+
+    /* Extreme overdamped spring stays finite (f64 promotion prevents 0*-Inf=NaN) */
+    MfSpring1D s_ext = mf_spring1d_make(0.0f);
+    s_ext.v = 10.0f;
+    mf_spring_step(&s_ext, 100.0f, (MfSpringConfig){ 1.0e6f, 1.0e6f }, 1.0e-6f);
+    CHECK(isfinite(s_ext.x) && isfinite(s_ext.v), "extreme overdamped spring stays finite");
+
+    /* Steep / zero-slope cubic bezier bracketed solver accuracy */
+    float bz_steep = mf_cubic_bezier(1.0f, 0.0f, 0.0f, 1.0f, 0.5f);
+    CHECK(fabsf(bz_steep - 0.5f) < 1e-4f, "cubicBezier(1,0,0,1) midpoint exact");
+    float bz_zero = mf_cubic_bezier(0.0f, 0.0f, 0.0f, 1.0f, 0.125f); /* u=0.5 -> 3*(0.25)-2*(0.125)=0.5 */
+    CHECK(fabsf(bz_zero - 0.5f) < 1e-4f, "cubicBezier(0,0,0,1) t=0.125 exact == 0.5");
+
+    /* ScrollView max_x / max_y inline helpers */
+    MfScrollView sv_h;
+    mf_scroll_view_init(&sv_h, 400.0f, 600.0f, 1000.0f, 500.0f);
+    CHECK(fabsf(mf_scroll_view_max_x(&sv_h) - 600.0f) < 1e-4f && mf_scroll_view_max_y(&sv_h) == 0.0f,
+          "mf_scroll_view_max_x / max_y helpers exact");
+    CHECK(mf_scroll_view_max_x(NULL) == 0.0f && mf_scroll_view_max_y(NULL) == 0.0f, "scroll_view max helpers NULL safe");
+
+    /* Looping timeline huge dt stays finite */
+    MfTimeline tl_big;
+    mf_timeline_init(&tl_big);
+    uint32_t lid = mf_timeline_start_loop(&tl_big, 0.0f, 100.0f, 0.5f, MF_EASE_LINEAR, true);
+    mf_timeline_tick(&tl_big, 1.0e38f);
+    CHECK(isfinite(mf_timeline_value(&tl_big, lid, -1.0f)), "timeline loop huge dt finite");
+
+    /* Shake exact zero on settling tick */
+    MfShake sh2 = {0};
+    mf_shake_trigger(&sh2, 0.05f, 26.0f, 5.0f);
+    CHECK(!mf_shake_step(&sh2, 0.02f) && sh2.offset_x == 0.0f && sh2.offset_y == 0.0f && sh2.trauma == 0.0f,
+          "shake snaps to exact zero on settling tick");
     return 0;
 }
 

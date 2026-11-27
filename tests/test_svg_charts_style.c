@@ -39,6 +39,13 @@ int main(void) {
     /* =====================================================================
      * 1. Zero-Alloc SVG Parser, XML Doc Loader, Triangulator, Stroke & Icons
      * ===================================================================== */
+    _Static_assert(sizeof(MfSvgShape) == 72, "MfSvgShape must be tightly packed 72 bytes");
+    _Static_assert(sizeof(MfGraphNode) == 24, "MfGraphNode must be tightly packed 24 bytes");
+    _Static_assert(sizeof(MfGraphPort) == 20, "MfGraphPort must be tightly packed 20 bytes");
+    _Static_assert(sizeof(MfGraphEdge) == 8, "MfGraphEdge must be tightly packed 8 bytes");
+    CHECK(sizeof(MfSvgDoc) == mf_svg_doc_struct_size(), "C sizeof(MfSvgDoc) matches Zig @sizeOf(SvgDoc)");
+    CHECK(sizeof(MfNodeGraph) == mf_graph_struct_size(), "C sizeof(MfNodeGraph) matches Zig @sizeOf(NodeGraph)");
+
     MfSvgPoint verts[512];
     MfSvgSubpath sps[16];
 
@@ -123,6 +130,29 @@ int main(void) {
               "builtin icon fits cleanly inside 24x24 viewBox");
     }
     CHECK(mf_svg_builtin_icon(MF_ICON_COUNT) == NULL, "out-of-range icon_id returns NULL");
+
+    /* 1b. SVG regression tests: post-Z command, 0e50, <g> opacity inheritance, attr order, CDATA, helpers */
+    const char *post_z_d = "M0 0 L10 0 L10 10 Z L20 20";
+    MfSvgPathResult pzr = mf_svg_parse_path(post_z_d, strlen(post_z_d), 0.25f, verts, 512, sps, 16);
+    CHECK(pzr.valid && pzr.subpath_count == 2 && sps[1].vertex_count == 2 &&
+          fabsf(verts[sps[1].vertex_offset].x) < 1e-4f && fabsf(verts[sps[1].vertex_offset + 1].x - 20.0f) < 1e-4f,
+          "post-Z L command preserves subpath origin");
+    const char *zexp_d = "M0e50 0 L1 1";
+    MfSvgPathResult zer = mf_svg_parse_path(zexp_d, strlen(zexp_d), 0.25f, verts, 512, sps, 16);
+    CHECK(zer.valid && fabsf(verts[0].x) < 1e-6f, "0e50 parses to 0.0");
+
+    const char *g_xml =
+        "<svg viewBox=\"0 0 50 50\"><![CDATA[<rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/>]]>"
+        "<g opacity=\"0.5\"><rect x=\"1\" y=\"1\" width=\"10\" height=\"10\" fill-opacity=\"0.4\" fill=\"#ff0000\"/></g>"
+        "<circle cx=\"20\" cy=\"20\" r=\"5\" fill=\"rgba(0, 255, 0, 50%)\"/></svg>";
+    MfSvgDoc gdoc;
+    CHECK(mf_svg_parse_doc(g_xml, strlen(g_xml), &gdoc) && gdoc.shape_count == 2, "CDATA skipped & <g> parsed");
+    CHECK(fabsf(gdoc.shapes[0].opacity - 0.5f) < 1e-4f && fabsf(gdoc.shapes[0].fill.a - 0.4f) < 1e-4f,
+          "<g> opacity & order-independent fill-opacity");
+    CHECK(fabsf(gdoc.shapes[1].opacity - 1.0f) < 1e-4f && fabsf(gdoc.shapes[1].fill.a - 0.5f) < 1e-4f,
+          "</g> pops opacity & CSS4 % alpha parsed");
+    CHECK(mf_svg_shape_is_visible(&gdoc.shapes[0]) && fabsf(mf_svg_point(3.0f, 4.0f).y - 4.0f) < 1e-6f,
+          "SVG inline helpers work");
 
     /* =====================================================================
      * 2. High-Performance Charts, 1M-Point LTTB, Radix-2 Real FFT & NodeGraph
@@ -222,6 +252,20 @@ int main(void) {
     CHECK(mf_graph_sample_wire(100, 25, 150, 25, 0.5f, wire, 16) == 16 &&
           fabsf(wire[0].x - 100.0f) < 1e-4f && fabsf(wire[15].x - 150.0f) < 1e-4f,
           "cubic Bezier wire sampling exact");
+
+    /* 2b. Charts & NodeGraph regression tests */
+    MfNiceTicks small_nt = mf_chart_nice_ticks(0.05f, 0.05f, 5);
+    CHECK(small_nt.valid && (small_nt.nice_max - small_nt.nice_min) < 0.1f, "small constant niceTicks tight range");
+    CHECK(mf_chart_hit_series(series, 3, 5.0f, 5.0f, 0.0f).index == 1 &&
+          mf_chart_hit_series(series, 3, 5.1f, 5.0f, 0.0f).index == -1, "hit_series max_dist==0 exact match");
+    CHECK(mf_ohlc_is_bullish(&bars[0]) && !mf_ohlc_is_bullish(&bars[1]), "mf_ohlc_is_bullish helper");
+    float pwx = 0.0f, pwy = 0.0f;
+    CHECK(mf_graph_port_world_pos(&g, (uint32_t)p0o, &pwx, &pwy) &&
+          fabsf(pwx - 100.0f) < 1e-4f && fabsf(pwy - 25.0f) < 1e-4f, "mf_graph_port_world_pos helper");
+    g.edges[100].alive = true;
+    g.edges[100].from_port = 999;
+    g.edges[100].to_port = 999;
+    CHECK(mf_graph_topo_sort(&g, topo, 8) == 3, "topo_sort guards corrupt OOB port indices");
 
     /* =====================================================================
      * 3. Universal Any-Style Design Tokens, Oklab Morphing & Safety Auditor

@@ -5,7 +5,7 @@ const POISON_ON_FREE: bool = builtin.mode == .debug or builtin.mode == .safe;
 /// Apple Silicon M-series L2 spatial prefetcher cache-line pair size (128 bytes).
 pub const APPLE_CACHELINE: usize = 128;
 
-pub const VERSION_MAJOR: u32 = 5;
+pub const VERSION_MAJOR: u32 = 6;
 pub const VERSION_MINOR: u32 = 0;
 pub const VERSION_PATCH: u32 = 0;
 pub const VERSION_STRING: [:0]const u8 = "6.0.0";
@@ -32,14 +32,14 @@ pub const FrameArena = extern struct {
     total_swaps: u64 = 0,
 
     pub fn init(bytes_per_frame: usize) ?FrameArena {
-        if (bytes_per_frame == 0) return null;
-        const b0 = std.heap.page_allocator.alloc(u8, bytes_per_frame) catch return null;
-        const b1 = std.heap.page_allocator.alloc(u8, bytes_per_frame) catch {
-            std.heap.page_allocator.free(b0);
-            return null;
-        };
+        if (bytes_per_frame == 0 or bytes_per_frame > std.math.maxInt(usize) - APPLE_CACHELINE) return null;
+        // Coalesce both ping-pong buffers into a single contiguous page-allocated block
+        // (saves a full 16 KB Apple Silicon OS page and 1 mmap/munmap pair on small/medium arenas).
+        const stride = std.mem.alignForward(usize, bytes_per_frame, APPLE_CACHELINE);
+        const total = std.math.mul(usize, stride, 2) catch return null;
+        const mem = std.heap.page_allocator.alloc(u8, total) catch return null;
         return .{
-            .buf = .{ b0.ptr, b1.ptr },
+            .buf = .{ mem.ptr, mem.ptr + stride },
             .capacity_per_frame = bytes_per_frame,
             .offset = .{ 0, 0 },
             .active_idx = 0,
@@ -49,10 +49,21 @@ pub const FrameArena = extern struct {
     }
 
     pub fn deinit(self: *FrameArena) void {
-        inline for (0..2) |i| {
-            if (self.buf[i]) |ptr| {
-                std.heap.page_allocator.free(ptr[0..self.capacity_per_frame]);
+        if (self.buf[0]) |p0| {
+            if (self.capacity_per_frame > 0 and self.capacity_per_frame <= std.math.maxInt(usize) - APPLE_CACHELINE) {
+                const stride = std.mem.alignForward(usize, self.capacity_per_frame, APPLE_CACHELINE);
+                if (self.buf[1]) |p1| {
+                    if (@intFromPtr(p1) == @intFromPtr(p0) + stride) {
+                        std.heap.page_allocator.free(p0[0 .. stride * 2]);
+                        self.* = .{};
+                        return;
+                    }
+                    std.heap.page_allocator.free(p1[0..self.capacity_per_frame]);
+                }
             }
+            std.heap.page_allocator.free(p0[0..self.capacity_per_frame]);
+        } else if (self.buf[1]) |p1| {
+            std.heap.page_allocator.free(p1[0..self.capacity_per_frame]);
         }
         self.* = .{};
     }
@@ -70,7 +81,7 @@ pub const FrameArena = extern struct {
         if (size == 0 or self.offset[idx] > self.capacity_per_frame) return null;
         const al = if (align_in == 0) @as(usize, 8) else align_in;
         if (!std.math.isPowerOfTwo(al)) return null;
-        const cur_addr = @intFromPtr(base) + self.offset[idx];
+        const cur_addr = std.math.add(usize, @intFromPtr(base), self.offset[idx]) catch return null;
         const sum = std.math.add(usize, cur_addr, al - 1) catch return null;
         const aligned_addr = sum & ~(al - 1);
         const rel = aligned_addr - @intFromPtr(base);
@@ -363,12 +374,15 @@ pub fn SlabPool(comptime T: type, comptime cap: usize) type {
 }
 
 /// Runtime-sized fixed-block C-ABI SlabPool with 64-byte cache-line-aligned slots,
-/// intrusive freelist, 64-bit generational handles, head/tail canaries, and 0xDE poison-on-free.
+/// single-mmap header+buffer coalescing, intrusive freelist, 64-bit generational handles,
+/// head/tail canaries, and 0xDE poison-on-free.
 pub const CSlabPool = struct {
     const HEADER_BYTES: usize = 16; // head_canary(8) + gen(4) + state(4)
     const TAIL_BYTES: usize = 8; // tail_canary(8)
+    const SLOT_ALIGN: usize = 64; // L1D cache-line alignment (16B payload alignment guaranteed)
 
     slab_buf: []u8,
+    backing_bytes: usize,
     slot_stride: usize,
     payload_size: usize,
     user_block_size: u32,
@@ -388,18 +402,19 @@ pub const CSlabPool = struct {
         // Round payload up to multiple of 8 bytes (min 8) so tail_canary is 8-byte aligned
         const aligned_payload = std.mem.alignForward(usize, @max(block_size, 8), 8);
         const raw_slot = std.math.add(usize, HEADER_BYTES + TAIL_BYTES, aligned_payload) catch return null;
-        // Pad every slot to a multiple of 128 bytes (Apple Silicon L2 cache-line pair)
-        const stride = std.mem.alignForward(usize, raw_slot, APPLE_CACHELINE);
+        const stride = std.mem.alignForward(usize, raw_slot, SLOT_ALIGN);
         const total_bytes = std.math.mul(usize, stride, capacity) catch return null;
 
-        const pool = std.heap.page_allocator.create(CSlabPool) catch return null;
-        const buf = std.heap.page_allocator.alloc(u8, total_bytes) catch {
-            std.heap.page_allocator.destroy(pool);
-            return null;
-        };
+        // Single contiguous page-allocated block for [CSlabPool | slab_buf] (saves 16 KB page)
+        const header_off = std.mem.alignForward(usize, @sizeOf(CSlabPool), SLOT_ALIGN);
+        const backing_bytes = std.math.add(usize, header_off, total_bytes) catch return null;
+        const raw = std.heap.page_allocator.alloc(u8, backing_bytes) catch return null;
+        const pool: *CSlabPool = @ptrCast(@alignCast(raw.ptr));
+        const buf = raw[header_off .. header_off + total_bytes];
 
         pool.* = .{
             .slab_buf = buf,
+            .backing_bytes = backing_bytes,
             .slot_stride = stride,
             .payload_size = aligned_payload,
             .user_block_size = @intCast(block_size),
@@ -431,8 +446,9 @@ pub const CSlabPool = struct {
     }
 
     pub fn destroy(self: *CSlabPool) void {
-        std.heap.page_allocator.free(self.slab_buf);
-        std.heap.page_allocator.destroy(self);
+        const raw: [*]u8 = @ptrCast(self);
+        const len = self.backing_bytes;
+        std.heap.page_allocator.free(raw[0..len]);
     }
 
     inline fn slotSlice(self: *const CSlabPool, idx: usize) []u8 {
@@ -551,6 +567,7 @@ pub const StringInterner = struct {
     arena_used: usize,
     entries: []Entry,
     buckets: []u32,
+    backing_bytes: usize,
     table_mask: usize,
     max_strings: u32,
     str_count: u32,
@@ -572,22 +589,21 @@ pub const StringInterner = struct {
         const min_buckets = std.math.mul(usize, max_strings, 2) catch return null;
         const table_cap = std.math.ceilPowerOfTwo(usize, @max(min_buckets, 8)) catch return null;
 
-        const self = std.heap.page_allocator.create(StringInterner) catch return null;
-        const arena = std.heap.page_allocator.alloc(u8, arena_bytes) catch {
-            std.heap.page_allocator.destroy(self);
-            return null;
-        };
-        const entries = std.heap.page_allocator.alloc(Entry, max_strings) catch {
-            std.heap.page_allocator.free(arena);
-            std.heap.page_allocator.destroy(self);
-            return null;
-        };
-        const buckets = std.heap.page_allocator.alloc(u32, table_cap) catch {
-            std.heap.page_allocator.free(entries);
-            std.heap.page_allocator.free(arena);
-            std.heap.page_allocator.destroy(self);
-            return null;
-        };
+        // Coalesce [StringInterner | entries | buckets | arena] into ONE contiguous
+        // page allocation (saves 3 Apple Silicon 16 KB pages = 48 KB + 3 mmap/munmap calls!).
+        const entries_off = std.mem.alignForward(usize, @sizeOf(StringInterner), @alignOf(Entry));
+        const entries_bytes = std.math.mul(usize, max_strings, @sizeOf(Entry)) catch return null;
+        const after_entries = std.math.add(usize, entries_off, entries_bytes) catch return null;
+        const buckets_off = std.mem.alignForward(usize, after_entries, @alignOf(u32));
+        const buckets_bytes = std.math.mul(usize, table_cap, @sizeOf(u32)) catch return null;
+        const arena_off = std.math.add(usize, buckets_off, buckets_bytes) catch return null;
+        const backing_bytes = std.math.add(usize, arena_off, arena_bytes) catch return null;
+
+        const raw = std.heap.page_allocator.alloc(u8, backing_bytes) catch return null;
+        const self: *StringInterner = @ptrCast(@alignCast(raw.ptr));
+        const entries: []Entry = @as([*]Entry, @ptrCast(@alignCast(raw.ptr + entries_off)))[0..max_strings];
+        const buckets: []u32 = @as([*]u32, @ptrCast(@alignCast(raw.ptr + buckets_off)))[0..table_cap];
+        const arena: []u8 = raw[arena_off .. arena_off + arena_bytes];
         @memset(buckets, INTERN_INVALID_ID);
 
         self.* = .{
@@ -595,6 +611,7 @@ pub const StringInterner = struct {
             .arena_used = 0,
             .entries = entries,
             .buckets = buckets,
+            .backing_bytes = backing_bytes,
             .table_mask = table_cap - 1,
             .max_strings = max_strings,
             .str_count = 0,
@@ -603,10 +620,9 @@ pub const StringInterner = struct {
     }
 
     pub fn destroy(self: *StringInterner) void {
-        std.heap.page_allocator.free(self.buckets);
-        std.heap.page_allocator.free(self.entries);
-        std.heap.page_allocator.free(self.arena);
-        std.heap.page_allocator.destroy(self);
+        const raw: [*]u8 = @ptrCast(self);
+        const len = self.backing_bytes;
+        std.heap.page_allocator.free(raw[0..len]);
     }
 
     pub fn intern(self: *StringInterner, s: []const u8) u32 {
@@ -687,8 +703,16 @@ pub const SmallBlockStats = extern struct {
 pub const SmallBlockPool = struct {
     const HEADER_BYTES: usize = 16; // head_canary(8) + class_idx(2) + req_size(2) + state(4)
     const TAIL_BYTES: usize = 8; // tail_canary(8)
+    const CLASS_STRIDES: [SB_NUM_CLASSES]usize = blk: {
+        var arr: [SB_NUM_CLASSES]usize = undefined;
+        for (0..SB_NUM_CLASSES) |c| {
+            arr[c] = std.mem.alignForward(usize, HEADER_BYTES + SB_SIZE_CLASSES[c] + TAIL_BYTES, APPLE_CACHELINE);
+        }
+        break :blk arr;
+    };
 
     arena: []u8,
+    backing_bytes: usize,
     blocks_per_class: u32,
     class_strides: [SB_NUM_CLASSES]usize,
     class_offsets: [SB_NUM_CLASSES]usize,
@@ -713,16 +737,15 @@ pub const SmallBlockPool = struct {
     }
 
     pub fn create(blocks_per_class: u32) ?*SmallBlockPool {
-        if (blocks_per_class == 0 or blocks_per_class >= SLAB_INVALID_INDEX) return null;
+        if (blocks_per_class == 0 or blocks_per_class > std.math.maxInt(u32) / SB_NUM_CLASSES) return null;
 
-        var strides: [SB_NUM_CLASSES]usize = undefined;
+        var strides: [SB_NUM_CLASSES]usize = CLASS_STRIDES;
         var offsets: [SB_NUM_CLASSES]usize = undefined;
         var ends: [SB_NUM_CLASSES]usize = undefined;
         var total_bytes: usize = 0;
 
         inline for (0..SB_NUM_CLASSES) |c| {
-            const raw_slot = HEADER_BYTES + SB_SIZE_CLASSES[c] + TAIL_BYTES;
-            const stride = std.mem.alignForward(usize, raw_slot, APPLE_CACHELINE);
+            const stride = CLASS_STRIDES[c];
             strides[c] = stride;
             offsets[c] = total_bytes;
             const region = std.math.mul(usize, stride, blocks_per_class) catch return null;
@@ -730,14 +753,16 @@ pub const SmallBlockPool = struct {
             ends[c] = total_bytes;
         }
 
-        const pool = std.heap.page_allocator.create(SmallBlockPool) catch return null;
-        const arena = std.heap.page_allocator.alloc(u8, total_bytes) catch {
-            std.heap.page_allocator.destroy(pool);
-            return null;
-        };
+        // Single contiguous page-allocated block for [SmallBlockPool | arena] (saves 16 KB page)
+        const header_off = std.mem.alignForward(usize, @sizeOf(SmallBlockPool), APPLE_CACHELINE);
+        const backing_bytes = std.math.add(usize, header_off, total_bytes) catch return null;
+        const raw = std.heap.page_allocator.alloc(u8, backing_bytes) catch return null;
+        const pool: *SmallBlockPool = @ptrCast(@alignCast(raw.ptr));
+        const arena = raw[header_off .. header_off + total_bytes];
 
         pool.* = .{
             .arena = arena,
+            .backing_bytes = backing_bytes,
             .blocks_per_class = blocks_per_class,
             .class_strides = strides,
             .class_offsets = offsets,
@@ -777,8 +802,9 @@ pub const SmallBlockPool = struct {
     }
 
     pub fn destroy(self: *SmallBlockPool) void {
-        std.heap.page_allocator.free(self.arena);
-        std.heap.page_allocator.destroy(self);
+        const raw: [*]u8 = @ptrCast(self);
+        const len = self.backing_bytes;
+        std.heap.page_allocator.free(raw[0..len]);
     }
 
     inline fn slotSlice(self: *const SmallBlockPool, class_idx: usize, slot_idx: usize) []u8 {
@@ -828,37 +854,14 @@ pub const SmallBlockPool = struct {
         return @ptrCast(base.ptr + HEADER_BYTES);
     }
 
-    pub fn free(self: *SmallBlockPool, ptr_opt: ?*anyopaque) bool {
-        const ptr = ptr_opt orelse {
-            self.rejected_frees += 1;
-            return false;
-        };
-        const addr = @intFromPtr(ptr);
-        const base_addr = @intFromPtr(self.arena.ptr);
-        if (addr < base_addr or addr >= base_addr + self.arena.len) {
-            self.rejected_frees += 1;
-            return false;
-        }
-
-        const rel = addr - base_addr;
-        var found_class: ?usize = null;
-        inline for (0..SB_NUM_CLASSES) |c| {
-            if (rel >= self.class_offsets[c] and rel < self.class_ends[c]) {
-                found_class = c;
-            }
-        }
-        const c = found_class orelse {
-            self.rejected_frees += 1;
-            return false;
-        };
-
-        const in_class = rel - self.class_offsets[c];
+    fn freeInClass(self: *SmallBlockPool, comptime c: usize, in_class: usize) bool {
         if (in_class < HEADER_BYTES) {
             self.rejected_frees += 1;
             return false;
         }
         const slot_offset = in_class - HEADER_BYTES;
-        const stride = self.class_strides[c];
+        const stride = CLASS_STRIDES[c];
+        // Comptime constant stride eliminates runtime udiv on ARM64!
         if (slot_offset % stride != 0) {
             self.rejected_frees += 1;
             return false;
@@ -879,14 +882,17 @@ pub const SmallBlockPool = struct {
         const stored_class = std.mem.readInt(u16, base[8..10], .little);
         const req_size = std.mem.readInt(u16, base[10..12], .little);
         const state = std.mem.readInt(u32, base[12..16], .little);
-        if (stored_class != c or state != 1) {
+        const payload_sz = SB_SIZE_CLASSES[c];
+        if (stored_class != c or state != 1 or req_size == 0 or req_size > payload_sz or
+            req_size > self.live_bytes or self.class_live[c] == 0 or self.live_blocks == 0 or
+            self.live_class_bytes < payload_sz)
+        {
             self.rejected_frees += 1;
             return false;
         }
 
         std.mem.writeInt(u16, base[10..12], 0, .little);
         std.mem.writeInt(u32, base[12..16], 0, .little);
-        const payload_sz = SB_SIZE_CLASSES[c];
         if (comptime POISON_ON_FREE) {
             @memset(base[HEADER_BYTES .. HEADER_BYTES + payload_sz], 0xDE);
         }
@@ -899,6 +905,28 @@ pub const SmallBlockPool = struct {
         self.live_class_bytes -= payload_sz;
         self.total_frees += 1;
         return true;
+    }
+
+    pub fn free(self: *SmallBlockPool, ptr_opt: ?*anyopaque) bool {
+        const ptr = ptr_opt orelse {
+            self.rejected_frees += 1;
+            return false;
+        };
+        const addr = @intFromPtr(ptr);
+        const base_addr = @intFromPtr(self.arena.ptr);
+        if (addr < base_addr or addr >= base_addr + self.arena.len) {
+            self.rejected_frees += 1;
+            return false;
+        }
+
+        const rel = addr - base_addr;
+        inline for (0..SB_NUM_CLASSES) |c| {
+            if (rel >= self.class_offsets[c] and rel < self.class_ends[c]) {
+                return self.freeInClass(c, rel - self.class_offsets[c]);
+            }
+        }
+        self.rejected_frees += 1;
+        return false;
     }
 
     pub fn verifyIntegrity(self: *const SmallBlockPool) bool {
@@ -1316,4 +1344,32 @@ test "SmallBlockPool segregated 6-class O(1) alloc/free, canary detection, poiso
     try std.testing.expectEqual(@as(usize, 0), st_end.live_class_bytes);
     try std.testing.expectEqual(@as(u32, 60000), mf_abi_version());
     try std.testing.expectEqualStrings("6.0.0", std.mem.span(mf_version_string()));
+}
+
+test "Regression: VERSION_MAJOR==6, coalesced memory layouts, CSlabPool 64B stride & SmallBlockPool overflow guard" {
+    try std.testing.expectEqual(@as(u32, 6), VERSION_MAJOR);
+
+    // FrameArena coalesced backing buffer: buf[1] immediately follows buf[0]
+    var fa = FrameArena.init(1024).?;
+    defer fa.deinit();
+    try std.testing.expectEqual(@intFromPtr(fa.buf[0].?) + fa.capacity_per_frame, @intFromPtr(fa.buf[1].?));
+    try std.testing.expect(fa.allocRaw(std.math.maxInt(usize), 16) == null);
+
+    // CSlabPool 64B slot alignment halves RAM for <=32B blocks while preserving 16B payload alignment
+    const slab = CSlabPool.create(32, 16).?;
+    defer slab.destroy();
+    try std.testing.expectEqual(@as(usize, 64), slab.slot_stride);
+    var p: ?*anyopaque = null;
+    const h = slab.alloc(&p);
+    try std.testing.expect(h.isValid() and p != null and (@intFromPtr(p.?) % 16) == 0);
+    try std.testing.expect(slab.free(h));
+
+    // SmallBlockPool rejects blocks_per_class overflow without wrapping
+    try std.testing.expect(SmallBlockPool.create(std.math.maxInt(u32)) == null);
+
+    // C-ABI struct layout parity checks (must match _Static_assert in tests/test_memory_concurrent.c)
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(FrameArena));
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(SlabHandle));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(SlabStats));
+    try std.testing.expectEqual(@as(usize, 96), @sizeOf(SmallBlockStats));
 }

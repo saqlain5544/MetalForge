@@ -85,6 +85,10 @@ pub inline fn hermite4(ym1: f32, y0: f32, y1: f32, y2: f32, frac: f32) f32 {
     return ((c3 * frac + c2) * frac + c1) * frac + c0;
 }
 
+const KSDATAFORMAT_GUID_TAIL = [14]u8{
+    0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+};
+
 /// Strictly bounds-checked RIFF/WAVE header parser.
 /// Skips arbitrary metadata chunks (LIST, JUNK, fact, INFO, bext, smpl, etc.)
 /// and guards against truncated buffers and integer overflows.
@@ -126,8 +130,11 @@ pub fn parseWavHeader(bytes: []const u8) WavError!WavInfo {
             if (chunk_size < 16) return error.InvalidHeader;
             var raw_fmt = readU16Le(bytes, payload_start);
             if (raw_fmt == 0xFFFE) {
-                // WAVE_FORMAT_EXTENSIBLE: subformat code is at payload_start + 24 (first 2 bytes of GUID)
+                // WAVE_FORMAT_EXTENSIBLE: validate full 16-byte KSDATAFORMAT_SUBTYPE GUID
                 if (chunk_size < 40) return error.InvalidHeader;
+                if (!std.mem.eql(u8, bytes[payload_start + 26 .. payload_start + 40], &KSDATAFORMAT_GUID_TAIL)) {
+                    return error.UnsupportedFormat;
+                }
                 raw_fmt = readU16Le(bytes, payload_start + 24);
             }
             fmt_kind = switch (raw_fmt) {
@@ -193,8 +200,7 @@ pub fn parseWavHeader(bytes: []const u8) WavError!WavInfo {
     };
 }
 
-/// Random-access sample decoder for an already-validated WavInfo.
-pub inline fn readWavSample(bytes: []const u8, info: WavInfo, frame_idx: usize, ch: usize) f32 {
+inline fn readWavSampleUnchecked(bytes: []const u8, info: WavInfo, frame_idx: usize, ch: usize) f32 {
     const bytes_per_sample: usize = info.bits_per_sample / 8;
     const off = info.data_offset + frame_idx * @as(usize, info.block_align) + ch * bytes_per_sample;
     switch (info.format) {
@@ -229,6 +235,16 @@ pub inline fn readWavSample(bytes: []const u8, info: WavInfo, frame_idx: usize, 
     }
 }
 
+/// Bounds-checked random-access sample decoder for a validated WavInfo.
+pub inline fn readWavSample(bytes: []const u8, info: WavInfo, frame_idx: usize, ch: usize) f32 {
+    if (frame_idx >= info.num_frames or ch >= info.channels) return 0.0;
+    const bytes_per_sample: usize = info.bits_per_sample / 8;
+    if (bytes_per_sample == 0) return 0.0;
+    const frame_off = @as(u64, info.data_offset) + @as(u64, frame_idx) * @as(u64, info.block_align) + @as(u64, ch) * bytes_per_sample;
+    if (frame_off + bytes_per_sample > bytes.len) return 0.0;
+    return readWavSampleUnchecked(bytes, info, frame_idx, ch);
+}
+
 /// Zero-allocation RIFF/WAVE decoder into caller-provided interleaved float32 buffer.
 /// Supports PCM 8/16/24/32-bit and IEEE 32-bit float (mono & stereo).
 pub fn decodeWav(bytes: []const u8, out_pcm: []f32) WavError!DecodedWav {
@@ -240,7 +256,7 @@ pub fn decodeWav(bytes: []const u8, out_pcm: []f32) WavError!DecodedWav {
     for (0..info.num_frames) |f| {
         const base = f * ch_count;
         for (0..ch_count) |c| {
-            out_pcm[base + c] = readWavSample(bytes, info, f, c);
+            out_pcm[base + c] = readWavSampleUnchecked(bytes, info, f, c);
         }
     }
 
@@ -290,10 +306,11 @@ pub fn resampleTo48k(
     }
 
     const last_in: usize = @as(usize, in_frames) - 1;
+    const last_in_f: f64 = @floatFromInt(last_in);
     const step: f64 = @as(f64, @floatFromInt(in_rate)) / @as(f64, @floatFromInt(TARGET_SAMPLE_RATE));
 
     for (0..out_frames) |of| {
-        const src_pos: f64 = @as(f64, @floatFromInt(of)) * step;
+        const src_pos: f64 = @min(last_in_f, @as(f64, @floatFromInt(of)) * step);
         const base_f: f64 = @floor(src_pos);
         const idx0: usize = @min(last_in, @as(usize, @intFromFloat(base_f)));
         const frac: f32 = @floatCast(src_pos - base_f);
@@ -314,33 +331,36 @@ pub fn resampleTo48k(
     return out_frames;
 }
 
-/// Zero-allocation direct WAV decode + 4-point Hermite resample to planar 48kHz buffers.
-/// Uses zero scratch memory (decodes on the fly directly from validated RIFF data).
-pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavError!DecodedWav {
-    const info = try parseWavHeader(bytes);
+/// Zero-allocation direct WAV decode + 4-point Hermite resample using a pre-parsed WavInfo.
+/// Avoids parsing the RIFF/WAVE header twice when callers pre-query frame count.
+pub fn decodeWavInfoToPlanar48k(bytes: []const u8, info: WavInfo, out_l: []f32, out_r: []f32) WavError!DecodedWav {
+    if (info.data_offset > bytes.len or info.data_size > bytes.len - info.data_offset) return error.Truncated;
+    if (info.channels != 1 and info.channels != 2) return error.UnsupportedChannels;
+    if (info.num_frames == 0) return error.InvalidData;
     const out_frames = try resampledFrameCount48k(info.num_frames, info.sample_rate);
     if (out_frames > out_l.len or out_frames > out_r.len) return error.BufferTooSmall;
 
     if (info.sample_rate == TARGET_SAMPLE_RATE) {
         if (info.channels == 1) {
             for (0..out_frames) |f| {
-                const s = readWavSample(bytes, info, f, 0);
+                const s = readWavSampleUnchecked(bytes, info, f, 0);
                 out_l[f] = s;
                 out_r[f] = s;
             }
         } else {
             for (0..out_frames) |f| {
-                out_l[f] = readWavSample(bytes, info, f, 0);
-                out_r[f] = readWavSample(bytes, info, f, 1);
+                out_l[f] = readWavSampleUnchecked(bytes, info, f, 0);
+                out_r[f] = readWavSampleUnchecked(bytes, info, f, 1);
             }
         }
     } else {
         const last_in: usize = @as(usize, info.num_frames) - 1;
+        const last_in_f: f64 = @floatFromInt(last_in);
         const step: f64 = @as(f64, @floatFromInt(info.sample_rate)) / @as(f64, @floatFromInt(TARGET_SAMPLE_RATE));
 
         if (info.channels == 1) {
             for (0..out_frames) |of| {
-                const src_pos: f64 = @as(f64, @floatFromInt(of)) * step;
+                const src_pos: f64 = @min(last_in_f, @as(f64, @floatFromInt(of)) * step);
                 const base_f: f64 = @floor(src_pos);
                 const idx0: usize = @min(last_in, @as(usize, @intFromFloat(base_f)));
                 const frac: f32 = @floatCast(src_pos - base_f);
@@ -349,10 +369,10 @@ pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavEr
                 const idx2: usize = @min(last_in, idx0 + 2);
 
                 const s = sanitizeSample(hermite4(
-                    readWavSample(bytes, info, idx_m1, 0),
-                    readWavSample(bytes, info, idx0, 0),
-                    readWavSample(bytes, info, idx1, 0),
-                    readWavSample(bytes, info, idx2, 0),
+                    readWavSampleUnchecked(bytes, info, idx_m1, 0),
+                    readWavSampleUnchecked(bytes, info, idx0, 0),
+                    readWavSampleUnchecked(bytes, info, idx1, 0),
+                    readWavSampleUnchecked(bytes, info, idx2, 0),
                     frac,
                 ));
                 out_l[of] = s;
@@ -360,7 +380,7 @@ pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavEr
             }
         } else {
             for (0..out_frames) |of| {
-                const src_pos: f64 = @as(f64, @floatFromInt(of)) * step;
+                const src_pos: f64 = @min(last_in_f, @as(f64, @floatFromInt(of)) * step);
                 const base_f: f64 = @floor(src_pos);
                 const idx0: usize = @min(last_in, @as(usize, @intFromFloat(base_f)));
                 const frac: f32 = @floatCast(src_pos - base_f);
@@ -369,17 +389,17 @@ pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavEr
                 const idx2: usize = @min(last_in, idx0 + 2);
 
                 out_l[of] = sanitizeSample(hermite4(
-                    readWavSample(bytes, info, idx_m1, 0),
-                    readWavSample(bytes, info, idx0, 0),
-                    readWavSample(bytes, info, idx1, 0),
-                    readWavSample(bytes, info, idx2, 0),
+                    readWavSampleUnchecked(bytes, info, idx_m1, 0),
+                    readWavSampleUnchecked(bytes, info, idx0, 0),
+                    readWavSampleUnchecked(bytes, info, idx1, 0),
+                    readWavSampleUnchecked(bytes, info, idx2, 0),
                     frac,
                 ));
                 out_r[of] = sanitizeSample(hermite4(
-                    readWavSample(bytes, info, idx_m1, 1),
-                    readWavSample(bytes, info, idx0, 1),
-                    readWavSample(bytes, info, idx1, 1),
-                    readWavSample(bytes, info, idx2, 1),
+                    readWavSampleUnchecked(bytes, info, idx_m1, 1),
+                    readWavSampleUnchecked(bytes, info, idx0, 1),
+                    readWavSampleUnchecked(bytes, info, idx1, 1),
+                    readWavSampleUnchecked(bytes, info, idx2, 1),
                     frac,
                 ));
             }
@@ -391,6 +411,13 @@ pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavEr
         .channels = info.channels,
         .sample_rate = TARGET_SAMPLE_RATE,
     };
+}
+
+/// Zero-allocation direct WAV decode + 4-point Hermite resample to planar 48kHz buffers.
+/// Uses zero scratch memory (decodes on the fly directly from validated RIFF data).
+pub fn decodeWavToPlanar48k(bytes: []const u8, out_l: []f32, out_r: []f32) WavError!DecodedWav {
+    const info = try parseWavHeader(bytes);
+    return decodeWavInfoToPlanar48k(bytes, info, out_l, out_r);
 }
 
 /// Zero-allocation direct interleaved PCM -> planar 48kHz resampler.
@@ -427,11 +454,12 @@ pub fn resampleInterleavedToPlanar48k(
     }
 
     const last_in: usize = @as(usize, in_frames) - 1;
+    const last_in_f: f64 = @floatFromInt(last_in);
     const step: f64 = @as(f64, @floatFromInt(in_rate)) / @as(f64, @floatFromInt(TARGET_SAMPLE_RATE));
 
     if (channels == 1) {
         for (0..out_frames) |of| {
-            const src_pos: f64 = @as(f64, @floatFromInt(of)) * step;
+            const src_pos: f64 = @min(last_in_f, @as(f64, @floatFromInt(of)) * step);
             const base_f: f64 = @floor(src_pos);
             const idx0: usize = @min(last_in, @as(usize, @intFromFloat(base_f)));
             const frac: f32 = @floatCast(src_pos - base_f);
@@ -451,7 +479,7 @@ pub fn resampleInterleavedToPlanar48k(
         }
     } else {
         for (0..out_frames) |of| {
-            const src_pos: f64 = @as(f64, @floatFromInt(of)) * step;
+            const src_pos: f64 = @min(last_in_f, @as(f64, @floatFromInt(of)) * step);
             const base_f: f64 = @floor(src_pos);
             const idx0: usize = @min(last_in, @as(usize, @intFromFloat(base_f)));
             const frac: f32 = @floatCast(src_pos - base_f);
@@ -882,4 +910,56 @@ test "Demo WAV generator produces valid audible stereo 48kHz WAV" {
         peak_r = @max(peak_r, @abs(sr));
     }
     try std.testing.expect(peak_l > 0.3 and peak_r > 0.3);
+}
+
+test "Regression: WAVE_FORMAT_EXTENSIBLE GUID tail validation, resampler tail clamp & readWavSample bounds" {
+    // 1. Valid vs bogus WAVE_FORMAT_EXTENSIBLE 16-byte GUID tail
+    var wav_ext: [80]u8 = @splat(0);
+    @memcpy(wav_ext[0..4], "RIFF");
+    writeU32Le(&wav_ext, 4, 64); // 8 + 64 == 72 total bytes
+    @memcpy(wav_ext[8..12], "WAVE");
+    @memcpy(wav_ext[12..16], "fmt ");
+    writeU32Le(&wav_ext, 16, 40); // extensible fmt chunk
+    writeU16Le(&wav_ext, 20, 0xFFFE); // WAVE_FORMAT_EXTENSIBLE
+    writeU16Le(&wav_ext, 22, 1); // mono
+    writeU32Le(&wav_ext, 24, 48000);
+    writeU32Le(&wav_ext, 28, 96000);
+    writeU16Le(&wav_ext, 32, 2); // block_align
+    writeU16Le(&wav_ext, 34, 16); // bits_per_sample
+    writeU16Le(&wav_ext, 36, 22); // cbSize
+    writeU16Le(&wav_ext, 38, 16); // valid bits
+    // SubFormat GUID at offset 44..60: KSDATAFORMAT_SUBTYPE_PCM
+    writeU16Le(&wav_ext, 44, 1);
+    const pcm_guid_tail = [14]u8{ 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71 };
+    @memcpy(wav_ext[46..60], &pcm_guid_tail);
+    @memcpy(wav_ext[60..64], "data");
+    writeU32Le(&wav_ext, 64, 4);
+    writeI16Le(&wav_ext, 68, 16384);
+    writeI16Le(&wav_ext, 70, -16384);
+
+    const ok_info = try parseWavHeader(wav_ext[0..72]);
+    try std.testing.expectEqual(WavFormat.pcm, ok_info.format);
+    try std.testing.expectEqual(@as(u32, 2), ok_info.num_frames);
+
+    // Corrupt a single byte in the 14-byte GUID tail -> must reject!
+    var bad_ext = wav_ext;
+    bad_ext[59] ^= 0xFF;
+    try std.testing.expectError(error.UnsupportedFormat, parseWavHeader(bad_ext[0..72]));
+
+    // 2. readWavSample bounds guard on out-of-range frame/channel/truncated slice
+    try std.testing.expectEqual(@as(f32, 0.0), readWavSample(wav_ext[0..72], ok_info, 999, 0));
+    try std.testing.expectEqual(@as(f32, 0.0), readWavSample(wav_ext[0..72], ok_info, 0, 5));
+    try std.testing.expectEqual(@as(f32, 0.0), readWavSample(wav_ext[0..69], ok_info, 0, 0));
+
+    // 3. End-of-buffer resample Hermite clamp: upsampling a linear ramp 24kHz -> 48kHz stays bounded by end sample
+    const ramp = [_]f32{ 0.0, 0.25, 0.5, 0.75, 1.0 };
+    var out_l: [16]f32 = undefined;
+    var out_r: [16]f32 = undefined;
+    const rn = try resampleInterleavedToPlanar48k(&ramp, 5, 1, 24000, &out_l, &out_r);
+    try std.testing.expectEqual(@as(u32, 10), rn);
+    // Final resampled sample must equal exact final input (1.0), never overshoot!
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), out_l[rn - 1], 1e-4);
+    for (out_l[0..rn]) |s| {
+        try std.testing.expect(s >= -0.05 and s <= 1.05);
+    }
 }

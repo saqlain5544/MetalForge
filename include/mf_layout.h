@@ -52,6 +52,29 @@ MfRect mf_rect_fit_aspect(MfRect outer, float content_w, float content_h, bool f
 bool mf_rect_intersects(MfRect a, MfRect b);
 MfRect mf_rect_intersection(MfRect a, MfRect b);
 
+static inline bool mf_rect_is_empty(MfRect r) {
+    return !(r.w > 0.0f && r.h > 0.0f);
+}
+
+static inline bool mf_rect_contains(MfRect r, float x, float y) {
+    return r.w > 0.0f && r.h > 0.0f &&
+           x >= r.x && x < (r.x + r.w) &&
+           y >= r.y && y < (r.y + r.h);
+}
+
+static inline MfRect mf_rect_union(MfRect a, MfRect b) {
+    if (mf_rect_is_empty(a)) return b;
+    if (mf_rect_is_empty(b)) return a;
+    float x0 = a.x < b.x ? a.x : b.x;
+    float y0 = a.y < b.y ? a.y : b.y;
+    float ax1 = a.x + a.w, bx1 = b.x + b.w;
+    float ay1 = a.y + a.h, by1 = b.y + b.h;
+    float x1 = ax1 > bx1 ? ax1 : bx1;
+    float y1 = ay1 > by1 ? ay1 : by1;
+    MfRect out = { x0, y0, x1 - x0, y1 - y0 };
+    return out;
+}
+
 /* Flexbox horizontal / vertical weighted distribution (writes `count` rects into `out`) */
 void mf_layout_hstack(MfRect bounds, const float *weights, int count, float gap, MfRect *out);
 void mf_layout_vstack(MfRect bounds, const float *weights, int count, float gap, MfRect *out);

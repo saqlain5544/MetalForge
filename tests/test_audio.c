@@ -274,6 +274,63 @@ int main(void) {
     mf_audio_read_scope(NULL, 0, &peakL, &peakR);
     CHECK(peakL == 0.0f && peakR == 0.0f, "muted VU peaks are zero");
 
+    /* 14. Regression tests: pool free query, helpers, chime pan, mono downmix, f_end==30Hz, FX bypass clear */
+    reset_all_buses_and_fx();
+    CHECK(mf_audio_sample_handle_is_null(mf_audio_sample_invalid()), "mf_audio_sample_invalid helper is null");
+    uint32_t free_before = mf_audio_sample_pool_free_frames();
+    CHECK(free_before > 100000, "sample pool reports positive free frames");
+    MfSampleHandle sh_p = mf_audio_sample_load_pcm(pcm_test, 512, 2, 48000);
+    CHECK(mf_audio_sample_is_valid(sh_p), "load 512-frame PCM succeeds");
+    CHECK(mf_audio_sample_pool_free_frames() == free_before - 512, "pool free frames decreases by loaded frames");
+    mf_audio_sample_release(sh_p);
+    CHECK(mf_audio_sample_pool_free_frames() == free_before, "pool free frames restored after release");
+
+    /* SUCCESS_CHIME honors pan = -1.0 (left-only energy) */
+    mf_audio_reset_voices();
+    mf_audio_play(MF_SFX_SUCCESS_CHIME, 1.0f, -1.0f);
+    mf_audio_render_offline(bufL, bufR, 2048);
+    float chL = 0.0f, chR = 0.0f;
+    for (int i = 0; i < 2048; i++) { chL += bufL[i] * bufL[i]; chR += bufR[i] * bufR[i]; }
+    CHECK(chL > 0.05f && chR < 1e-4f, "SUCCESS_CHIME honors hard-left pan");
+
+    /* Mono offline render (out_r == NULL) downmixes hard-right panned signal */
+    mf_audio_reset_voices();
+    mf_audio_play_tone(440.0f, 440.0f, 0.05f, 0.5f, 1.0f, 0.0f);
+    mf_audio_render_offline(bufL, NULL, 1024);
+    float mono_e = 0.0f;
+    for (int i = 0; i < 1024; i++) mono_e += bufL[i] * bufL[i];
+    CHECK(mono_e > 0.01f, "mono render (out_r == NULL) downmixes right-panned audio");
+
+    /* f_end == 30.0Hz boundary sweeps rather than staying flat at 880Hz */
+    mf_audio_reset_voices();
+    mf_audio_play_tone(880.0f, 30.0f, 0.04f, 0.4f, 0.0f, 0.0f);
+    float sweepL[1920], sweepR[1920], flatL[1920], flatR[1920];
+    mf_audio_render_offline(sweepL, sweepR, 1920);
+    mf_audio_reset_voices();
+    mf_audio_play_tone(880.0f, 0.0f, 0.04f, 0.4f, 0.0f, 0.0f);
+    mf_audio_render_offline(flatL, flatR, 1920);
+    float diff_e = 0.0f;
+    for (int i = 0; i < 1920; i++) {
+        float d = sweepL[i] - flatL[i];
+        diff_e += d * d;
+    }
+    CHECK(diff_e > 1.0f, "f_end == 30.0Hz sweeps frequency instead of staying flat");
+
+    /* FX bypass clears stale delay buffer so re-enabling doesn't burst old echo */
+    reset_all_buses_and_fx();
+    mf_audio_set_master_gain(1.0f);
+    mf_audio_set_delay(20.0f, 0.8f, 0.8f);
+    mf_audio_play_tone(440.0f, 440.0f, 0.01f, 0.8f, 0.0f, 0.0f);
+    mf_audio_render_offline(bufL, bufR, 1024);
+    mf_audio_reset_voices();
+    mf_audio_set_delay(0.0f, 0.0f, 0.0f); /* bypass -> clears delay buffers on next render */
+    mf_audio_render_offline(bufL, bufR, 256);
+    mf_audio_set_delay(20.0f, 0.8f, 0.8f); /* re-enable with silence */
+    mf_audio_render_offline(bufL, bufR, 1024);
+    float ghost_pk = 0.0f;
+    for (int i = 0; i < 1024; i++) if (fabsf(bufL[i]) > ghost_pk) ghost_pk = fabsf(bufL[i]);
+    CHECK(ghost_pk < 1e-5f, "delay bypass clears stale buffer cleanly");
+
     printf("test_audio: %d checks PASSED\n", g_pass);
     return 0;
 }

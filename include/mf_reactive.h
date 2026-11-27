@@ -26,6 +26,14 @@ typedef struct {
 
 #define MF_SIGNAL_INVALID ((MfSignalId){ 0xFFFFu, 0u })
 
+static inline bool mf_signal_id_is_valid(MfSignalId id) {
+    return id.index < MF_SIGNAL_MAX && id.gen != 0u;
+}
+
+static inline bool mf_signal_id_eql(MfSignalId a, MfSignalId b) {
+    return a.index == b.index && a.gen == b.gen;
+}
+
 typedef enum {
     MF_SIG_NONE  = 0,
     MF_SIG_I64   = 1,
@@ -192,6 +200,11 @@ typedef struct {
     uint16_t keycode;
     uint16_t modifiers;
 } MfKeyStroke;
+
+static inline MfKeyStroke mf_keystroke(uint16_t keycode, uint16_t modifiers) {
+    MfKeyStroke s = { keycode, modifiers };
+    return s;
+}
 
 typedef struct {
     char        context[MF_KEYMAP_CONTEXT_MAX];

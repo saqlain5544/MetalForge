@@ -16,15 +16,19 @@ static OSStatus mf_audio_cb(void *inRefCon, AudioUnitRenderActionFlags *ioFlags,
     (void)inRefCon; (void)ioFlags; (void)inTs; (void)inBus;
     if (!ioData || ioData->mNumberBuffers == 0 || inFrames == 0) return noErr;
     AudioBuffer *b0 = &ioData->mBuffers[0];
-    if (!b0->mData || b0->mDataByteSize < inFrames * sizeof(float)) return noErr;
+    if (!b0->mData || b0->mDataByteSize < sizeof(float)) return noErr;
+
+    /* Guard against 32-bit byte-size overflow and short hardware buffers */
+    uint32_t max_b0_frames = (uint32_t)(b0->mDataByteSize / sizeof(float));
+    uint32_t render_frames = inFrames < max_b0_frames ? inFrames : max_b0_frames;
 
     /* Lock-free latency update only when hardware callback slice size changes */
     uint32_t prev_frames = __atomic_load_n(&g_last_cb_frames, __ATOMIC_RELAXED);
-    if (prev_frames != (uint32_t)inFrames) {
-        __atomic_store_n(&g_last_cb_frames, (uint32_t)inFrames, __ATOMIC_RELAXED);
-        uint32_t base_us = __atomic_load_n(&g_au_base_latency_us, __ATOMIC_RELAXED);
+    if (prev_frames != render_frames) {
+        __atomic_store_n(&g_last_cb_frames, render_frames, __ATOMIC_RELAXED);
+        uint32_t base_us = __atomic_load_n(&g_au_base_latency_us, __ATOMIC_ACQUIRE);
         float base_ms = (float)base_us * 0.001f;
-        float buf_ms = ((float)inFrames / 48000.0f) * 1000.0f;
+        float buf_ms = ((float)render_frames / 48000.0f) * 1000.0f;
         mf_audio_set_hw_latency_ms(base_ms + buf_ms);
     }
 
@@ -32,11 +36,11 @@ static OSStatus mf_audio_cb(void *inRefCon, AudioUnitRenderActionFlags *ioFlags,
     float *r = NULL;
     if (ioData->mNumberBuffers > 1) {
         AudioBuffer *b1 = &ioData->mBuffers[1];
-        if (b1->mData && b1->mDataByteSize >= inFrames * sizeof(float)) {
+        if (b1->mData && (size_t)b1->mDataByteSize >= (size_t)render_frames * sizeof(float)) {
             r = (float *)b1->mData;
         }
     }
-    mf_audio_render_offline(l, r, inFrames);
+    mf_audio_render_offline(l, r, render_frames);
     return noErr;
 }
 
@@ -105,10 +109,10 @@ bool mf_audio_init(void) {
                              kAudioUnitScope_Global, 0, &au_lat_sec, &lat_sz) != noErr) {
         au_lat_sec = 0.0;
     }
-    float base_ms = (float)(au_lat_sec * 1000.0);
+    float base_ms = (au_lat_sec > 0.0 && au_lat_sec < 1.0) ? (float)(au_lat_sec * 1000.0) : 0.0f;
     uint32_t base_us = (au_lat_sec > 0.0 && au_lat_sec < 1.0) ? (uint32_t)(au_lat_sec * 1000000.0) : 0u;
-    __atomic_store_n(&g_au_base_latency_us, base_us, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_cb_frames, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_au_base_latency_us, base_us, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_last_cb_frames, 0u, __ATOMIC_RELEASE);
     mf_audio_set_hw_latency_ms(base_ms + (256.0f / 48000.0f) * 1000.0f);
 
     if (AudioOutputUnitStart(unit) != noErr) {
