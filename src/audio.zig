@@ -62,7 +62,7 @@ pub const INVALID_SAMPLE = SampleHandle{ .index = 0, .gen = 0 };
 //   5 = 2-operator FM synthesizer (play_fm)
 //   6 = 3-oscillator detuned stereo supersaw pad + dual-channel SVF (play_pad)
 //   7 = generational SampleBank voice with 4-point Hermite pitch/rate & looping (sample_play)
-const SfxPayload = struct {
+const SfxPayload = extern struct {
     f_start: f32 = 0,
     f_end: f32 = 0,
     phase: f32 = 0,
@@ -78,9 +78,10 @@ const SfxPayload = struct {
     y1: f32 = 0,
     y2: f32 = 0,
     noise_offset: u16 = 0,
+    _pad: u16 = 0,
 };
 
-const NotePayload = struct {
+const NotePayload = extern struct {
     dt_ph: f32 = 0,
     phase: f32 = 0,
     atk_samples: i32 = 0,
@@ -95,9 +96,10 @@ const NotePayload = struct {
     y1: f32 = 0,
     y2: f32 = 0,
     svf_enabled: bool = false,
+    _pad: [3]u8 = .{ 0, 0, 0 },
 };
 
-const FmPayload = struct {
+const FmPayload = extern struct {
     dt_car: f32 = 0,
     dt_mod: f32 = 0,
     phase: f32 = 0,
@@ -107,7 +109,7 @@ const FmPayload = struct {
     mod_decay_inv: f32 = 0,
 };
 
-const PadPayload = struct {
+const PadPayload = extern struct {
     dt_c: f32 = 0,
     dt_lo: f32 = 0,
     dt_hi: f32 = 0,
@@ -126,7 +128,7 @@ const PadPayload = struct {
     y2_r: f32 = 0,
 };
 
-const SamplePayload = struct {
+const SamplePayload = extern struct {
     pos: f64 = 0.0,
     rate_inc: f64 = 0.0,
     pool_offset: u32 = 0,
@@ -137,7 +139,8 @@ const SamplePayload = struct {
     loop: bool = false,
 };
 
-const VoicePayload = union {
+// extern union avoids Debug/ReleaseSafe implicit safety-tag bloat (Voice.mode is the explicit tag).
+const VoicePayload = extern union {
     sfx: SfxPayload,
     note: NotePayload,
     fm: FmPayload,
@@ -145,9 +148,9 @@ const VoicePayload = union {
     sample: SamplePayload,
 };
 
-// Compact 96-byte zero-init Voice (all-zero defaults keep g_voices in zero-fill __bss).
+// Compact 96-byte zero-init Voice across Debug, ReleaseSafe, and ReleaseFast (keeps g_voices in __bss).
 const Voice = struct {
-    u: VoicePayload = .{ .sfx = .{} },
+    u: VoicePayload = .{ .pad = .{} },
     delay_samples: i32 = 0,
     pos: i32 = 0,
     total_samples: i32 = 0,
@@ -159,6 +162,11 @@ const Voice = struct {
     wave: u8 = 0, // WaveKind for mode 4; svf_enabled flag (0/1) for mode 6
     bus: u8 = 0,
 };
+
+comptime {
+    if (@sizeOf(VoicePayload) != 64) @compileError("VoicePayload must be 64 bytes in all build modes");
+    if (@sizeOf(Voice) != 96) @compileError("Voice must be 96 bytes in all build modes");
+}
 
 const PluckParams = struct {
     freq_hz: f32,
